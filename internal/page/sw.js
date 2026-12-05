@@ -32,11 +32,11 @@ self.addEventListener('fetch', event => {
   url.search = '';
   url.hash = '';
   if (closed || event.request.method !== 'GET' || !(SHELL.includes(url.href) || url.href.startsWith(new URL('images/', SCOPE).href))) return;
-  event.respondWith(track(fetch(event.request).then(async response => {
+  event.respondWith(fetch(event.request).then(response => {
     if (response.ok && !closed) {
-      const cache = await caches.open(CACHE);
-      await cache.put(url.href, response.clone());
+      const copy = response.clone();
+      event.waitUntil(track(caches.open(CACHE).then(cache => cache.put(url.href, copy)).catch(() => { })));
     }
     return response;
-  }, () => caches.match(url.href).then(hit => hit || Response.error()))));
+  }, () => caches.match(url.href, { cacheName: CACHE }).then(hit => hit || Response.error())));
 });

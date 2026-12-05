@@ -70,3 +70,16 @@ func TestMissingGlyphIsOnePointOneEm(t *testing.T) {
 		t.Errorf("Va→Te: %v, want %v", got, want)
 	}
 }
+
+func TestNormalizeGuardsStaticAndBoundaryAxes(t *testing.T) {
+	static := &Font{axis: [3]float64{0, 0, 0}}
+	if v := static.normalize(400); math.IsNaN(v) || v != 0 {
+		t.Fatalf("static normalize(400) = %v, want 0", v)
+	}
+	bound := &Font{axis: [3]float64{400, 400, 900}, avar: [][2]float64{{0, 0}, {0, 0}, {1, 1}}}
+	for _, w := range []float64{100, 400, 700, 1000} {
+		if v := bound.normalize(w); math.IsNaN(v) {
+			t.Fatalf("boundary normalize(%v) = NaN", w)
+		}
+	}
+}

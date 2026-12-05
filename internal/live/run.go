@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -22,10 +23,12 @@ import (
 )
 
 const (
-	revealGrace = 2 * time.Second
-	closeGrace  = 3 * time.Second
-	drainGrace  = time.Second
-	busyGrace   = 2 * time.Second
+	revealGrace    = 2 * time.Second
+	closeGrace     = 3 * time.Second
+	closeIdleGrace = 1500 * time.Millisecond
+	drainGrace     = time.Second
+	newConnGrace   = 50 * time.Millisecond
+	busyGrace      = 2 * time.Second
 )
 
 const (
@@ -57,13 +60,17 @@ func invalid(w io.Writer, errs ...string) int {
 
 		original := err
 		if len(err) > 380 {
-			err = err[:380]
-			for !utf8.ValidString(err) {
-				err = err[:len(err)-1]
+			cut := 380
+			for cut > 0 && !utf8.RuneStart(err[cut]) {
+				cut--
 			}
+			err = err[:cut]
 		}
-		for encodedLen(err) > 380 {
+		for encodedLen(err) > 380 && len(err) > 0 {
 			_, size := utf8.DecodeLastRuneInString(err)
+			if size <= 0 {
+				break
+			}
 			err = err[:len(err)-size]
 		}
 		if err != original {
@@ -186,26 +193,30 @@ func Close(getenv func(string) string, out io.Writer) int {
 
 func showClosed(c conversation.Conversation, origin conversation.Origin) string {
 	ln := take(c.Relay())
+	waitSeen := closeGrace
 	if ln == nil {
 		var err error
 		if ln, err = net.Listen("tcp", origin.Host()); err != nil {
 			return "not-connected"
 		}
+		waitSeen = closeIdleGrace
 	}
 	srv := newClose(origin)
 	h := listen(srv, ln)
 	defer h.stop()
-	timer := time.NewTimer(closeGrace)
-	defer timer.Stop()
+	seenTimer := time.NewTimer(waitSeen)
+	defer seenTimer.Stop()
 	select {
 	case <-srv.seen:
+		cleanTimer := time.NewTimer(closeGrace)
+		defer cleanTimer.Stop()
 		select {
 		case <-srv.cleaned:
 			return "cleaned"
-		case <-timer.C:
+		case <-cleanTimer.C:
 			return "unconfirmed"
 		}
-	case <-timer.C:
+	case <-seenTimer.C:
 		return "not-connected"
 	}
 }
@@ -231,25 +242,34 @@ func bind(c conversation.Conversation, recorded *conversation.Origin) (net.Liste
 	return ln, origin, true, nil
 }
 
-func reveal(getenv func(string) string, errw io.Writer, url string, fresh bool, seen <-chan struct{}, target *rex.Target) {
-	if target != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer cancel()
-		if err := target.Open(ctx, url, false); err != nil {
-			fmt.Fprintf(errw, "lavagna: cannot open the Rex panel (%v); fix Rex or terminal-browser, or set BROWSER\n", err)
-		}
-		return
-	}
+func reveal(ctx context.Context, getenv func(string) string, errw io.Writer, url string, fresh bool, seen <-chan struct{}, target *rex.Target) {
 	if !fresh {
 		select {
 		case <-seen:
 			return
+		case <-ctx.Done():
+			return
 		case <-time.After(revealGrace):
 		}
 	}
+	if ctx.Err() != nil {
+		return
+	}
+	if target != nil {
+		openCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		if err := target.Open(openCtx, url, false); err != nil && ctx.Err() == nil {
+			fmt.Fprintf(errw, "lavagna: cannot open the Rex panel (%v); fix Rex or terminal-browser, or set BROWSER\n", err)
+		}
+		return
+	}
 	cmd := exec.Command("open", url)
-	if browser := strings.Fields(getenv("BROWSER")); len(browser) > 0 {
-		cmd = exec.Command(browser[0], append(browser[1:], url)...)
+	if raw := strings.TrimSpace(getenv("BROWSER")); raw != "" {
+		if info, err := os.Stat(raw); err == nil && !info.IsDir() {
+			cmd = exec.Command(raw, url)
+		} else if browser := strings.Fields(raw); len(browser) > 0 {
+			cmd = exec.Command(browser[0], append(browser[1:], url)...)
+		}
 	}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(errw, "lavagna: cannot open the page (%v); open %s\n", err, url)
@@ -259,35 +279,46 @@ func reveal(getenv func(string) string, errw io.Writer, url string, fresh bool, 
 }
 
 type holding struct {
-	srv    *server
-	hs     *http.Server
-	ln     net.Listener
-	served chan struct{}
-	mu     sync.Mutex
-	open   map[net.Conn]struct{}
+	srv      *server
+	hs       *http.Server
+	ln       net.Listener
+	served   chan struct{}
+	mu       sync.Mutex
+	conns    map[net.Conn]http.ConnState
+	stopping bool
+	drained  chan struct{}
+	once     sync.Once
 }
 
-type connKey struct{}
-
 func listen(srv *server, ln net.Listener) *holding {
-	h := &holding{srv: srv, ln: ln, served: make(chan struct{}), open: map[net.Conn]struct{}{}}
+	h := &holding{
+		srv:     srv,
+		ln:      ln,
+		served:  make(chan struct{}),
+		conns:   map[net.Conn]http.ConnState{},
+		drained: make(chan struct{}),
+	}
 	page := srv.handler()
 	h.hs = &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			defer h.done(r.Context().Value(connKey{}).(net.Conn))
 			page.ServeHTTP(w, r)
-			w.(http.Flusher).Flush()
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
 		}),
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, connKey{}, c) },
-		ConnState: func(c net.Conn, st http.ConnState) {
-			switch st {
-			case http.StateNew:
-				h.mu.Lock()
-				h.open[c] = struct{}{}
-				h.mu.Unlock()
-			case http.StateClosed, http.StateHijacked:
-				h.done(c)
+		ConnState: func(c net.Conn, state http.ConnState) {
+			h.mu.Lock()
+			switch state {
+			case http.StateNew, http.StateActive, http.StateIdle:
+				h.conns[c] = state
+			case http.StateHijacked, http.StateClosed:
+				delete(h.conns, c)
+			}
+			empty := h.stopping && len(h.conns) == 0
+			h.mu.Unlock()
+			if empty {
+				h.once.Do(func() { close(h.drained) })
 			}
 		},
 	}
@@ -299,25 +330,45 @@ func listen(srv *server, ln net.Listener) *holding {
 	return h
 }
 
-func (h *holding) done(c net.Conn) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	delete(h.open, c)
-}
-
-func (h *holding) answered() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return len(h.open) == 0
-}
-
 func (h *holding) stop() {
 	h.srv.stop()
 	h.ln.Close()
 	<-h.served
-	deadline := time.Now().Add(drainGrace)
-	for !h.answered() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	h.mu.Lock()
+	h.stopping = true
+	empty := len(h.conns) == 0
+	hasIdleOrNew := false
+	for _, st := range h.conns {
+		if st == http.StateNew || st == http.StateIdle {
+			hasIdleOrNew = true
+			break
+		}
+	}
+	h.mu.Unlock()
+	if empty {
+		h.once.Do(func() { close(h.drained) })
+	}
+	if hasIdleOrNew {
+		closeNew := time.AfterFunc(newConnGrace, func() {
+			h.mu.Lock()
+			var stale []net.Conn
+			for c, st := range h.conns {
+				if st == http.StateNew || st == http.StateIdle {
+					stale = append(stale, c)
+				}
+			}
+			h.mu.Unlock()
+			for _, c := range stale {
+				c.Close()
+			}
+		})
+		defer closeNew.Stop()
+	}
+	timer := time.NewTimer(drainGrace)
+	defer timer.Stop()
+	select {
+	case <-h.drained:
+	case <-timer.C:
 	}
 	h.hs.Close()
 }

@@ -26,7 +26,6 @@ var components = map[string]component{
 	"proposal": {"recommendation", "role-analysis", "Proposta · non approvata"},
 	"why":      {"representation", "role-neutral", "Perché questa forma"},
 	"boundary": {"boundary", "role-neutral", "Confine"},
-	"flow":     {"diagram flow", "role-information", "Flusso"},
 }
 
 var evidenceKinds = map[string]component{
@@ -183,7 +182,11 @@ func (p *parser) diagram(n int, kind, title string, body []line) {
 	for i, l := range body {
 		lines[i] = diagram.Line{N: l.n, Text: l.text}
 	}
-	d, errs := diagram.Parse(kind, title, n, lines, p.options)
+	displayTitle := title
+	if displayTitle == "" {
+		displayTitle = diagramNames[kind]
+	}
+	d, errs := diagram.Parse(kind, displayTitle, n, lines, p.options)
 	for _, e := range errs {
 		p.fail(e.Line, "%s", e.Msg)
 	}
@@ -195,32 +198,41 @@ func (p *parser) diagram(n int, kind, title string, body []line) {
 		p.fail(n, "diagram font: %v", err)
 		return
 	}
-	if title == "" {
-		title = diagramNames[kind]
+	svgCache := map[string]string{}
+	svgFor := func(v string) string {
+		if s, ok := svgCache[v]; ok {
+			return s
+		}
+		s := d.SVG(font, v)
+		svgCache[v] = s
+		return s
 	}
 	figure := func(variants []string) string {
 		var b strings.Builder
-		fmt.Fprintf(&b, `<figure class="diagram %s"><figcaption class="content-label role-information">%s</figcaption>`, kind, html.EscapeString(title))
+		fmt.Fprintf(&b, `<figure class="diagram %s"><figcaption class="content-label role-information">%s</figcaption>`, kind, html.EscapeString(displayTitle))
 		if len(variants) == 1 {
-			b.WriteString(d.SVG(font, variants[0]))
+			b.WriteString(svgFor(variants[0]))
 		} else {
 			for _, v := range variants {
 				hidden := " hidden"
 				if v == diagram.Now {
 					hidden = ""
 				}
-				fmt.Fprintf(&b, `<div class="diagram-variant" data-variant="%s"%s>%s</div>`, html.EscapeString(v), hidden, d.SVG(font, v))
+				fmt.Fprintf(&b, `<div class="diagram-variant" data-variant="%s"%s>%s</div>`, html.EscapeString(v), hidden, svgFor(v))
 			}
 		}
 		b.WriteString(`</figure>`)
 		return b.String()
 	}
-	out, repeat := figure([]string{diagram.Now}), ""
+	var out, repeat string
 	switch {
 	case d.Varies() && p.current == "Capire":
+		out = figure([]string{diagram.Now})
 		repeat = figure(d.Variants())
 	case d.Varies():
 		out = figure(d.Variants())
+	default:
+		out = figure([]string{diagram.Now})
 	}
 	if p.used+len(out)+len(repeat) > p.budget {
 		p.fail(n, "::: %s: the round exceeds the %d byte bound", kind, MaxBytes)
@@ -466,9 +478,20 @@ func (p *parser) table(ls []line, i int) int {
 	return end
 }
 
+func trailingEscapedPipe(t string) bool {
+	if !strings.HasSuffix(t, "|") {
+		return false
+	}
+	slashes := 0
+	for i := len(t) - 2; i >= 0 && t[i] == '\\'; i-- {
+		slashes++
+	}
+	return slashes%2 == 1
+}
+
 func (p *parser) cells(l line) []string {
 	t := strings.TrimSpace(l.text)
-	if len(t) < 2 || !strings.HasSuffix(t, "|") || strings.HasSuffix(t, `\|`) {
+	if len(t) < 2 || !strings.HasSuffix(t, "|") || trailingEscapedPipe(t) {
 		p.fail(l.n, "a table row starts and ends with |")
 		return nil
 	}
@@ -476,8 +499,8 @@ func (p *parser) cells(l line) []string {
 	var cell strings.Builder
 	for i := 1; i < len(t)-1; i++ {
 		switch {
-		case t[i] == '\\' && t[i+1] == '|':
-			cell.WriteByte('|')
+		case t[i] == '\\' && i+1 < len(t)-1 && (t[i+1] == '|' || t[i+1] == '\\'):
+			cell.WriteByte(t[i+1])
 			i++
 		case t[i] == '|':
 			cells = append(cells, cell.String())
@@ -495,15 +518,69 @@ func (p *parser) cell(n int, cell string) string {
 	return text
 }
 
+// asciiLower folds ASCII A-Z in place without altering UTF-8 byte lengths,
+// keeping byte offsets valid for slicing the original string.
+func asciiLower(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
 func (p *parser) raw(ls []line, i int) int {
 	end := i
 	for end < len(ls) && ls[end].text != "" {
 		end++
 	}
 	p.out.WriteString(`<div class="raw"><div class="raw-stage">` + "\n")
+	inScript := false
 	for _, l := range ls[i:end] {
-		for _, m := range resourceAttr.FindAllStringSubmatch(l.text, -1) {
-			p.resource(l.n, strings.ToLower(m[1]), html.UnescapeString(m[2]+m[3]+m[4]))
+		scan := l.text
+		lower := asciiLower(scan)
+		if !inScript {
+			if idx := strings.Index(lower, "<script"); idx >= 0 {
+				if gt := strings.IndexByte(lower[idx:], '>'); gt >= 0 {
+					openEnd := idx + gt + 1
+					for _, m := range resourceAttr.FindAllStringSubmatch(scan[:openEnd], -1) {
+						p.resource(l.n, strings.ToLower(m[1]), html.UnescapeString(m[2]+m[3]+m[4]))
+					}
+					if closeIdx := strings.Index(lower[openEnd:], "</script>"); closeIdx >= 0 {
+						after := scan[openEnd+closeIdx+len("</script>"):]
+						for _, m := range resourceAttr.FindAllStringSubmatch(after, -1) {
+							p.resource(l.n, strings.ToLower(m[1]), html.UnescapeString(m[2]+m[3]+m[4]))
+						}
+					} else {
+						inScript = true
+					}
+				} else {
+					for _, m := range resourceAttr.FindAllStringSubmatch(scan, -1) {
+						p.resource(l.n, strings.ToLower(m[1]), html.UnescapeString(m[2]+m[3]+m[4]))
+					}
+				}
+			} else {
+				for _, m := range resourceAttr.FindAllStringSubmatch(scan, -1) {
+					p.resource(l.n, strings.ToLower(m[1]), html.UnescapeString(m[2]+m[3]+m[4]))
+				}
+			}
+		} else if closeIdx := strings.Index(lower, "</script>"); closeIdx >= 0 {
+			inScript = false
+			after := scan[closeIdx+len("</script>"):]
+			for _, m := range resourceAttr.FindAllStringSubmatch(after, -1) {
+				p.resource(l.n, strings.ToLower(m[1]), html.UnescapeString(m[2]+m[3]+m[4]))
+			}
 		}
 		p.out.WriteString(l.text)
 		p.out.WriteString("\n")
@@ -514,8 +591,9 @@ func (p *parser) raw(ls []line, i int) int {
 
 func (p *parser) resource(n int, attr, ref string) {
 	file, _, _ := strings.Cut(strings.TrimPrefix(ref, "./"), "#")
+	file, _, _ = strings.Cut(file, "?")
 	switch {
-	case attr == "src" && strings.HasPrefix(ref, "data:"):
+	case attr == "src" && strings.HasPrefix(strings.ToLower(ref), "data:image/"):
 	case attr != "src" && strings.HasPrefix(ref, "#"):
 	case p.files[file]:
 	default:
@@ -625,18 +703,21 @@ func (p *parser) continuation(l line) {
 }
 
 func inline(s string) string {
-	ticks := strings.Count(s, "`")
 	code := make([]bool, len(s))
-	if ticks%2 == 0 {
-		in := false
-		for i := range len(s) {
-			if s[i] == '`' {
-				in = !in
-				code[i] = true
-				continue
-			}
-			code[i] = in
+	for i := 0; i < len(s); {
+		if s[i] != '`' {
+			i++
+			continue
 		}
+		j := strings.IndexByte(s[i+1:], '`')
+		if j < 0 {
+			break
+		}
+		end := i + 1 + j
+		for k := i; k <= end; k++ {
+			code[k] = true
+		}
+		i = end + 1
 	}
 	strong := map[int]string{}
 	open := -1
@@ -647,7 +728,7 @@ func inline(s string) string {
 		canOpen := i+2 < len(s) && s[i+2] != ' '
 		canClose := i > 0 && s[i-1] != ' '
 		switch {
-		case open >= 0 && canClose:
+		case open >= 0 && canClose && i > open+2:
 			strong[open], strong[i] = "<strong>", "</strong>"
 			open = -1
 		case canOpen:
@@ -656,23 +737,34 @@ func inline(s string) string {
 		i++
 	}
 	var b strings.Builder
+	b.Grow(len(s))
 	in := false
+	plain := 0
+	flush := func(to int) {
+		if plain < to {
+			b.WriteString(html.EscapeString(s[plain:to]))
+		}
+	}
 	for i := 0; i < len(s); i++ {
 		if tag, ok := strong[i]; ok {
+			flush(i)
 			b.WriteString(tag)
 			i++
+			plain = i + 1
 			continue
 		}
 		if code[i] && s[i] == '`' {
+			flush(i)
 			if in {
 				b.WriteString("</code>")
 			} else {
 				b.WriteString("<code>")
 			}
 			in = !in
+			plain = i + 1
 			continue
 		}
-		b.WriteString(html.EscapeString(s[i : i+1]))
 	}
+	flush(len(s))
 	return b.String()
 }

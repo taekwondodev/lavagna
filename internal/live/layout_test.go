@@ -252,7 +252,7 @@ func TestWideWindowCollapsesTheDiscussionToAStrip(t *testing.T) {
 		t.Error("a screenshot dragged onto the strip did not open the discussion")
 	}
 	p.Drop("#thread", []string{dropped})
-	p.WaitFor(`document.querySelector('#thread .message-staged img')`)
+	p.WaitFor(`document.querySelectorAll('#thread .message-staged img').length === 1`)
 }
 
 func TestWideBlocksFitAndExpand(t *testing.T) {

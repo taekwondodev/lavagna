@@ -42,13 +42,9 @@ func (w *firstLine) Write(p []byte) (int, error) {
 }
 
 func newPhaseRun(t *testing.T) *phaseRun {
-
-	home, err := os.MkdirTemp("/tmp", "lavagna-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(home) })
-	t.Setenv("HOME", home)
+	// Keep HOME under /tmp (set once in TestMain) so relay.sock fits the
+	// 104-byte Unix sun_path limit and tests need not mutate process env.
+	home := testHome
 	session := "page-" + conversation.Secret(8)
 	r := &phaseRun{t: t, getenv: func(key string) string {
 		switch key {
@@ -608,7 +604,7 @@ func TestSendFreezesTheDraftOnlyWhileAwaitingItsReply(t *testing.T) {
 
 func TestPausedCallClosesSendAndKeepsTheDraftUntilTheNextCall(t *testing.T) {
 	run := newPhaseRun(t)
-	run.within = 5 * time.Second
+	run.within = time.Second
 	run.call(crashRound, crashFiles())
 	p := cdptest.Start(t).Open(run.url, 1280, 860)
 	p.WaitFor(`document.querySelector('#content')`)

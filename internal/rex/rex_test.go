@@ -41,27 +41,19 @@ type fakeBlock struct {
 }
 
 type fakeState struct {
-	Blocks []fakeBlock `json:"blocks"`
-	Next   int         `json:"next"`
-
-	AnchorSize           *termSize `json:"anchor_size"`
-	FailSplitAfterCreate bool      `json:"fail_split_after_create"`
-	RefuseActions        bool      `json:"refuse_actions"`
+	Blocks               []fakeBlock `json:"blocks"`
+	Next                 int         `json:"next"`
+	FailSplitAfterCreate bool        `json:"fail_split_after_create"`
+	RefuseActions        bool        `json:"refuse_actions"`
 }
 
 type call struct {
-	Tool string            `json:"tool"`
-	Args []string          `json:"args"`
-	Env  map[string]string `json:"env"`
+	Tool string   `json:"tool"`
+	Args []string `json:"args"`
 }
 
 func fakeTool(tool string, args []string) int {
-	entry := call{Tool: tool, Args: args, Env: map[string]string{}}
-	for _, k := range []string{"HOME", "XDG_STATE_HOME", "TERMINAL_BROWSER_CONFIG_DIR", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "TERMINAL_BROWSER_APPDATA", "TERMINAL_BROWSER_PRESENT", "TERMINAL_BROWSER_NO_TELEMETRY"} {
-		if v, ok := os.LookupEnv(k); ok {
-			entry.Env[k] = v
-		}
-	}
+	entry := call{Tool: tool, Args: args}
 	line, _ := json.Marshal(entry)
 	log, _ := os.OpenFile(os.Getenv("FAKE_LOG"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	log.Write(append(line, '\n'))
@@ -80,42 +72,28 @@ func fakeTool(tool string, args []string) int {
 	deny := func() int { fmt.Fprintln(os.Stderr, "boom http://127.0.0.1:41000/SECRETCAP-STDERR"); return 1 }
 
 	rest := args
-	for len(rest) > 0 && strings.HasPrefix(rest[0], "--") {
-		if rest[0] == "--server" || rest[0] == "--timeout" {
+	for len(rest) > 0 && strings.HasPrefix(rest[0], "-") {
+		switch rest[0] {
+		case "--server", "--timeout", "-C", "--client":
+			if len(rest) < 2 {
+				return deny()
+			}
 			rest = rest[2:]
-		} else {
+		default:
 			rest = rest[1:]
 		}
 	}
+	if len(rest) == 0 {
+		return deny()
+	}
 	switch rest[0] {
-	case "api":
-		var in map[string]any
-		json.Unmarshal([]byte(rest[3]), &in)
-		switch rest[2] {
-		case "session.new_split":
-			anchor := slices.IndexFunc(st.Blocks, func(b fakeBlock) bool { return b.ID == in["anchor_id"] && b.Session == in["session_id"] })
-			if anchor < 0 {
-				return deny()
-			}
-			layout, _ := in["layout"].(map[string]any)
-			node, _ := layout["block"].(map[string]any)
-			label, _ := node["label"].(string)
-			st.Next++
-			st.Blocks = append(st.Blocks, fakeBlock{sessionID, block{
-				ID: fmt.Sprintf("block:made%04d", st.Next), Label: label, Placement: "placed",
-				Creator: terminalCreator, Window: windowID, Owner: appID}})
-			save()
-			if st.FailSplitAfterCreate {
-				return deny()
-			}
-			fmt.Println("{}")
-		case "block.method":
-			if in["session_id"] != sessionID || in["block_id"] != anchorID || in["method"] != "size" || st.AnchorSize == nil {
-				return deny()
-			}
-			json.NewEncoder(os.Stdout).Encode(st.AnchorSize)
-		case "session.list_blocks":
-			if in["session_id"] != sessionID {
+	case "block":
+		if len(rest) < 2 {
+			return deny()
+		}
+		switch rest[1] {
+		case "ls":
+			if !slices.Contains(rest, anchorID) {
 				return deny()
 			}
 			out := []block{}
@@ -125,14 +103,69 @@ func fakeTool(tool string, args []string) int {
 				}
 			}
 			json.NewEncoder(os.Stdout).Encode(map[string]any{"blocks": out})
-		case "client.perform":
-			if st.RefuseActions {
+		case "focus":
+			if !slices.Contains(rest, anchorID) {
 				return deny()
 			}
-		case "client.list":
+		default:
+			return deny()
+		}
+	case "split":
+		var blockArg, label string
+		for i := 1; i < len(rest); i++ {
+			if rest[i] == "--" {
+				break
+			}
+			switch rest[i] {
+			case "-b", "--block":
+				if i+1 < len(rest) {
+					blockArg = rest[i+1]
+					i++
+				}
+			case "--label":
+				if i+1 < len(rest) {
+					label = rest[i+1]
+					i++
+				}
+			}
+		}
+		anchor := slices.IndexFunc(st.Blocks, func(b fakeBlock) bool { return b.ID == blockArg && b.Session == sessionID })
+		if anchor < 0 {
+			return deny()
+		}
+		st.Next++
+		made := fmt.Sprintf("block:made%04d", st.Next)
+		st.Blocks = append(st.Blocks, fakeBlock{sessionID, block{
+			ID: made, Label: label, Placement: "placed",
+			Creator: terminalCreator, Window: windowID, Owner: appID,
+		}})
+		save()
+		if st.FailSplitAfterCreate {
+			return deny()
+		}
+		json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"anchor_block_id": blockArg,
+			"block_ids":       []string{made},
+		})
+	case "session":
+		if len(rest) >= 3 && rest[1] == "inspect" && rest[2] == anchorID {
+			json.NewEncoder(os.Stdout).Encode(map[string]any{"session_id": sessionID})
+			return 0
+		}
+		return deny()
+	case "client":
+		if len(rest) >= 2 && rest[1] == "ls" && slices.Contains(rest, anchorID) {
 			fmt.Printf(`{"clients":[{"client_id":"client:cli00001","info":{"kind":"cli","platform":"macos"}},`+
 				`{"client_id":%q,"info":{"kind":"app","platform":"macos"},"session_ids":[%q]}]}`+"\n", appID, sessionID)
+			return 0
 		}
+		return deny()
+	case "do":
+		if st.RefuseActions {
+			return deny()
+		}
+	default:
+		return deny()
 	}
 	return 0
 }
@@ -161,15 +194,15 @@ func newEnv(t *testing.T) *env {
 	t.Setenv("FAKE_STATE", e.state)
 	t.Setenv("FAKE_LOG", e.logPath)
 	t.Cleanup(func() {
-		for _, page := range []string{pageA, pageB} {
-			sum := sha256.Sum256([]byte(page))
-			dir, _ := runtimeDir(e.home, fmt.Sprintf("lavagna-%x", sum[:8]))
-			os.RemoveAll(dir)
+		if d, err := lockDir(); err == nil {
+			for _, page := range []string{pageA, pageB} {
+				sum := sha256.Sum256([]byte(page))
+				os.Remove(filepath.Join(d, fmt.Sprintf("lavagna-%x.lock", sum[:8])))
+			}
 		}
 	})
 	e.write(fakeState{
-		Blocks:     []fakeBlock{{sessionID, block{ID: anchorID, Label: "shell", Placement: "placed", Creator: terminalCreator, Window: windowID, Owner: appID}}},
-		AnchorSize: &termSize{Columns: 141, Rows: 29, CellWidth: 18, CellHeight: 54, Owner: appID},
+		Blocks: []fakeBlock{{sessionID, block{ID: anchorID, Label: "shell", Placement: "placed", Creator: terminalCreator, Window: windowID, Owner: appID}}},
 	})
 	e.target = Capture(e.getenv(nil))
 	if e.target == nil {
@@ -181,7 +214,8 @@ func newEnv(t *testing.T) *env {
 func (e *env) getenv(extra map[string]string) func(string) string {
 	vars := map[string]string{
 		"HOME": e.home, "REX_BIN_DIR": e.bin, "PATH": e.bin,
-		"REX_SERVER": "unix:///tmp/rex%20test/server.sock", "REX_SESSION": sessionID, "REX_BLOCK": anchorID,
+		"REX_SERVER": "unix:///tmp/rex%20test/server.sock", "REX_BLOCK": anchorID,
+		"BROWSER": "rex-open",
 	}
 	for k, v := range extra {
 		vars[k] = v
@@ -201,7 +235,7 @@ func (e *env) read() fakeState {
 	return st
 }
 
-func (e *env) calls(tool string, firstArgs ...string) []call {
+func (e *env) calls(tool string, substr ...string) []call {
 	var out []call
 	f, err := os.Open(e.logPath)
 	if err != nil {
@@ -212,7 +246,7 @@ func (e *env) calls(tool string, firstArgs ...string) []call {
 	for sc.Scan() {
 		var c call
 		json.Unmarshal(sc.Bytes(), &c)
-		if c.Tool == tool && strings.Contains(strings.Join(c.Args, " "), strings.Join(firstArgs, " ")) {
+		if c.Tool == tool && strings.Contains(strings.Join(c.Args, " "), strings.Join(substr, " ")) {
 			out = append(out, c)
 		}
 	}
@@ -231,7 +265,7 @@ func TestCaptureOnlyForCompleteLocalRexContext(t *testing.T) {
 		"browser override": {"BROWSER": "firefox --new-window"},
 		"remote server":    {"REX_SERVER": "tcp://example.com:9000"},
 		"credentialed":     {"REX_SERVER": "unix://user:pw@/tmp/s.sock"},
-		"missing session":  {"REX_SESSION": ""},
+		"missing block":    {"REX_BLOCK": ""},
 		"malformed block":  {"REX_BLOCK": "block:../../x"},
 		"missing server":   {"REX_SERVER": ""},
 		"relative home":    {"HOME": "home"},
@@ -240,8 +274,16 @@ func TestCaptureOnlyForCompleteLocalRexContext(t *testing.T) {
 			t.Errorf("%s: captured a target", name)
 		}
 	}
-	if Capture(e.getenv(map[string]string{"BROWSER": "  "})) == nil {
-		t.Error("blank BROWSER blocked Rex")
+	for name, browser := range map[string]string{
+		"empty":        "",
+		"blank":        "  ",
+		"rex-open":     "rex-open",
+		"abs rex-open": "/opt/rex/bin/rex-open",
+		"rex open":     "rex open",
+	} {
+		if Capture(e.getenv(map[string]string{"BROWSER": browser})) == nil {
+			t.Errorf("%s BROWSER=%q blocked Rex", name, browser)
+		}
 	}
 }
 
@@ -257,11 +299,11 @@ func TestTargetTransportRoundTripsAndRejectsUnsafePayloads(t *testing.T) {
 	}
 	for name, mutate := range map[string]func(map[string]any){
 		"remote server":  func(m map[string]any) { m["server"] = "tcp://example.com:9000" },
-		"malformed id":   func(m map[string]any) { m["session"] = "session:a b" },
+		"malformed id":   func(m map[string]any) { m["anchor"] = "block:a b" },
 		"relative tool":  func(m map[string]any) { m["rex"] = "rex" },
 		"relative home":  func(m map[string]any) { m["home"] = "~/x" },
 		"unknown field":  func(m map[string]any) { m["cmd"] = "x" },
-		"other version":  func(m map[string]any) { m["v"] = 2 },
+		"old version":    func(m map[string]any) { m["v"] = 1 },
 		"relative brows": func(m map[string]any) { m["browser"] = "./terminal-browser" },
 	} {
 		var m map[string]any
@@ -297,7 +339,7 @@ func TestMissingToolsGiveSafeActionableErrors(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if len(e.calls("rex", "session.new_split")) != 0 {
+	if len(e.calls("rex", "split")) != 0 {
 		t.Error("created a panel without its tools")
 	}
 	if Capture(e.getenv(map[string]string{"REX_BIN_DIR": "", "PATH": ""})).rex != "" {
@@ -305,152 +347,44 @@ func TestMissingToolsGiveSafeActionableErrors(t *testing.T) {
 	}
 }
 
-func TestOpenCreatesIsolatedSplitWithoutFocus(t *testing.T) {
+func TestOpenCreatesSplitUsingLatestCLIWithoutWorkarounds(t *testing.T) {
 	e := newEnv(t)
-	t.Setenv("XDG_STATE_HOME", "/preserved/state")
 	if err := e.open(pageA, false); err != nil {
 		t.Fatal(err)
 	}
-	split := onlySplit(t, e)
-	if got := strings.Join(split.call.Args[:4], " "); got != "--server unix:///tmp/rex%20test/server.sock --autostart=false --timeout" {
-		t.Errorf("split does not target the local server without autostart: %q", got)
-	}
-	if split.SessionID != sessionID || split.AnchorID != anchorID || split.Direction != "horizontal" || split.Side != "after" ||
-		split.Ratio != 0.5 || split.Focus == nil || *split.Focus {
-		t.Errorf("split is not an unfocused half to the right of the anchor: %+v", split)
-	}
-	node := split.Layout.Block
-	if node.Flavor != "com.superlogical.terminal.shell" || node.Options.Shell != "none" {
-		t.Errorf("panel is not a terminal started without a shell: %+v", node)
-	}
-	command := strings.Join(node.Options.Command, "\x00")
-	for _, want := range []string{
-		"/usr/bin/env\x00", "open\x00" + pageA + "\x00--no-merge",
-		"TERMINAL_BROWSER_NO_TELEMETRY=1", "TERMINAL_BROWSER_PRESENT=animation", "XDG_RUNTIME_DIR=/tmp/lr-",
-		"TERMINAL_BROWSER_APPDATA=", "TERMINAL_BROWSER_CONFIG_DIR=",
-	} {
-		if !strings.Contains(command, want) {
-			t.Errorf("panel command lacks %q in %q", want, command)
-		}
-	}
-	if !strings.HasPrefix(command, "/usr/bin/env\x00") || strings.Contains(command, "XDG_STATE_HOME") || strings.Contains(command, "\x00HOME=") {
-		t.Errorf("panel command overrides home or state: %q", command)
-	}
-	settings := map[string]string{}
-	for _, c := range e.calls("terminal-browser", "config set") {
-		settings[c.Args[2]] = c.Args[3]
-		if c.Env["HOME"] != os.Getenv("HOME") || c.Env["XDG_STATE_HOME"] != "/preserved/state" {
-			t.Errorf("config set changed HOME or XDG_STATE_HOME: %v", c.Env)
-		}
-		for _, k := range []string{"TERMINAL_BROWSER_CONFIG_DIR", "XDG_DATA_HOME", "XDG_CACHE_HOME", "TERMINAL_BROWSER_APPDATA"} {
-			if !strings.HasPrefix(c.Env[k], e.home) {
-				t.Errorf("%s not isolated under home: %v", k, c.Env)
-			}
-		}
-		if !strings.HasPrefix(c.Env["XDG_RUNTIME_DIR"], "/tmp/lr-") {
-			t.Errorf("runtime not private /tmp: %v", c.Env)
-		}
-	}
-	if len(settings) != 1 || settings["render.fps"] != "30" {
-		t.Errorf("unexpected settings changed: %v; want only render.fps=30", settings)
-	}
-	if len(e.calls("rex", "focus_block")) != 0 {
-		t.Error("an unfocused open focused")
-	}
-}
-
-type splitRequest struct {
-	call      call
-	SessionID string  `json:"session_id"`
-	AnchorID  string  `json:"anchor_id"`
-	Direction string  `json:"direction"`
-	Side      string  `json:"side"`
-	Ratio     float64 `json:"ratio"`
-	Focus     *bool   `json:"focus"`
-	Layout    struct {
-		Block struct {
-			Flavor  string `json:"flavor"`
-			Label   string `json:"label"`
-			Options struct {
-				Shell   string    `json:"shell"`
-				Command []string  `json:"command"`
-				Size    *termSize `json:"size"`
-			} `json:"options"`
-		} `json:"block"`
-	} `json:"layout"`
-}
-
-func onlySplit(t *testing.T, e *env) splitRequest {
-	t.Helper()
-	splits := e.calls("rex", "session.new_split")
+	splits := e.calls("rex", "split")
 	if len(splits) != 1 {
 		t.Fatalf("splits: %d", len(splits))
 	}
-	req := splitRequest{call: splits[0]}
-	if err := json.Unmarshal([]byte(splits[0].Args[len(splits[0].Args)-1]), &req); err != nil {
-		t.Fatal(err)
-	}
-	return req
-}
-
-func TestPanelStartsWithTheDisplayedAnchorCells(t *testing.T) {
-	for name, tc := range map[string]struct {
-		anchor *termSize
-		want   *termSize
-	}{
-		"displayed anchor":     {&termSize{Columns: 141, Rows: 29, CellWidth: 18, CellHeight: 54, Owner: appID}, &termSize{Columns: 70, Rows: 29, CellWidth: 18, CellHeight: 54}},
-		"never displayed":      {&termSize{Columns: 80, Rows: 24, CellWidth: 8, CellHeight: 16}, nil},
-		"size unavailable":     {nil, nil},
-		"no cell measurements": {&termSize{Columns: 80, Rows: 24, Owner: appID}, nil},
+	args := splits[0].Args
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--server unix:///tmp/rex%20test/server.sock --autostart=false --timeout 3s",
+		"split -s " + anchorID + " -b " + anchorID,
+		"--split=right --ratio 50",
+		"--focus=false --shell=none --json",
+		"-- " + filepath.Join(e.bin, "terminal-browser") + " open " + pageA,
 	} {
-		t.Run(name, func(t *testing.T) {
-			e := newEnv(t)
-			st := e.read()
-			st.AnchorSize = tc.anchor
-			e.write(st)
-			if err := e.open(pageA, false); err != nil {
-				t.Fatal(err)
-			}
-			got := onlySplit(t, e).Layout.Block.Options.Size
-			if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
-				t.Errorf("starting size %+v, want %+v", got, tc.want)
-			}
-		})
+		if !strings.Contains(joined, want) {
+			t.Errorf("split args missing %q in %q", want, joined)
+		}
 	}
-}
-
-func TestOpenResetsSavedZoomBeforeCreatingPanel(t *testing.T) {
-	e := newEnv(t)
-	sum := sha256.Sum256([]byte(pageA))
-	profiles := filepath.Join(e.home, ".local", "share", "lavagna", "rex-browser", fmt.Sprintf("lavagna-%x", sum[:8]), "profiles")
-	zoomed := filepath.Join(profiles, "terminal-browser-612f6b28", "Preferences")
-	malformed := filepath.Join(profiles, "broken", "Preferences")
-	for path, content := range map[string]string{
-		zoomed:    `{"partition":{"per_host_zoom_levels":{"1":{"127.0.0.1":6.67}},"default_zoom_level":{}},"browser":{"x":1}}`,
-		malformed: `{"partition":`,
-	} {
-		os.MkdirAll(filepath.Dir(path), 0o700)
-		os.WriteFile(path, []byte(content), 0o600)
+	for _, forbidden := range []string{"--no-merge", "/usr/bin/env", "TERMINAL_BROWSER_", "XDG_"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("split args still contain removed workaround %q: %q", forbidden, joined)
+		}
 	}
-	if err := e.open(pageA, false); err != nil {
-		t.Fatal(err)
+	if got := len(e.calls("rex", "block ls")); got != 1 {
+		t.Errorf("expected exactly 1 block ls call, got %d", got)
 	}
-	var prefs struct {
-		Partition map[string]any `json:"partition"`
-		Browser   map[string]any `json:"browser"`
+	if len(e.calls("terminal-browser")) != 0 {
+		t.Errorf("expected no terminal-browser config calls, got %+v", e.calls("terminal-browser"))
 	}
-	b, _ := os.ReadFile(zoomed)
-	if err := json.Unmarshal(b, &prefs); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(filepath.Join(e.home, ".local", "share", "lavagna", "rex-browser")); !os.IsNotExist(err) {
+		t.Errorf("should not create per-conversation rex-browser profiles")
 	}
-	if _, ok := prefs.Partition["per_host_zoom_levels"]; ok {
-		t.Errorf("saved zoom survived: %s", b)
-	}
-	if _, ok := prefs.Partition["default_zoom_level"]; !ok || prefs.Browser["x"] != 1.0 {
-		t.Errorf("other preferences changed: %s", b)
-	}
-	if b, _ := os.ReadFile(malformed); string(b) != `{"partition":` {
-		t.Errorf("malformed preferences rewritten: %s", b)
+	if len(e.calls("rex", "block focus")) != 0 {
+		t.Error("an unfocused open focused")
 	}
 }
 
@@ -472,7 +406,7 @@ func TestOpenSamePageOnceAndDifferentPagesApart(t *testing.T) {
 	if err := e.open(pageA, false); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(e.calls("rex", "session.new_split")); n != 1 {
+	if n := len(e.calls("rex", "split")); n != 1 {
 		t.Fatalf("one page created %d panels", n)
 	}
 	if err := e.open(pageB, false); err != nil {
@@ -485,21 +419,6 @@ func TestOpenSamePageOnceAndDifferentPagesApart(t *testing.T) {
 	if len(labels) != 2 {
 		t.Fatalf("labels: %v", labels)
 	}
-	configs := e.calls("terminal-browser", "config set")
-	if len(configs) != 2 {
-		t.Fatalf("different pages configured %d browsers, want 2", len(configs))
-	}
-	for _, key := range []string{"TERMINAL_BROWSER_APPDATA", "TERMINAL_BROWSER_CONFIG_DIR", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"} {
-		if configs[0].Env[key] == "" || configs[0].Env[key] == configs[1].Env[key] {
-			t.Errorf("different pages share browser state: %s=%q", key, configs[0].Env[key])
-		}
-	}
-	for _, c := range configs {
-		socket := filepath.Join(c.Env["XDG_RUNTIME_DIR"], "terminal-browser-ffffffff", "agent-browser", "terminal-browser-999999-999.sock")
-		if len(socket) >= 104 {
-			t.Errorf("browser runtime exceeds macOS Unix socket limit: %s", socket)
-		}
-	}
 }
 
 func TestFocusReusesPanelSelectsAppAndRecreatesAfterClose(t *testing.T) {
@@ -510,17 +429,20 @@ func TestFocusReusesPanelSelectsAppAndRecreatesAfterClose(t *testing.T) {
 	if err := e.open(pageA, true); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(e.calls("rex", "session.new_split")); n != 1 {
+	if n := len(e.calls("rex", "split")); n != 1 {
 		t.Fatalf("focus created a panel: %d runs", n)
 	}
-	made := e.read().Blocks[1].ID
-	if got := e.calls("rex", "session.focus_block"); len(got) != 1 || !strings.Contains(strings.Join(got[0].Args, " "), `"block_id":"`+made+`"`) {
-		t.Errorf("focus_block: %+v", got)
+	// Open(false) did 1 block ls; Open(true) on existing panel must do only 1 block ls (2 total).
+	if got := len(e.calls("rex", "block ls")); got != 2 {
+		t.Errorf("block ls calls: %d, want 2", got)
 	}
-	perform := e.calls("rex", "client.perform")
-	want := fmt.Sprintf(`{"action":"session.select","args":{"session_id":%q,"window_id":%q},"client_id":%q}`, sessionID, windowID, appID)
-	if len(perform) != 1 || perform[0].Args[len(perform[0].Args)-1] != want {
-		t.Errorf("perform: %+v", perform)
+	made := e.read().Blocks[1].ID
+	if got := e.calls("rex", "block focus"); len(got) != 1 || !slices.Contains(got[0].Args, made) {
+		t.Errorf("block focus: %+v", got)
+	}
+	doCalls := e.calls("rex", "do session.select")
+	if len(doCalls) != 1 || !slices.Contains(doCalls[0].Args, "session_id="+sessionID) || !slices.Contains(doCalls[0].Args, "window_id="+windowID) || !slices.Contains(doCalls[0].Args, appID) {
+		t.Errorf("do session.select: %+v", doCalls)
 	}
 
 	st := e.read()
@@ -535,7 +457,7 @@ func TestFocusReusesPanelSelectsAppAndRecreatesAfterClose(t *testing.T) {
 	if err := e.open(pageA, true); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(e.calls("rex", "session.new_split")); n != 2 {
+	if n := len(e.calls("rex", "split")); n != 2 {
 		t.Fatalf("closed panel was not recreated: %d runs", n)
 	}
 }
@@ -565,18 +487,20 @@ func TestFailuresAreSafeAndCreateNothingUnrelated(t *testing.T) {
 	}
 
 	gone := *e.target
-	gone.session = "session:other001"
-	check("unknown session", gone.Open(context.Background(), pageA, false))
+	gone.anchor = "block:other001"
+	check("unknown anchor", gone.Open(context.Background(), pageA, false))
 	for name, page := range map[string]string{
 		"remote page":             "https://example.com/SECRETCAP",
 		"arbitrary loopback path": "http://127.0.0.1:41000/not-lavagna",
 		"page query":              pageA + "?secret=SECRETCAP",
+		"empty query":             pageA + "?",
+		"encoded path":            "http://127.0.0.1:41000/s/%30" + capA[1:] + "/",
 		"page fragment":           pageA + "#SECRETCAP",
 		"invalid port":            "http://127.0.0.1:0/s/" + capA + "/",
 	} {
 		check(name, e.target.Open(context.Background(), page, false))
 	}
-	if n := len(e.calls("rex", "session.new_split")); n != 0 {
+	if n := len(e.calls("rex", "split")); n != 0 {
 		t.Errorf("a failed open still created %d panels", n)
 	}
 }

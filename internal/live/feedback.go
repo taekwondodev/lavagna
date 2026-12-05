@@ -32,7 +32,7 @@ func Feedback(getenv func(string) string, out io.Writer, request FeedbackRequest
 		return invalid(out, err.Error())
 	}
 	conversation.Sweep(c, time.Now())
-	lease, err := conversation.Acquire(c)
+	lease, err := conversation.AcquireShared(c)
 	if errors.Is(err, conversation.ErrBusy) {
 		return busy(out, c)
 	}

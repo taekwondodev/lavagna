@@ -161,3 +161,18 @@ func TestAcquireReportsALiveCallAsBusy(t *testing.T) {
 		t.Fatalf("a live call was reported busy after %v", waited)
 	}
 }
+
+func TestAcquireSharedAllowsParallelReaders(t *testing.T) {
+	inCache(t)
+	c := conversationFor(t, "shared")
+	a, err := AcquireShared(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Release()
+	b, err := AcquireShared(c)
+	if err != nil {
+		t.Fatalf("second shared acquire failed: %v", err)
+	}
+	b.Release()
+}

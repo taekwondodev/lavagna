@@ -2,6 +2,7 @@ package live
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,13 +10,17 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/taekwondodev/lavagna/internal/conversation"
 	"github.com/taekwondodev/lavagna/internal/harness"
 	"github.com/taekwondodev/lavagna/internal/witness"
 )
 
-const maxHookPayload = 4 << 20
+const (
+	maxHookPayload    = 4 << 20
+	hermesHookTimeout = 10 * time.Second
+)
 
 func HermesHook(in io.Reader) int {
 
@@ -96,7 +101,10 @@ func HermesHooks(getenv func(string) string, out io.Writer, install bool) int {
 			value, _ := json.Marshal(next)
 			args = []string{"config", "set", key, string(value)}
 		}
-		if b, err := exec.Command("hermes", args...).CombinedOutput(); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), hermesHookTimeout)
+		b, err := exec.CommandContext(ctx, "hermes", args...).CombinedOutput()
+		cancel()
+		if err != nil {
 			return failed("%s: %v: %s", h.event, err, strings.TrimSpace(string(b)))
 		}
 		changed = append(changed, h.event)
@@ -112,7 +120,9 @@ func HermesHooks(getenv func(string) string, out io.Writer, install bool) int {
 }
 
 func hermesConfig(key string) ([]json.RawMessage, error) {
-	cmd := exec.Command("hermes", "config", "get", "--json", key)
+	ctx, cancel := context.WithTimeout(context.Background(), hermesHookTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "hermes", "config", "get", "--json", key)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	b, err := cmd.Output()
@@ -140,7 +150,19 @@ func sameHooks(a, b []json.RawMessage) bool {
 }
 
 func shellWord(s string) string {
-	if !strings.ContainsAny(s, " \t\n'\"\\$`") {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == '/' || c == ':' || c == '@' || c == '%' || c == '+' || c == '=' || c == ',' || c == '-') {
+			safe = false
+			break
+		}
+	}
+	if safe {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"

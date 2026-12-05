@@ -8,10 +8,13 @@ import (
 	"slices"
 )
 
+// missingEm is the fallback advance (in ems) for code points absent from the font cmap.
 const missingEm = 1.1
 
 var be = binary.BigEndian
 
+// Font holds parsed OpenType metrics for single-axis (wght) variable or static fonts:
+// cmap, hmtx advances, fvar/avar weight normalization, HVAR/GDEF deltas, and GPOS PairPos kerning.
 type Font struct {
 	unitsPerEm float64
 	cmap       map[rune]uint16
@@ -34,28 +37,42 @@ func ParseFont(b []byte) (*Font, error) {
 			return nil, fmt.Errorf("font: no %s table", name)
 		}
 	}
-	f := &Font{unitsPerEm: float64(be.Uint16(tables["head"][18:]))}
+	if len(tables["head"]) < 20 || len(tables["hhea"]) < 36 || len(tables["maxp"]) < 6 {
+		return nil, errors.New("font: truncated required table")
+	}
+	upem := be.Uint16(tables["head"][18:])
+	metrics := int(be.Uint16(tables["hhea"][34:]))
+	glyphs := int(be.Uint16(tables["maxp"][4:]))
+	if upem == 0 || metrics == 0 || glyphs == 0 || len(tables["hmtx"]) < 4*metrics {
+		return nil, errors.New("font: invalid metrics tables")
+	}
+	f := &Font{unitsPerEm: float64(upem)}
 	if err := f.parseCmap(tables["cmap"]); err != nil {
 		return nil, err
 	}
-	metrics := int(be.Uint16(tables["hhea"][34:]))
-	glyphs := int(be.Uint16(tables["maxp"][4:]))
 	f.advances = make([]uint16, glyphs)
 	for g := range glyphs {
 		f.advances[g] = be.Uint16(tables["hmtx"][4*min(g, metrics-1):])
 	}
-	if fv := tables["fvar"]; fv != nil {
+	if fv := tables["fvar"]; len(fv) >= 12 {
 		off, count, size := int(be.Uint16(fv[4:])), int(be.Uint16(fv[8:])), int(be.Uint16(fv[10:]))
 		for i := range count {
+			if size < 16 || off+(i+1)*size > len(fv) {
+				break
+			}
 			a := fv[off+i*size:]
 			if string(a[:4]) == "wght" {
 				f.axis = [3]float64{fixed(a[4:]), fixed(a[8:]), fixed(a[12:])}
 			}
 		}
 	}
-	if av := tables["avar"]; av != nil {
-
-		for i := range int(be.Uint16(av[8:])) {
+	// avar maps normalized coordinates for the single wght axis (segment map 0).
+	if av := tables["avar"]; len(av) >= 10 {
+		n := int(be.Uint16(av[8:]))
+		for i := range n {
+			if 10+4*(i+1) > len(av) {
+				break
+			}
 			p := av[10+4*i:]
 			f.avar = append(f.avar, [2]float64{f2dot14(p), f2dot14(p[2:])})
 		}
@@ -173,17 +190,24 @@ func (f *Font) parseCmap(c []byte) error {
 
 func (f *Font) normalize(wght float64) float64 {
 	lo, def, hi := f.axis[0], f.axis[1], f.axis[2]
+	if lo == 0 && def == 0 && hi == 0 {
+		return 0
+	}
 	v := 0.0
 	switch {
-	case wght < def:
+	case wght < def && def > lo:
 		v = -(def - max(wght, lo)) / (def - lo)
-	case wght > def:
+	case wght > def && hi > def:
 		v = (min(wght, hi) - def) / (hi - def)
 	}
 	for i := 1; i < len(f.avar); i++ {
 		a, b := f.avar[i-1], f.avar[i]
 		if v <= b[0] {
-			v = a[1] + (b[1]-a[1])*(v-a[0])/(b[0]-a[0])
+			if b[0] > a[0] {
+				v = a[1] + (b[1]-a[1])*(v-a[0])/(b[0]-a[0])
+			} else {
+				v = b[1]
+			}
 			break
 		}
 	}
@@ -322,9 +346,12 @@ type pairSubtable struct {
 	t        []byte
 	format   int
 	vf1, vf2 uint16
+	s1, s2   int
 	cov      map[uint16]int
 }
 
+// parseKern extracts GPOS PairPos (type 2) and Extension (type 9 wrapping type 2)
+// subtables for the "kern" feature in LookupList order.
 func parseKern(gp []byte) [][]pairSubtable {
 	features := gp[be.Uint16(gp[6:]):]
 	lookupList := gp[be.Uint16(gp[8:]):]
@@ -341,7 +368,6 @@ func parseKern(gp []byte) [][]pairSubtable {
 			}
 		}
 	}
-
 	slices.Sort(lookups)
 	var out [][]pairSubtable
 	for _, li := range lookups {
@@ -358,7 +384,12 @@ func parseKern(gp []byte) [][]pairSubtable {
 			} else if typ != 2 {
 				continue
 			}
-			subs = append(subs, pairSubtable{t: st, format: int(be.Uint16(st)), vf1: be.Uint16(st[4:]), vf2: be.Uint16(st[6:]), cov: coverage(st[be.Uint16(st[2:]):])})
+			vf1, vf2 := be.Uint16(st[4:]), be.Uint16(st[6:])
+			subs = append(subs, pairSubtable{
+				t: st, format: int(be.Uint16(st)),
+				vf1: vf1, vf2: vf2, s1: valueSize(vf1), s2: valueSize(vf2),
+				cov: coverage(st[be.Uint16(st[2:]):]),
+			})
 		}
 		out = append(out, subs)
 	}
@@ -392,9 +423,18 @@ func classOf(c []byte, g uint16) int {
 		}
 		return 0
 	}
-	for i := range int(be.Uint16(c[2:])) {
-		r := c[4+6*i:]
-		if g >= be.Uint16(r) && g <= be.Uint16(r[2:]) {
+	// OpenType ClassDef Format 2 ranges are sorted by startGlyphID.
+	lo, hi := 0, int(be.Uint16(c[2:]))
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		r := c[4+6*mid:]
+		start, end := be.Uint16(r), be.Uint16(r[2:])
+		switch {
+		case g < start:
+			hi = mid
+		case g > end:
+			lo = mid + 1
+		default:
 			return int(be.Uint16(r[4:]))
 		}
 	}
@@ -433,13 +473,23 @@ func (ps pairSubtable) lookup(l, r uint16, store *varStore, n float64) (float64,
 	if !ok {
 		return 0, false
 	}
-	s1, s2 := valueSize(ps.vf1), valueSize(ps.vf2)
+	s1, s2 := ps.s1, ps.s2
 	st := ps.t
 	if ps.format == 1 {
 		set := st[be.Uint16(st[10+2*ci:]):]
 		rec := 2 + s1 + s2
-		for i := range int(be.Uint16(set)) {
-			if pr := set[2+rec*i:]; be.Uint16(pr) == r {
+		// OpenType PairSet records are sorted by secondGlyph.
+		lo, hi := 0, int(be.Uint16(set))
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			pr := set[2+rec*mid:]
+			second := be.Uint16(pr)
+			switch {
+			case r < second:
+				hi = mid
+			case r > second:
+				lo = mid + 1
+			default:
 				return xAdvance(set, pr[2:], ps.vf1, store, n), true
 			}
 		}
@@ -448,6 +498,5 @@ func (ps pairSubtable) lookup(l, r uint16, store *varStore, n float64) (float64,
 	c1 := classOf(st[be.Uint16(st[8:]):], l)
 	c2 := classOf(st[be.Uint16(st[10:]):], r)
 	classes2 := int(be.Uint16(st[14:]))
-
 	return xAdvance(st, st[16+(c1*classes2+c2)*(s1+s2):], ps.vf1, store, n), true
 }

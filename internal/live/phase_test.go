@@ -31,7 +31,7 @@ func TestPhaseRoundRejectsStoredOverflowWithoutPublishingPartialArtifacts(t *tes
 		}
 		return ""
 	}
-	source := "# Large {id=\"large\"}\n## Capire\n" + strings.Repeat("x", 3<<20) + "\n## Decidere\n- [a] A\n- [b] B\n"
+	source := "# Large {id=\"large\"}\n## Capire\n" + strings.Repeat("&", 1300<<10) + "\n## Decidere\n- [a] A\n- [b] B\n"
 	var out bytes.Buffer
 	if code := PhaseRound(getenv, strings.NewReader(source), "", 0, &out, io.Discard); code != exitInvalid || !strings.Contains(out.String(), "6 MiB storage bound") {
 		t.Fatalf("overflow result code %d: %s", code, out.String())
@@ -62,7 +62,7 @@ func TestPhaseRoundRejectsStoredOverflowWithoutPublishingPartialArtifacts(t *tes
 	if err := os.WriteFile(filepath.Join(dir, "large", "image.png"), resource, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sourceWithResource := "# Large {id=\"large\"}\n## Capire\n" + strings.Repeat("x", 2<<20) + "\n<img src=\"large/image.png\" alt=\"\">\n## Decidere\n- [a] A\n- [b] B\n"
+	sourceWithResource := "# Large {id=\"large\"}\n## Capire\n" + strings.Repeat("&", 900<<10) + "\n<img src=\"large/image.png\" alt=\"\">\n## Decidere\n- [a] A\n- [b] B\n"
 	if err := os.WriteFile(filepath.Join(dir, "round.md"), []byte(sourceWithResource), 0o600); err != nil {
 		t.Fatal(err)
 	}

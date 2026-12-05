@@ -77,7 +77,10 @@ type call struct {
 	origin string
 }
 
-var statusLine = regexp.MustCompile(`^lavagna · round (r\d+) · (http://127\.0\.0\.1:\d+)(/s/[0-9a-f]{64}/) · Esc per interrompere$`)
+var (
+	statusLine      = regexp.MustCompile(`^lavagna · round (r\d+) · (http://127\.0\.0\.1:\d+)(/s/[0-9a-f]{64}/)$`)
+	shortStatusLine = regexp.MustCompile(`^lavagna · round (r\d+)$`)
+)
 
 func command(environ []string, src string, args ...string) *exec.Cmd {
 	cmd := exec.Command(binary, append([]string{"round"}, args...)...)
@@ -131,10 +134,43 @@ func spawnCommand(t *testing.T, cmd *exec.Cmd) *call {
 func startRound(t *testing.T, environ []string, src string) *call {
 	t.Helper()
 	c := spawn(t, environ, src)
+	if c.url == "" && shortStatusLine.MatchString(c.first) {
+		c.origin, c.url = savedOrigin(t, environ)
+	}
 	if c.url == "" {
 		t.Fatalf("status line %q", c.first)
 	}
 	return c
+}
+
+func savedOrigin(t *testing.T, environ []string) (origin, pageURL string) {
+	t.Helper()
+	home := ""
+	for _, kv := range environ {
+		if v, ok := strings.CutPrefix(kv, "HOME="); ok {
+			home = v
+		}
+	}
+	for _, sub := range []string{filepath.Join("Library", "Caches", "lavagna"), filepath.Join(".cache", "lavagna")} {
+		matches, _ := filepath.Glob(filepath.Join(home, sub, "*", "state.json"))
+		for _, m := range matches {
+			b, err := os.ReadFile(m)
+			if err != nil {
+				continue
+			}
+			var st struct {
+				Origin *struct {
+					Port int    `json:"port"`
+					Cap  string `json:"cap"`
+				} `json:"origin"`
+			}
+			if json.Unmarshal(b, &st) == nil && st.Origin != nil && st.Origin.Port > 0 && st.Origin.Cap != "" {
+				origin = fmt.Sprintf("http://127.0.0.1:%d", st.Origin.Port)
+				return origin, fmt.Sprintf("%s/s/%s/", origin, st.Origin.Cap)
+			}
+		}
+	}
+	return "", ""
 }
 
 func writeFiles(t *testing.T, dir string, files map[string]string) {
@@ -345,13 +381,44 @@ func TestDeferredQuestionFeedbackAndSelectors(t *testing.T) {
 	environ := env(t, "LAVAGNA_SESSION=deferred")
 	c := startRound(t, environ, decision)
 	roundID, token := c.view()
-	message := strings.Repeat("feedback ", 300)
+	message := strings.Repeat("feedback ", 1000)
 	body := fmt.Sprintf(`{"round":%q,"token":%q,"submission":"s-0123456789abcdef","questions":{"storage":{"choice":"db","messages":[%q]}},"overview":{"messages":["general"]}}`, roundID, token, message)
 	if status := c.post(c.url+"send", c.origin, "application/json", body); status != http.StatusAccepted {
 		t.Fatalf("send %d", status)
 	}
 	if lines, code := c.finish(); code != 0 || len(lines) != 1 || !strings.Contains(lines[0], `"deferred":true`) || !strings.Contains(lines[0], `"messages":1`) {
 		t.Fatalf("deferred outcome: exit %d %q", code, lines)
+	}
+	// Parallel read-only feedback calls must all succeed without busy stalls.
+	var wg sync.WaitGroup
+	errs := make(chan string, 4)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"feedback", "s-0123456789abcdef"}, `"deferred":true`},
+		{[]string{"feedback", "s-0123456789abcdef", "--question=storage"}, `"question":"storage"`},
+		{[]string{"feedback", "s-0123456789abcdef", "--overview"}, `"messages":["general"]`},
+		{[]string{"feedback", "s-0123456789abcdef", "--all"}, `"overview"`},
+	} {
+		wg.Go(func() {
+			cmd := exec.Command(binary, tc.args...)
+			cmd.Env = environ
+			out, err := cmd.Output()
+			if err != nil {
+				errs <- fmt.Sprintf("%v: %v", tc.args, err)
+				return
+			}
+			lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+			if len(lines) != 1 || !strings.Contains(lines[0], tc.want) {
+				errs <- fmt.Sprintf("%v: got %q, want %s", tc.args, lines, tc.want)
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Errorf("parallel feedback failed: %s", e)
 	}
 	lines, code := run(t, environ, "", "feedback", "s-0123456789abcdef")
 	if code != 0 || len(lines) != 1 || !strings.Contains(lines[0], `"deferred":true`) {
@@ -402,7 +469,11 @@ func TestConcurrentFirstCallsConvergeOnOneOwner(t *testing.T) {
 }
 
 func TestSendRefusesUnauthorizedBatches(t *testing.T) {
-	home := t.TempDir()
+	home, err := os.MkdirTemp("/tmp", "lavagna-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
 	environ := func(session string) []string {
 		return []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "BROWSER=true", "LAVAGNA_SESSION=" + session}
 	}
@@ -426,7 +497,7 @@ func TestSendRefusesUnauthorizedBatches(t *testing.T) {
 		{"form post", a.url + "send", a.origin, "application/x-www-form-urlencoded", batch(round, token, "s-0123456789abcdef"), http.StatusUnsupportedMediaType},
 		{"stale round", a.url + "send", a.origin, "application/json", batch("r0", token, "s-0123456789abcdef"), http.StatusConflict},
 		{"stale token", a.url + "send", a.origin, "application/json", batch(round, bToken, "s-0123456789abcdef"), http.StatusConflict},
-		{"cross-session", bPageOnA, a.origin, "application/json", batch(bRound, bToken, "s-0123456789abcdef"), http.StatusConflict},
+		{"cross-session", bPageOnA, a.origin, "application/json", batch(bRound, bToken, "s-0123456789abcdef"), http.StatusForbidden},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -437,10 +508,24 @@ func TestSendRefusesUnauthorizedBatches(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	for range 4 {
-		wg.Go(func() { a.post(a.url+"send", a.origin, "application/json", batch(round, token, "s-00000000000000aa")) })
+	statuses := make([]int, 4)
+	for i := range statuses {
+		wg.Go(func() {
+			statuses[i] = a.post(a.url+"send", a.origin, "application/json", batch(round, token, "s-00000000000000aa"))
+		})
 	}
 	wg.Wait()
+	accepted := 0
+	for _, st := range statuses {
+		if st == http.StatusAccepted {
+			accepted++
+		} else if st != http.StatusOK {
+			t.Errorf("concurrent duplicate send status %d, want 202 or 200", st)
+		}
+	}
+	if accepted != 1 {
+		t.Errorf("concurrent sends accepted %d times (%v), want 1", accepted, statuses)
+	}
 	lines, code := a.finish()
 	if code != 0 || len(lines) != 1 || !strings.Contains(lines[0], `"submission":"s-00000000000000aa"`) {
 		t.Fatalf("concurrent sends: exit %d, output %q", code, lines)
@@ -536,7 +621,11 @@ func TestCloseDeletesTheConversationScreenshots(t *testing.T) {
 }
 
 func TestAnyStartSweepsIdleConversations(t *testing.T) {
-	home := t.TempDir()
+	home, err := os.MkdirTemp("/tmp", "lavagna-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
 	environ := func(session string) []string {
 		return []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "BROWSER=true", "LAVAGNA_SESSION=" + session}
 	}
@@ -650,11 +739,13 @@ func TestHermesHooksReportTheTurn(t *testing.T) {
 			t.Fatalf("hook exit %d, output %q", code, lines)
 		}
 	}
-	cache := filepath.Join(strings.TrimPrefix(environ[0], "HOME="), "Library", "Caches", "lavagna")
+	home := strings.TrimPrefix(environ[0], "HOME=")
 	hook(hermesPayload("on_session_end", "unobserved", `{"completed":true,"failed":false,"interrupted":false}`))
 	hook(`{"hook_event_name":`)
-	if _, err := os.Stat(cache); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("a hook for an unobserved session left state: %v", err)
+	for _, sub := range []string{filepath.Join("Library", "Caches", "lavagna"), filepath.Join(".cache", "lavagna")} {
+		if _, err := os.Stat(filepath.Join(home, sub)); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("a hook for an unobserved session left state: %v", err)
+		}
 	}
 
 	c := startRound(t, environ, decision)
@@ -677,7 +768,7 @@ func TestHermesHooksReportTheTurn(t *testing.T) {
 
 func TestWithinPausesTheCallAndAnEmptyCallResumes(t *testing.T) {
 	environ := env(t, "LAVAGNA_SESSION=within")
-	first := spawn(t, environ, decision, "--within", "2s")
+	first := spawn(t, environ, decision, "--within=600ms")
 	if first.url == "" {
 		t.Fatalf("status line %q", first.first)
 	}
@@ -688,7 +779,7 @@ func TestWithinPausesTheCallAndAnEmptyCallResumes(t *testing.T) {
 		t.Fatalf("exit %d, output %q", code, lines)
 	}
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("waiting after %v, past the declared 2s", elapsed)
+		t.Fatalf("waiting after %v, past the declared 600ms", elapsed)
 	}
 	if got := event(t, first.url, "round"); !strings.Contains(got, `"paused":true`) {
 		t.Fatalf("the relayed page is not paused: %.200s", got)
@@ -698,6 +789,9 @@ func TestWithinPausesTheCallAndAnEmptyCallResumes(t *testing.T) {
 	}
 
 	resumed := startRound(t, environ, "")
+	if resumed.first != "lavagna · round r1" {
+		t.Fatalf("resumed stderr should omit repeated URL, got %q", resumed.first)
+	}
 	if resumed.url != first.url {
 		t.Fatalf("resumed on %s, want %s", resumed.url, first.url)
 	}
@@ -727,7 +821,7 @@ func TestWithinRefusesAMalformedDuration(t *testing.T) {
 }
 
 func TestHarnessDefaultDeadlineAppliesWithoutWithin(t *testing.T) {
-	c := startRound(t, env(t, "CLAUDE_CODE_SESSION_ID=default-deadline", "BASH_DEFAULT_TIMEOUT_MS=2000"), decision)
+	c := startRound(t, env(t, "CLAUDE_CODE_SESSION_ID=default-deadline", "BASH_DEFAULT_TIMEOUT_MS=600"), decision)
 	started := time.Now()
 	lines, code := c.finish()
 	if code != 0 || last(lines) != `{"lavagna":"waiting","round":"r1"}` || time.Since(started) > 2*time.Second {
@@ -807,7 +901,7 @@ func TestHermesHooksInstallIdempotentlyAndRemoveOnlyTheirOwn(t *testing.T) {
 }
 
 func TestWithinIsClampedToTheHarnessMaximum(t *testing.T) {
-	c := spawn(t, env(t, "HERMES_SESSION_ID=clamped", "TERMINAL_MAX_FOREGROUND_TIMEOUT=2"), decision, "--within", "1h")
+	c := spawn(t, env(t, "HERMES_SESSION_ID=clamped", "TERMINAL_MAX_FOREGROUND_TIMEOUT=1"), decision, "--within", "1h")
 	started := time.Now()
 	lines, code := c.finish()
 	if code != 0 || last(lines) != `{"lavagna":"waiting","round":"r1"}` || time.Since(started) > 2*time.Second {

@@ -8,6 +8,10 @@ import (
 
 var submissionID = regexp.MustCompile(`s-[0-9a-f]{8,64}`)
 
+func isSubmissionWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
 type hermesEvent struct {
 	Event       string   `json:"event"`
 	Submissions []string `json:"submissions,omitempty"`
@@ -35,7 +39,17 @@ func HermesObservation(payload []byte) (session string, line []byte, ok bool) {
 		if json.Unmarshal(p.Extra.Result, &result) != nil {
 			result = string(p.Extra.Result)
 		}
-		ids := submissionID.FindAllString(result, -1)
+		matches := submissionID.FindAllStringIndex(result, -1)
+		ids := make([]string, 0, len(matches))
+		for _, m := range matches {
+			if m[0] > 0 && isSubmissionWordByte(result[m[0]-1]) {
+				continue
+			}
+			if m[1] < len(result) && isSubmissionWordByte(result[m[1]]) {
+				continue
+			}
+			ids = append(ids, result[m[0]:m[1]])
+		}
 		if len(ids) == 0 {
 			return "", nil, false
 		}

@@ -19,11 +19,11 @@ An explicit `$BROWSER` command takes priority; lavagna appends the page URL. Oth
 
 ## Use Rex
 
-Install [Rex](https://www.superlogical.com/rex/docs/) with Kitty graphics support and [terminal-browser](https://terminal-browser.com/), then invoke lavagna from the agent's Rex terminal. Rex supplies `REX_SERVER`, `REX_SESSION` and `REX_BLOCK`; no global default-browser change is needed. Set `BROWSER` explicitly to opt out. For notification clicks to select the right app window, enable **Remote Control** in **Rex Settings → Rex Server**; opening a background panel does not need that permission.
+Install [Rex](https://www.superlogical.com/rex/docs/) with Kitty graphics support and [terminal-browser](https://terminal-browser.com/), then invoke lavagna from the agent's Rex terminal. Rex supplies `REX_SERVER` and `REX_BLOCK` (and defaults `BROWSER` to `rex-open`); no global default-browser change is needed. Set `BROWSER` to another browser command to opt out. For notification clicks to select the right app window, enable **Remote Control** in **Rex Settings → Rex Server**; opening a background panel does not need that permission.
 
-Lavagna opens a dedicated terminal-browser panel to the right without taking focus. Later calls find and reuse that conversation's panel, including when another browser already has the page open. Closing the panel lets the next call recreate it beside the invoking terminal. Different conversations get different panels. The UI remains the same web page, not a text-only alternative; a narrow panel uses the existing responsive layout.
+Lavagna opens a dedicated terminal-browser panel to the right without taking focus using `rex split --focus=false --shell=none`. Later calls reuse an already-connected panel without invoking Rex, and recreate the panel beside the invoking terminal if it was closed. Different conversations get different panels. The UI remains the same web page, not a text-only alternative; a narrow panel uses the existing responsive layout.
 
-Each conversation uses its own terminal-browser profile and runtime, so browser state such as zoom does not cross between panels. Each new panel opens at 100% zoom; if an open panel grows enlarged, press Cmd+0 inside it. Profile files are not removed while Chromium is running; [close](#close-or-restart) still clears the connected page's draft and cache. [Security](../SECURITY.md#macos-notification-helper) states the limits of this separation.
+Terminal-browser shares its own browser daemon and settings across panels; [close](#close-or-restart) clears the connected page's draft and cache. [Security](../SECURITY.md#macos-notification-helper) states the trust boundaries.
 
 Only local Unix-socket Rex servers are supported. Missing tools, an unavailable server or an expired destination produce diagnostics without failing the round or silently opening Chrome. Lavagna never installs these dependencies. Start Rex and retry, or set `BROWSER` to choose another opener.
 
@@ -156,7 +156,7 @@ Screenshots must be PNG, JPEG, WebP or GIF, checked by file signature. Lavagna a
 
 A question has `choice` or `answer`, never both; it may also have `messages` and `images`. Empty fields are omitted. Overview contains messages and images. Image paths are absolute and retain draft order.
 
-Above 2 KiB, the result is deferred: choices remain visible, messages and images become counts, and a free-text answer becomes `true`. The full record is retained before success is returned.
+Above 8 KiB, the result is deferred: choices remain visible, messages and images become counts, and a free-text answer becomes `true`. The full record is retained before success is returned.
 
 ```sh
 lavagna feedback s-3f9543fe0510ab8e                  # deferred summary

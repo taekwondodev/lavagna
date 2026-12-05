@@ -49,6 +49,7 @@ const BUILD = document.querySelector('meta[name="lavagna-build"]').content;
 const DRAFT_VERSION = 1;
 const SALVAGED = ['text', 'editor', 'composer', 'free', 'answer', 'messages', 'comments'];
 const RETRY_MS = 250;
+const MAX_RETRY_MS = 1200;
 const COUNTER_FROM = 0.75;
 const MAX_FRAME_HEIGHT = 100000;
 const LINE_SEPARATORS = new RegExp('[' + String.fromCharCode(0x2028, 0x2029) + ']', 'g');
@@ -81,6 +82,12 @@ let sheet = false;
 let collapsed = false;
 let acceptedLive = null;
 let salvaged = '';
+let lastSavedRaw = null;
+let lastOptionSent = '';
+let eventSource = null;
+let retryDelay = RETRY_MS;
+let retryTimer = null;
+let swRegistration = null;
 const renders = new Set();
 
 function blank() {
@@ -97,7 +104,7 @@ function stored() {
   if (raw === null) return {};
   try {
     const value = JSON.parse(raw);
-    if (value && value.version === DRAFT_VERSION) return { record: value };
+    if (value && value.version === DRAFT_VERSION) return { record: value, raw };
   } catch { }
   return { unreadable: raw };
 }
@@ -117,10 +124,23 @@ function salvage(raw) {
 
 function save() {
   if (!record) return;
-  const other = stored().record;
-  if (other && callNumber(other.call) > callNumber(record.call)) return;
+  let currentRaw = null;
+  try { currentRaw = localStorage.getItem(RECORD_KEY); } catch { }
+  if (currentRaw !== null && currentRaw !== lastSavedRaw) {
+    const other = stored().record;
+    if (other && callNumber(other.call) > callNumber(record.call)) return;
+  }
   const delivered = record.delivery && ORDER.indexOf(record.delivery.stage) >= ORDER.indexOf('returned');
-  try { localStorage.setItem(RECORD_KEY, JSON.stringify(delivered ? { ...record, batch: null } : record)); } catch { }
+  const payload = delivered && record.batch ? { ...record, batch: null } : record;
+  try {
+    const serialized = JSON.stringify(payload);
+    if (serialized === currentRaw) {
+      lastSavedRaw = serialized;
+      return;
+    }
+    localStorage.setItem(RECORD_KEY, serialized);
+    lastSavedRaw = serialized;
+  } catch { }
 }
 
 function track(task) {
@@ -256,6 +276,21 @@ function reconcile(prev) {
   for (const id of Object.keys(record.questions)) {
     if (!question(id)) delete record.questions[id];
   }
+  if (record.overview) {
+    record.overview.messages = record.overview.messages.filter(m => !m.from || !received(m.from));
+    record.overview.images = record.overview.images.filter(image => !image.from || !received(image.from));
+  }
+  const batch = record.batch;
+  if (batch && received(batch.submission)) record.batch = null;
+  if (record.delivery && record.delivery.call !== view.call) {
+    const delivered = ORDER.indexOf(record.delivery.stage) >= ORDER.indexOf('returned');
+    if (record.batch && !delivered) restore(record.batch);
+    record.batch = null;
+    record.delivery = null;
+    record.submission = null;
+    inactive = false;
+    refusal = '';
+  }
   for (const q of questions()) {
     const draft = peek(q.id);
     const old = prev && prev.phase.questions.find(p => p.id === q.id);
@@ -270,6 +305,7 @@ function reconcile(prev) {
         draftOf(q.id).notes.push('Chiusa con ' + (decided.choice ? key(q, decided) : 'la risposta libera') + '; la tua bozza ' + named(old, answer) + ' non è stata inviata. Scrivilo qui se vuoi riaprirla.');
       }
       delete draft.answer;
+      delete draft.free;
     } else if (answer && answer.choice && !q.options.some(o => o.id === answer.choice)) {
       draft.notes.push('La tua scelta ' + named(old, answer) + ' non esiste più nella nuova versione');
       delete draft.answer;
@@ -277,28 +313,30 @@ function reconcile(prev) {
       draftOf(q.id).notes.push('La tua scelta ' + key(old, old.answer) + ' non esiste più nella nuova versione');
     }
   }
-  const batch = record.batch;
-  if (batch && received(batch.submission)) record.batch = null;
-  if (record.delivery && record.delivery.call !== view.call) {
-    if (record.batch) restore(record.batch);
-    record.batch = null;
-    record.delivery = null;
-    record.submission = null;
-    inactive = false;
-    refusal = '';
-  }
   record.call = view.call;
 }
 
 function restore(batch) {
   const back = (id, sent) => {
+    if (!sent) return;
     if (id !== OVERVIEW && !question(id)) return;
     const draft = draftOf(id);
     const from = batch.submission;
     draft.messages = (sent.messages || []).map(text => ({ text, from })).concat(draft.messages);
     draft.images = (sent.images || []).map(image => ({ ...image, from })).concat(draft.images);
     const q = question(id);
-    if (q && answerable(q) && !draft.answer && (sent.choice || sent.answer)) draft.answer = sent.choice ? { choice: sent.choice } : { text: sent.answer };
+    if (q && answerable(q) && !draft.answer) {
+      if (sent.choice && q.options.some(o => o.id === sent.choice)) {
+        draft.answer = { choice: sent.choice, key: key(q, { choice: sent.choice }) };
+      } else if (sent.answer) {
+        draft.answer = { text: sent.answer };
+        draft.free = sent.answer;
+        if (active === q.id) {
+          const el = $('#free-text');
+          if (el && el.value !== sent.answer) el.value = sent.answer;
+        }
+      }
+    }
   };
   for (const id in batch.questions) back(id, batch.questions[id]);
   back(OVERVIEW, batch.overview);
@@ -420,6 +458,7 @@ function messageCount(id) { return threadEntries(id).length; }
 function renderRail() {
   if (!view) return;
   const rail = $('#rail');
+  const focusedTarget = rail.contains(document.activeElement) ? document.activeElement.dataset.target : null;
   const groups = [overviewCard()];
   const current = view.phase.round;
   for (let n = 1; n <= current; n++) groups.push(roundGroup(n, current));
@@ -427,6 +466,10 @@ function renderRail() {
   if (planned.length) groups.push(plannedGroup(current + 1, planned));
   groups.push(legend());
   rail.replaceChildren(...groups);
+  if (focusedTarget) {
+    const next = [...rail.querySelectorAll('.card')].find(card => card.dataset.target === focusedTarget);
+    if (next) next.focus({ preventScroll: true });
+  }
 }
 
 function overviewCard() {
@@ -714,9 +757,11 @@ function typeFree(id, value) {
   const q = question(id);
   if (!q || !answerable(q) || frozen()) return;
   const draft = draftOf(id);
+  const was = Boolean(answerOf(q).text && answerOf(q).text.trim()) || Boolean(answerOf(q).choice);
   draft.free = value;
   draft.answer = value.trim() ? { text: value } : {};
-  changed();
+  const now = Boolean(value.trim());
+  changed(was !== now);
   updateDecide(q);
 }
 
@@ -747,6 +792,7 @@ function destroyFrame() {
   if (expanded) expand(false);
   $('#frame-area').replaceChildren();
   content = null;
+  lastOptionSent = '';
   if (snapshotURL) URL.revokeObjectURL(snapshotURL);
   snapshotURL = null;
 }
@@ -757,7 +803,11 @@ function sendOption() {
   if (!q) return;
   const answer = answerOf(q);
   const option = answer.choice || null;
-  content.frame.contentWindow.postMessage({ lavagna: 'option', option, free: !option && Boolean(answer.text && answer.text.trim()) }, '*');
+  const free = !option && Boolean(answer.text && answer.text.trim());
+  const sig = content.id + '\0' + (option || '') + '\0' + free;
+  if (sig === lastOptionSent) return;
+  lastOptionSent = sig;
+  content.frame.contentWindow.postMessage({ lavagna: 'option', option, free }, '*');
 }
 
 function fromFrame(event) {
@@ -790,23 +840,33 @@ function expand(active) {
   content.frame.contentWindow.postMessage({ lavagna: 'expanded', active: expanded, native: page.dataset.expanded === 'native' }, '*');
 }
 
-async function cacheQuestion(q) {
-  const cache = await caches.open(CACHE_NAME);
-  for (const path of q.resources || []) {
+async function cacheQuestion(cache, q) {
+  await Promise.all((q.resources || []).map(async path => {
     const url = new URL(path, location.origin).href;
-    if (await cache.match(url)) continue;
+    if (await cache.match(url)) return;
     const response = await fetch(url);
     if (!response.ok) throw new Error('Question resource unavailable');
     await cache.put(url, response);
-  }
+  }));
 }
 
 async function cacheView(next) {
   const cache = await caches.open(CACHE_NAME);
+  if (next !== view || closed) return;
   await cache.put(VIEW_URL, new Response(JSON.stringify(next), { headers: { 'Content-Type': 'application/json' } }));
-  for (const q of next.phase.questions) {
-    if (q.frame) await cacheQuestion(q).catch(() => { });
-  }
+  const keep = new Set();
+  await Promise.all(next.phase.questions.map(q => {
+    for (const path of q.resources || []) keep.add(new URL(path, location.origin).href);
+    return q.frame ? cacheQuestion(cache, q).catch(() => { }) : null;
+  }));
+  if (next !== view || closed) return;
+  const keys = await cache.keys().catch(() => []);
+  if (next !== view || closed) return;
+  await Promise.all(keys.map(req => {
+    const u = new URL(req.url);
+    if (u.pathname.startsWith('/f/') && !keep.has(req.url)) return cache.delete(req);
+    return null;
+  }));
 }
 
 async function cachedView() {
@@ -840,18 +900,23 @@ async function snapshot(q) {
   const encoded = new Map();
   const scripts = new Map();
   for (const [url, response] of resources) {
-    if (response.headers.get('Content-Type').startsWith('text/css') || url === frameURL) continue;
+    const ctype = response.headers.get('Content-Type') || '';
+    if (ctype.startsWith('text/css') || url === frameURL) continue;
     const blob = await response.clone().blob();
     encoded.set(url, await dataURL(blob));
-    if (response.headers.get('Content-Type').startsWith('text/javascript')) {
+    if (ctype.startsWith('text/javascript')) {
       const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
       scripts.set(url, 'sha256-' + btoa(String.fromCharCode(...new Uint8Array(digest))));
     }
   }
   for (const [url, response] of resources) {
-    if (!response.headers.get('Content-Type').startsWith('text/css')) continue;
+    const ctype = response.headers.get('Content-Type') || '';
+    if (!ctype.startsWith('text/css')) continue;
     const css = (await response.clone().text()).replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/g, (match, doubleQuoted, singleQuoted, unquoted) => {
-      const data = encoded.get(new URL(doubleQuoted ?? singleQuoted ?? unquoted, url).href);
+      const ref = doubleQuoted ?? singleQuoted ?? unquoted;
+      let resolved;
+      try { resolved = new URL(ref, url).href; } catch { return match; }
+      const data = encoded.get(resolved);
       return data ? 'url("' + data + '")' : match;
     });
     encoded.set(url, await dataURL(new Blob([css], { type: 'text/css' })));
@@ -861,7 +926,8 @@ async function snapshot(q) {
   for (const node of doc.querySelectorAll('[src], [href]')) {
     for (const attr of ['src', 'href']) {
       if (!node.hasAttribute(attr)) continue;
-      const resource = new URL(node.getAttribute(attr), frameURL).href;
+      let resource;
+      try { resource = new URL(node.getAttribute(attr), frameURL).href; } catch { continue; }
       const data = encoded.get(resource);
       if (data) node.setAttribute(attr, data);
       if (node.tagName === 'SCRIPT' && scripts.has(resource)) node.setAttribute('integrity', scripts.get(resource));
@@ -869,7 +935,7 @@ async function snapshot(q) {
   }
   const policy = doc.createElement('meta');
   policy.httpEquiv = 'Content-Security-Policy';
-  policy.content = response.headers.get('Content-Security-Policy')
+  policy.content = (response.headers.get('Content-Security-Policy') || '')
     .replace(/(?:sandbox|frame-ancestors)[^;]*;?\s*/g, '')
     .replace("script-src 'self'", 'script-src ' + [...scripts.values()].map(hash => "'" + hash + "'").join(' '))
     .replace("style-src 'self'", "style-src 'self' data:")
@@ -961,10 +1027,10 @@ function toggleSheet() {
   sheet = !sheet;
   $('#page').toggleAttribute('data-sheet', sheet);
   $('#sheet-toggle').setAttribute('aria-expanded', String(sheet));
-  renderDiscussion();
+  refreshViews();
 }
 
-function threadHidden() { return collapsed && WIDE.matches; }
+function threadHidden() { return (collapsed && WIDE.matches) || (!sheet && PHONE.matches); }
 
 function toggleCollapsed() {
   collapsed = !collapsed;
@@ -1014,6 +1080,11 @@ async function upload(file) {
 
 async function attach(files) {
   if (!view || frozen()) return;
+  if (sentThisCall() || view.paused) {
+    imageRefusal = 'Attendi il prossimo round prima di allegare screenshot.';
+    updateComposer();
+    return;
+  }
   imageRefusal = imageProblem(files);
   if (imageRefusal) {
     updateComposer();
@@ -1028,7 +1099,7 @@ async function attach(files) {
   try {
     for (const file of files) added.push(await upload(file));
   } catch (error) {
-    problem = error.message + '. Nessuno screenshot è stato aggiunto.';
+    problem = error.message.replace(/\.+$/, '') + '. Nessuno screenshot è stato aggiunto.';
   } finally {
     uploading -= files.length;
   }
@@ -1051,9 +1122,23 @@ function summary(items) {
   return stagedCount(items) + ' in bozza · ' + parts.slice(0, 4).join(' · ') + (parts.length > 4 ? ' · +' + (parts.length - 4) : '');
 }
 
+function hasSendablePayload() {
+  if (!view) return false;
+  if (stagedMessages(record.overview).length || record.overview.images.length) return true;
+  for (const q of questions()) {
+    if (answerable(q)) {
+      const answer = answerOf(q);
+      if (answer.choice || (answer.text && answer.text.trim())) return true;
+    }
+    const draft = peek(q.id);
+    if (draft && (stagedMessages(draft).length || draft.images.length)) return true;
+  }
+  return false;
+}
+
 function sendBlocker(items, over) {
   if (!live || frozen() || inactive || view.paused || sentThisCall()) return true;
-  return uploading > 0 || over || stagedCount(items) === 0;
+  return uploading > 0 || over || stagedCount(items) === 0 || !hasSendablePayload();
 }
 
 function updateFooter() {
@@ -1167,6 +1252,7 @@ function clearSent() {
     draft.composer = '';
     draft.notes = [];
     delete draft.answer;
+    delete draft.free;
   }
   record.overview = thread();
   composer.value = '';
@@ -1202,7 +1288,7 @@ async function send() {
       refusal = body.error || String(response.status);
       record.delivery = null;
     } else {
-      refusal = 'Invio rifiutato da lavagna: ' + (body.error || response.status) + '. La bozza è conservata.';
+      refusal = 'Invio rifiutato da lavagna: ' + String(body.error || response.status).replace(/\.+$/, '') + '. La bozza è conservata.';
       record.delivery = null;
     }
   } catch {
@@ -1272,8 +1358,10 @@ function apply(next) {
 }
 
 function adopt() {
-  const next = stored().record;
+  const saved = stored();
+  const next = saved.record;
   if (!view || !next || callNumber(next.call) > callNumber(view.call)) return;
+  lastSavedRaw = saved.raw;
   record = next;
   reconcile(view);
   ensureActive();
@@ -1281,9 +1369,11 @@ function adopt() {
   const q = active === OVERVIEW ? null : question(active);
   if (text && q) {
     const draft = peek(q.id);
-    text.value = draft && draft.free !== undefined ? draft.free : answerOf(q).text || '';
+    const want = draft && draft.free !== undefined ? draft.free : answerOf(q).text || '';
+    if (text.value !== want) text.value = want;
   }
-  composer.value = draftOf(active).composer;
+  const wantComp = draftOf(active).composer;
+  if (composer.value !== wantComp) composer.value = wantComp;
   refreshViews();
 }
 
@@ -1303,8 +1393,9 @@ function drainWorker(worker) {
 
 async function forget() {
   await Promise.allSettled([...renders]);
+  if (swRegistration) await swRegistration.catch(() => null);
   let clean = true;
-  try { localStorage.removeItem(RECORD_KEY); } catch { clean = false; }
+  try { localStorage.removeItem(RECORD_KEY); lastSavedRaw = null; } catch { clean = false; }
   try { sessionStorage.removeItem(RELOAD_KEY); } catch { }
   try {
     const registration = await navigator.serviceWorker.getRegistration();
@@ -1320,9 +1411,18 @@ async function forget() {
 }
 
 async function showClosed(token) {
+  if (closed) return;
   closed = true;
   live = false;
   leaving = true;
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
   view = null;
   record = null;
   destroyFrame();
@@ -1332,7 +1432,7 @@ async function showClosed(token) {
   $('#question').hidden = true;
   $('#thread').replaceChildren();
   composer.value = '';
-  for (const id of ['#rail', '#discussion', '#footer', '#waiting']) $(id).hidden = true;
+  for (const id of ['#rail', '#discussion', '#footer', '#waiting', '#salvage']) $(id).hidden = true;
   $('#closed').hidden = false;
   $('#page').dataset.state = 'closed';
   setText($('#phase-title'), '');
@@ -1350,9 +1450,19 @@ async function showClosed(token) {
 
 function connect() {
   if (closed) return;
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
   const source = new EventSource('events');
+  eventSource = source;
   source.addEventListener('round', event => {
-    if (closed) return;
+    if (closed || source !== eventSource) return;
+    retryDelay = RETRY_MS;
     const next = JSON.parse(event.data);
     if (reloadForBuild(next.build)) return;
     live = true;
@@ -1360,11 +1470,12 @@ function connect() {
     noteAccepted();
   });
   source.addEventListener('paused', () => {
-    if (!view) return;
+    if (!view || source !== eventSource) return;
     view.paused = true;
     updateFooter();
   });
   source.addEventListener('receipt', event => {
+    if (source !== eventSource) return;
     const receipt = JSON.parse(event.data);
     const d = delivery();
     if (!d || receipt.submission !== d.submission) return;
@@ -1374,19 +1485,26 @@ function connect() {
     updateFooter();
   });
   source.addEventListener('closed', event => {
+    if (closed || source !== eventSource) return;
     source.close();
+    eventSource = null;
     let token;
     try { token = JSON.parse(event.data).token; } catch { return; }
     showClosed(token);
   });
   source.addEventListener('error', () => {
-    if (leaving) return;
+    if (source !== eventSource || leaving) return;
     const was = live;
     live = false;
-    if (source.readyState === EventSource.CLOSED) detached = true;
-    else {
+    if (source.readyState === EventSource.CLOSED) {
+      eventSource = null;
+      detached = true;
+    } else {
       source.close();
-      setTimeout(connect, RETRY_MS);
+      eventSource = null;
+      const wait = was ? RETRY_MS : retryDelay;
+      retryDelay = Math.min((was ? RETRY_MS : retryDelay) * 2, MAX_RETRY_MS);
+      retryTimer = setTimeout(connect, wait);
     }
     if (view && !sending) markUncertain();
     if (view) {
@@ -1476,12 +1594,24 @@ for (const type of ['dragover', 'drop']) {
 window.addEventListener('message', fromFrame);
 window.addEventListener('beforeunload', () => { leaving = true; });
 window.addEventListener('pagehide', () => { leaving = true; });
-window.addEventListener('pageshow', () => { leaving = closed; });
+window.addEventListener('pageshow', event => {
+  leaving = closed;
+  if (event.persisted && !closed && !live && !detached) {
+    retryDelay = RETRY_MS;
+    connect();
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !closed && !live && !detached) {
+    retryDelay = RETRY_MS;
+    connect();
+  }
+});
 window.addEventListener('storage', event => {
   if (event.key === RECORD_KEY) adopt();
 });
 
-try { navigator.serviceWorker.register('sw.js').catch(() => { }); } catch { }
+try { swRegistration = navigator.serviceWorker.register('sw.js').catch(() => null); } catch { }
 connect();
 cachedView().then(cached => {
   if (cached && !view && !closed) apply(cached);

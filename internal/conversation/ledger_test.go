@@ -236,3 +236,30 @@ func TestArtifactsNameCurrentVersions(t *testing.T) {
 		t.Fatalf("%v", got)
 	}
 }
+
+func TestLedgerEdgeCases(t *testing.T) {
+	// Overview reply in call 1 gets round 1 (not 0).
+	l := apply(t, Ledger{}, Call{
+		Questions: []Version{whole("storage", fileOrDB)},
+		Replies:   []Reply{{Line: 1, Text: "Benvenuto"}},
+	})
+	if len(l.Overview) != 1 || l.Overview[0].Round != 1 {
+		t.Fatalf("call-1 overview reply round = %+v, want 1", l.Overview)
+	}
+	// Answer-only submission is deduplicated on replay.
+	l = l.Accept(Batch{Submission: "s-only", Questions: map[string]Feedback{"storage": {Choice: "file"}}})
+	if replayed := l.Accept(Batch{Submission: "s-only", Questions: map[string]Feedback{}}); !reflect.DeepEqual(replayed, l) {
+		t.Fatalf("answer-only replay mutated ledger: %+v", replayed.Questions["storage"].Answer)
+	}
+	// Cannot both settle and replace same question in one call.
+	refuse(t, l, Call{
+		Settled:   []Settle{{Line: 1, ID: "storage", Why: "ok"}},
+		Questions: []Version{whole("storage", fileOrDB)},
+	}, "cannot be both settled and replaced")
+	// Reopening a settled question alongside a fresh question does not emit a bogus Moved mark.
+	l = apply(t, l, Call{Settled: []Settle{{Line: 1, ID: "storage", Why: "ok"}}})
+	l = apply(t, l, Call{Questions: []Version{whole("storage", fileOrDB), whole("crash", atomicNone)}})
+	if got := l.Questions["storage"].Marks; !reflect.DeepEqual(got, []Marked{{1, Reopened}}) {
+		t.Fatalf("reopened in advancing call marks = %+v, want [{1 reopened}]", got)
+	}
+}

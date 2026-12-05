@@ -47,7 +47,7 @@ func TestStepCallStarted(t *testing.T) {
 
 func TestStepBatchAccepted(t *testing.T) {
 	batch := Batch{Submission: "s-1", Overview: Feedback{Messages: []string{"ok"}}}
-	recordedBatch := Ledger{Round: 1, Overview: []Message{{Author: "user", Round: 1, Submission: "s-1", Text: "ok"}}}
+	recordedBatch := Ledger{Round: 1, Overview: []Message{{Author: "user", Round: 1, Submission: "s-1", Text: "ok"}}, Submissions: []string{"s-1"}}
 	check(t, []transition{
 		{"the live call accepts its batch into the ledger", State{Origin: &recorded, Calls: 1, Live: "c1", Ledger: Ledger{Round: 1}}, BatchAccepted{batch},
 			State{Origin: &recorded, Calls: 1, Live: "c1", Accepted: "s-1", Ledger: recordedBatch}},

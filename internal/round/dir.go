@@ -169,10 +169,10 @@ func readExactly(root *os.Root, name string, size int64) ([]byte, error) {
 }
 
 func Repository(wd string) Excerpter {
+	top, rootErr := gitRoot(wd)
 	return func(name string, from, to int) (string, error) {
-		top, err := gitRoot(wd)
-		if err != nil {
-			return "", err
+		if rootErr != nil {
+			return "", rootErr
 		}
 		root, err := os.OpenRoot(top)
 		if err != nil {

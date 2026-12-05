@@ -74,13 +74,41 @@ type PhaseOption struct {
 }
 
 var (
-	phaseIDRE     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
-	phaseMetaRE   = regexp.MustCompile(`^(.*?)\s+\{id="([^"]+)"(?:\s+after="([^"]*)")?\}$`)
-	phaseOptionRE = regexp.MustCompile(`^- \[([^\]]+)\]\s*(.*)$`)
-	callElementRE = regexp.MustCompile(`^::: (phase|reply|settled)(?:\s+(.*))?$`)
+	phaseIDRE        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
+	phaseMetaRE      = regexp.MustCompile(`^(.*?)\s+\{id="([^"]+)"(?:\s+after="([^"]*)")?\}$`)
+	phaseMetaAfterRE = regexp.MustCompile(`^(.*?)\s+\{after="([^"]*)"\s+id="([^"]+)"\}$`)
+	phaseOptionRE    = regexp.MustCompile(`^- \[([^\]]+)\]\s*(.*)$`)
+	callElementRE    = regexp.MustCompile(`^::: (phase|reply|settled)(?:\s+(.*))?$`)
 )
 
+func parseQuestionHeading(text string) (title, id string, after []string, ok bool) {
+	if m := phaseMetaRE.FindStringSubmatch(text); m != nil {
+		return strings.TrimSpace(m[1]), m[2], strings.Fields(m[3]), true
+	}
+	if m := phaseMetaAfterRE.FindStringSubmatch(text); m != nil {
+		return strings.TrimSpace(m[1]), m[3], strings.Fields(m[2]), true
+	}
+	return "", "", nil, false
+}
+
 func ParsePhase(src []byte) (Phase, []string) { return ParsePhaseKnown(src, nil) }
+
+func hasClosingFence(lines []string, from int) bool {
+	for j := from; j < len(lines); j++ {
+		if strings.TrimRight(lines[j], " \t") == ":::" {
+			return true
+		}
+	}
+	return false
+}
+
+func isChapterHeading(line string) bool {
+	if !strings.HasPrefix(line, "## ") {
+		return false
+	}
+	name := strings.TrimSpace(line[3:])
+	return name == "Capire" || name == "Confrontare" || name == "Decidere"
+}
 
 func ParsePhaseKnown(src []byte, prior map[string][]string) (Phase, []string) {
 	phase := Phase{Budget: MaxBytes - len(src)}
@@ -99,8 +127,26 @@ func ParsePhaseKnown(src []byte, prior map[string][]string) (Phase, []string) {
 	var errs []string
 
 	inQuestion, skip := false, false
+	inBlock, inRaw := false, false
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimRight(lines[i], " \t")
+		if inQuestion {
+			if inBlock {
+				if line == ":::" {
+					inBlock = false
+				}
+				sections[len(sections)-1].body = append(sections[len(sections)-1].body, line)
+				continue
+			}
+			if inRaw {
+				if line == "" || isChapterHeading(line) || (strings.HasPrefix(line, "# ") && func() bool { _, _, _, ok := parseQuestionHeading(strings.TrimSpace(line[2:])); return ok }()) {
+					inRaw = false
+				} else {
+					sections[len(sections)-1].body = append(sections[len(sections)-1].body, line)
+					continue
+				}
+			}
+		}
 		if m := callElementRE.FindStringSubmatch(line); m != nil {
 			end := i + 1
 			for end < len(lines) && strings.TrimRight(lines[end], " \t") != ":::" {
@@ -115,14 +161,13 @@ func ParsePhaseKnown(src []byte, prior map[string][]string) (Phase, []string) {
 			continue
 		}
 		if strings.HasPrefix(line, "# ") {
-			m := phaseMetaRE.FindStringSubmatch(strings.TrimSpace(line[2:]))
-			inQuestion, skip = m != nil, m == nil
-			if m == nil {
+			title, id, after, ok := parseQuestionHeading(strings.TrimSpace(line[2:]))
+			inQuestion, skip = ok, !ok
+			if !ok {
 				errs = append(errs, fmt.Sprintf("round.md:%d: title needs {id=\"…\"}", i+1))
 				continue
 			}
-			after := strings.Fields(m[3])
-			sections = append(sections, section{line: i + 1, title: strings.TrimSpace(m[1]), id: m[2], after: after})
+			sections = append(sections, section{line: i + 1, title: title, id: id, after: after})
 			continue
 		}
 		if !inQuestion {
@@ -130,6 +175,11 @@ func ParsePhaseKnown(src []byte, prior map[string][]string) (Phase, []string) {
 				errs = append(errs, fmt.Sprintf("round.md:%d: content outside a question", i+1))
 			}
 			continue
+		}
+		if strings.HasPrefix(line, "::: ") && line != ":::" && hasClosingFence(lines, i+1) {
+			inBlock = true
+		} else if rawHTML.MatchString(line) {
+			inRaw = true
 		}
 		sections[len(sections)-1].body = append(sections[len(sections)-1].body, line)
 	}
@@ -165,9 +215,6 @@ func ParsePhaseKnown(src []byte, prior map[string][]string) (Phase, []string) {
 			if strings.Contains(line, "{ref=") || dataRef.MatchString(line) {
 				errs = append(errs, fmt.Sprintf("round.md:%d: anchors are not supported", ln))
 			}
-			if strings.HasPrefix(line, "# ") {
-				errs = append(errs, fmt.Sprintf("round.md:%d: level-1 headings start questions", ln))
-			}
 		}
 		q := PhaseQuestion{ID: s.id, Title: s.title, After: s.after, Source: strings.Join(s.body, "\n"), StartLine: s.line}
 		q.Planned = strings.TrimSpace(q.Source) == ""
@@ -182,7 +229,7 @@ func ParsePhaseKnown(src []byte, prior map[string][]string) (Phase, []string) {
 	currentID := map[string]bool{}
 	for id, after := range prior {
 		graph[id] = after
-		lineByID[id] = 1
+		lineByID[id] = 0
 	}
 	for i, q := range phase.Questions {
 		graph[q.ID] = q.After
@@ -198,12 +245,15 @@ func ParsePhaseKnown(src []byte, prior map[string][]string) (Phase, []string) {
 			for i, active := range stack {
 				if active == id {
 					for _, candidate := range stack[i:] {
-						if currentID[candidate] && (line == 1 || lineByID[candidate] < line) {
+						if currentID[candidate] && (line == 0 || lineByID[candidate] < line) {
 							line = lineByID[candidate]
 						}
 					}
 					break
 				}
+			}
+			if line == 0 {
+				line = 1
 			}
 			errs = append(errs, fmt.Sprintf("round.md:%d: dependency cycle involving question %s", line, id))
 			return
@@ -308,8 +358,12 @@ func AttachPhaseFiles(phase *Phase, files []File) []string {
 			errs = append(errs, fmt.Sprintf("%s: resource must be under DIR/<question-id>/", file.Name))
 			continue
 		}
+		if q.Planned {
+			errs = append(errs, fmt.Sprintf("%s: planned question %q cannot own resources", file.Name, q.ID))
+			continue
+		}
 		ext := strings.ToLower(path.Ext(name))
-		if ext != ".js" && ext != ".css" && ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".gif" && ext != ".webp" && ext != ".svg" {
+		if _, ok := Types[ext]; !ok {
 			errs = append(errs, fmt.Sprintf("%s: unsupported question resource", file.Name))
 			continue
 		}
@@ -328,15 +382,33 @@ func parseQuestionBody(q *PhaseQuestion, start int, errs *[]string) {
 	recommended := 0
 	current := -1
 	var lead, reason []string
-	for i, line := range strings.Split(q.Source, "\n") {
+	bodyLines := strings.Split(q.Source, "\n")
+	inBlock, inRaw := false, false
+	for i, line := range bodyLines {
 		ln := start + 1 + i
+		if inBlock {
+			if line == ":::" {
+				inBlock = false
+			}
+			continue
+		}
+		if inRaw {
+			if line == "" || isChapterHeading(line) {
+				inRaw = false
+				if line == "" {
+					continue
+				}
+			} else {
+				continue
+			}
+		}
 		if chapter == "" && !strings.HasPrefix(line, "## ") && strings.TrimSpace(line) != "" {
 			lead = append(lead, strings.TrimSpace(line))
 		}
 		if strings.HasPrefix(line, "## ") {
 			name := strings.TrimSpace(line[3:])
 			if name != "Capire" && name != "Confrontare" && name != "Decidere" {
-				*errs = append(*errs, fmt.Sprintf("round.md:%d: unknown chapter %q", ln, name))
+				*errs = append(*errs, fmt.Sprintf("round.md:%d: unknown chapter %q (use Capire, Confrontare or Decidere)", ln, name))
 				continue
 			}
 			if seenChapter[name] || chapterOrder[name] < lastChapter {
@@ -351,8 +423,14 @@ func parseQuestionBody(q *PhaseQuestion, start int, errs *[]string) {
 			*errs = append(*errs, fmt.Sprintf("round.md:%d: content heading must be inside a chapter", ln))
 		}
 		if chapter != "Decidere" {
+			if strings.HasPrefix(line, "::: ") && line != ":::" && hasClosingFence(bodyLines, i+1) {
+				inBlock = true
+			} else if rawHTML.MatchString(line) {
+				inRaw = true
+			}
 			continue
 		}
+		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(line, "- ") {
 			m := phaseOptionRE.FindStringSubmatch(line)
 			if m == nil {
@@ -387,7 +465,7 @@ func parseQuestionBody(q *PhaseQuestion, start int, errs *[]string) {
 			}
 			q.Options = append(q.Options, PhaseOption{ID: id, Label: label, Recommended: rec})
 			current = len(q.Options) - 1
-		} else if strings.Contains(line, "=>") {
+		} else if strings.HasPrefix(trimmed, "=>") {
 			if !strings.HasPrefix(line, "  ") {
 				*errs = append(*errs, fmt.Sprintf("round.md:%d: => effect lines must be indented", ln))
 			}
@@ -395,28 +473,28 @@ func parseQuestionBody(q *PhaseQuestion, start int, errs *[]string) {
 				*errs = append(*errs, fmt.Sprintf("round.md:%d: effect line must follow an option", ln))
 				continue
 			}
-			if strings.Count(line, "=>") > 1 || effects[current] {
+			if effects[current] {
 				*errs = append(*errs, fmt.Sprintf("round.md:%d: at most one => effect per option", ln))
 				continue
 			}
 			effects[current] = true
-			q.Options[current].Effect = strings.TrimSpace(strings.SplitN(line, "=>", 2)[1])
+			q.Options[current].Effect = strings.TrimSpace(strings.TrimPrefix(trimmed, "=>"))
 		} else if strings.HasPrefix(line, "  ") && current >= 0 {
-			q.Options[current].Detail = strings.TrimSpace(q.Options[current].Detail + " " + strings.TrimSpace(line))
-		} else if strings.TrimSpace(line) != "" {
-			reason = append(reason, strings.TrimSpace(line))
+			q.Options[current].Detail = strings.TrimSpace(q.Options[current].Detail + " " + trimmed)
+		} else if trimmed != "" {
+			current = -1
+			reason = append(reason, trimmed)
 		}
 	}
 	q.Lead = strings.Join(lead, "\n")
 	q.Reason = strings.Join(reason, "\n")
-	if len(q.Options) < 2 || len(q.Options) > 6 {
+	if len(q.Options) == 0 {
+		*errs = append(*errs, fmt.Sprintf("round.md:%d: non-planned question needs ## Decidere options", start))
+	} else if len(q.Options) < 2 || len(q.Options) > 6 {
 		*errs = append(*errs, fmt.Sprintf("round.md:%d: question needs 2 to 6 options", start))
 	}
 	if recommended > 1 {
 		*errs = append(*errs, fmt.Sprintf("round.md:%d: at most one option may be recommended", start))
-	}
-	if len(q.Options) == 0 {
-		*errs = append(*errs, fmt.Sprintf("round.md:%d: non-planned question needs ## Decidere options", start))
 	}
 }
 
@@ -487,11 +565,37 @@ func RenderPhase(phase *Phase, excerpt Excerpter, recap []RecapRow) []string {
 			}
 			body = nil
 		}
-		for j, text := range strings.Split(q.Source, "\n") {
+		sourceLines := strings.Split(q.Source, "\n")
+		inBlock, inRaw := false, false
+		for j, text := range sourceLines {
+			if inBlock {
+				if text == ":::" {
+					inBlock = false
+				}
+				body = append(body, line{n: q.StartLine + 1 + j, text: text})
+				continue
+			}
+			if inRaw {
+				if text == "" || isChapterHeading(text) {
+					inRaw = false
+					if text == "" {
+						body = append(body, line{n: q.StartLine + 1 + j, text: text})
+						continue
+					}
+				} else {
+					body = append(body, line{n: q.StartLine + 1 + j, text: text})
+					continue
+				}
+			}
 			if strings.HasPrefix(text, "## ") {
 				flush()
 				chapter = strings.TrimSpace(strings.TrimPrefix(text, "## "))
 				continue
+			}
+			if strings.HasPrefix(text, "::: ") && text != ":::" && hasClosingFence(sourceLines, j+1) {
+				inBlock = true
+			} else if rawHTML.MatchString(text) {
+				inRaw = true
 			}
 			body = append(body, line{n: q.StartLine + 1 + j, text: text})
 		}

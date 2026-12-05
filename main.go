@@ -83,12 +83,18 @@ func runCommand(args []string) int {
 		dir, within := "", time.Duration(0)
 		for i := 1; i < len(args); i++ {
 			switch {
-			case args[i] == "--within" && within == 0:
-				if i+1 >= len(args) {
-					return live.Usage(os.Stdout, withinUsage)
+			case (args[i] == "--within" || strings.HasPrefix(args[i], "--within=")) && within == 0:
+				var raw string
+				if v, ok := strings.CutPrefix(args[i], "--within="); ok {
+					raw = v
+				} else {
+					if i+1 >= len(args) {
+						return live.Usage(os.Stdout, withinUsage)
+					}
+					i++
+					raw = args[i]
 				}
-				i++
-				d, err := time.ParseDuration(args[i])
+				d, err := time.ParseDuration(raw)
 				if err != nil || d <= 0 {
 					return live.Usage(os.Stdout, withinUsage)
 				}
@@ -115,17 +121,23 @@ func runCommand(args []string) int {
 				return live.Usage(os.Stdout, usage)
 			}
 			selected = true
-			switch args[i] {
-			case "--all":
+			switch {
+			case args[i] == "--all":
 				request.All = true
-			case "--overview":
+			case args[i] == "--overview":
 				request.Overview = true
-			case "--question":
+			case args[i] == "--question":
 				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 					return live.Usage(os.Stdout, "--question requires an ID")
 				}
 				i++
 				request.Question = args[i]
+			case strings.HasPrefix(args[i], "--question="):
+				id := strings.TrimPrefix(args[i], "--question=")
+				if id == "" || strings.HasPrefix(id, "-") {
+					return live.Usage(os.Stdout, "--question requires an ID")
+				}
+				request.Question = id
 			default:
 				return live.Usage(os.Stdout, usage)
 			}

@@ -132,6 +132,7 @@ func TestClaudeSeparatesInterruptionsAndSidechains(t *testing.T) {
 		{"a sidechain ends no turn", []string{result, `{"type":"assistant","isSidechain":true,"message":{"stop_reason":"end_turn","content":[]}}`}, []verdict{received, watching}},
 		{"a prompt is not an interruption", []string{`{"type":"user","message":{"content":"continua"}}`}, []verdict{watching}},
 		{"a streaming entry without a stop reason", []string{`{"type":"assistant","message":{"stop_reason":null,"content":[]}}`}, []verdict{watching}},
+		{"interruption in same entry after tool_result", []string{`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"` + witnesstest.Placeholder + `"},{"type":"text","text":"[Request interrupted by user]"}]}}`}, []verdict{aborted}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -225,5 +226,14 @@ func TestHermesReadsItsEvents(t *testing.T) {
 				t.Fatalf("verdicts %v, want %v", got, c.want)
 			}
 		})
+	}
+}
+
+func TestHermesExtractsAdjacentSubmissionIDs(t *testing.T) {
+	payload := `{"hook_event_name":"post_tool_call","session_id":"sess-1","extra":{"result":"s-01234567,s-89abcdef foo-s-11111111 s-22222222bar"}}`
+	session, line, ok := HermesObservation([]byte(payload))
+	want := `{"event":"tool","submissions":["s-01234567","s-89abcdef"]}`
+	if !ok || session != "sess-1" || string(line) != want {
+		t.Fatalf("HermesObservation = %q, %s, %v; want sess-1, %s", session, line, ok, want)
 	}
 }

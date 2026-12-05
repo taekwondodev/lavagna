@@ -43,7 +43,8 @@ func (p *parser) sequence(n int, lines []Line) {
 		return
 	}
 	declared := false
-	if len(lines) > 0 && !noteRE.MatchString(lines[0].Text) && !messageRE.MatchString(lines[0].Text) {
+	if len(lines) > 0 && !noteRE.MatchString(lines[0].Text) && !messageRE.MatchString(lines[0].Text) &&
+		(strings.Contains(lines[0].Text, "|") || !strings.ContainsAny(lines[0].Text, ":>")) {
 		declared = true
 		for _, segment := range strings.Split(lines[0].Text, "|") {
 			e, name := p.element(lines[0].N, strings.TrimSpace(segment))
@@ -85,10 +86,14 @@ func (p *parser) sequence(n int, lines []Line) {
 			p.fail(l.N, "a sequence line is A -> B: text, A --> B: text or note A: text")
 			continue
 		}
-		if s.from < 0 || s.to < 0 {
+		if s.from < 0 || (!s.note && s.to < 0) {
 			continue
 		}
-		p.presentIn(l.N, s.element, "participant", p.d.participants, s.from, s.to)
+		if s.note {
+			p.presentIn(l.N, s.element, "participant", p.d.participants, s.from)
+		} else {
+			p.presentIn(l.N, s.element, "participant", p.d.participants, s.from, s.to)
+		}
 		p.d.steps = append(p.d.steps, s)
 	}
 	if len(p.d.participants) > maxParticipants {

@@ -105,6 +105,7 @@ func TestDeadlineFollowsTheHarnessLimit(t *testing.T) {
 		{"hermes clamps to its maximum", Hermes, nil, time.Hour, 10 * time.Minute},
 		{"hermes configured maximum", Hermes, map[string]string{"TERMINAL_MAX_FOREGROUND_TIMEOUT": "60"}, 5 * time.Minute, time.Minute},
 		{"hermes default under a low maximum", Hermes, map[string]string{"TERMINAL_MAX_FOREGROUND_TIMEOUT": "60"}, 0, time.Minute},
+		{"overflowing setting falls back", ClaudeCode, map[string]string{"BASH_DEFAULT_TIMEOUT_MS": "999999999999999"}, 0, 2 * time.Minute},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
