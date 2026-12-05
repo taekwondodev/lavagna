@@ -2,6 +2,8 @@ package harness
 
 import (
 	"errors"
+	"math"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -59,10 +61,12 @@ func Resolve(getenv func(string) string, owner func() string) (Harness, error) {
 		return found[0], nil
 	}
 	kind := ownerKind(owner(), HermesHome(getenv))
-	for _, want := range []Kind{kind, Pi} {
-		for _, h := range found {
-			if h.Kind == want {
-				return h, nil
+	if kind != "" {
+		for _, want := range []Kind{kind, Pi} {
+			for _, h := range found {
+				if h.Kind == want {
+					return h, nil
+				}
 			}
 		}
 	}
@@ -70,10 +74,13 @@ func Resolve(getenv func(string) string, owner func() string) (Harness, error) {
 }
 
 func ownerKind(exe, hermes string) Kind {
+	if exe == "" {
+		return ""
+	}
 	switch {
 	case filepath.Base(exe) == "claude":
 		return ClaudeCode
-	case exe != "" && hermes != "" && strings.HasPrefix(exe, hermes+string(filepath.Separator)):
+	case hermes != "" && strings.HasPrefix(exe, hermes+string(filepath.Separator)):
 		return Hermes
 	}
 	return Pi
@@ -103,11 +110,26 @@ func claudeTranscript(getenv func(string) string, session string) string {
 		}
 		dir = filepath.Join(home, ".claude")
 	}
-	matches, err := filepath.Glob(filepath.Join(dir, "projects", "*", session+".jsonl"))
-	if err != nil || len(matches) != 1 {
+	projects := filepath.Join(dir, "projects")
+	entries, err := os.ReadDir(projects)
+	if err != nil {
 		return ""
 	}
-	return matches[0]
+	target := session + ".jsonl"
+	var match string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		candidate := filepath.Join(projects, e.Name(), target)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			if match != "" {
+				return ""
+			}
+			match = candidate
+		}
+	}
+	return match
 }
 
 func HermesHome(getenv func(string) string) string {
@@ -141,7 +163,7 @@ func (h Harness) Deadline(getenv func(string) string, within time.Duration) time
 
 func setting(getenv func(string) string, name string, unit, fallback time.Duration) time.Duration {
 	n, err := strconv.ParseInt(strings.TrimSpace(getenv(name)), 10, 64)
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || n > math.MaxInt64/int64(unit) {
 		return fallback
 	}
 	return time.Duration(n) * unit

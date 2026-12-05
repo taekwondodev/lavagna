@@ -189,34 +189,6 @@ func (b batch) ledgerBatch() conversation.Batch {
 	return out
 }
 
-func (b batch) deferredPhaseLine() phaseOutcomeLine {
-	questions := map[string]phaseQuestionLine{}
-	for id, f := range b.questions {
-		line := phaseQuestionLine{Choice: f.Choice}
-		if f.Answer != "" {
-			line.Answer = true
-		}
-		if len(f.Messages) > 0 {
-			line.Messages = len(f.Messages)
-		}
-		if len(f.Images) > 0 {
-			line.Images = len(f.Images)
-		}
-		questions[id] = line
-	}
-	var overview *phaseQuestionLine
-	if len(b.overview.Messages) > 0 || len(b.overview.Images) > 0 {
-		overview = &phaseQuestionLine{}
-		if len(b.overview.Messages) > 0 {
-			overview.Messages = len(b.overview.Messages)
-		}
-		if len(b.overview.Images) > 0 {
-			overview.Images = len(b.overview.Images)
-		}
-	}
-	return phaseOutcomeLine{Lavagna: "feedback", Round: b.round, Submission: b.submission, Deferred: true, Questions: questions, Overview: overview}
-}
-
 type upload struct {
 	path        string
 	contentType string
@@ -417,7 +389,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /s/{cap}/assets/{file...}", s.capable(s.asset))
 	mux.HandleFunc("GET /s/{cap}/events", s.capable(s.events))
 	mux.HandleFunc("POST /s/{cap}/close-ack", s.capable(s.closeAck))
-	mux.HandleFunc("POST /s/{cap}/send", s.send)
+	mux.HandleFunc("POST /s/{cap}/send", s.capable(s.send))
 	mux.HandleFunc("GET /f/{key}/{file...}", s.framed)
 	mux.HandleFunc("POST /s/{cap}/images", s.capable(s.attachImage))
 	mux.HandleFunc("GET /s/{cap}/images/{id}", s.capable(s.image))
@@ -462,7 +434,6 @@ func (s *server) asset(w http.ResponseWriter, r *http.Request) {
 func (s *server) framed(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSuffix(r.PathValue("file"), "/")
 	question, name, _ := strings.Cut(name, "/")
-	name = strings.TrimPrefix(name, question+"/")
 	f := s.frames[question]
 	if f == nil || !same(r.PathValue("key"), f.key) {
 		http.NotFound(w, r)
@@ -479,6 +450,11 @@ func (s *server) framed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	file, ok := f.files[name]
+	if !ok {
+		if trimmed, had := strings.CutPrefix(name, question+"/"); had {
+			file, ok = f.files[trimmed]
+		}
+	}
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -784,18 +760,20 @@ func (s *server) attachImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.openLocked(w, r) {
-		return
-	}
 	id := conversation.Secret(16)
 	path := filepath.Join(s.imageDir, id+ext)
 	if err := store(path, b); err != nil {
 		refuse(w, http.StatusInternalServerError, "image not stored")
 		return
 	}
+	s.mu.Lock()
+	if !s.openLocked(w, r) {
+		s.mu.Unlock()
+		os.Remove(path)
+		return
+	}
 	s.uploads[id] = upload{path: path, contentType: contentType}
+	s.mu.Unlock()
 	reply(w, http.StatusCreated, struct {
 		Image string `json:"image"`
 	}{id})

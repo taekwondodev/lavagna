@@ -495,6 +495,8 @@ func orders(sizes ...int) int {
 	return n
 }
 
+// permute refines layer orderings by exhaustive search over adjacent layer pairs
+// whose combined permutation count fits maxOrders, stopping early at zero crossings.
 func (l *layered) permute() {
 	for improved := true; improved && l.total() > 0; {
 		improved = false
@@ -508,9 +510,15 @@ func (l *layered) permute() {
 			}
 			from, to := r-1, window[len(window)-1]+1
 			bestC := l.crossings(from, to)
+			if bestC == 0 {
+				continue
+			}
 			var best [][]int
 			var try func(k int)
 			try = func(k int) {
+				if bestC == 0 {
+					return
+				}
 				if k == len(window) {
 					if c := l.crossings(from, to); c < bestC {
 						bestC = c
@@ -520,12 +528,13 @@ func (l *layered) permute() {
 				}
 				w := window[k]
 				ly := l.layers[w]
-				perms(slices.Clone(ly), 0, func(p []int) {
+				perms(slices.Clone(ly), 0, func(p []int) bool {
 					if l.respectsGroups(p, l.groupOrder) {
 						copy(ly, p)
 						l.index(w)
 						try(k + 1)
 					}
+					return bestC > 0
 				})
 			}
 			saved := [][]int{slices.Clone(l.layers[window[0]]), slices.Clone(l.layers[window[len(window)-1]])}
@@ -542,34 +551,44 @@ func (l *layered) permute() {
 	}
 }
 
-func perms(p []int, k int, f func([]int)) {
+func perms(p []int, k int, f func([]int) bool) bool {
 	if k == len(p) {
-		f(p)
-		return
+		return f(p)
 	}
 	for i := k; i < len(p); i++ {
 		p[k], p[i] = p[i], p[k]
-		perms(p, k+1, f)
+		if !perms(p, k+1, f) {
+			p[k], p[i] = p[i], p[k]
+			return false
+		}
 		p[k], p[i] = p[i], p[k]
 	}
+	return true
 }
 
 func (l *layered) respectsGroups(ly []int, rank []int) bool {
-	done := map[int]bool{}
+	if l.g.groups == 0 {
+		return true
+	}
+	var done uint64
 	last := -1
 	for i, v := range ly {
 		g := l.group[v]
 		if g < 0 || (i > 0 && l.group[ly[i-1]] == g) {
 			continue
 		}
-		if done[g] || rank[g] < last {
+		bit := uint64(1) << uint(g)
+		if done&bit != 0 || rank[g] < last {
 			return false
 		}
-		done[g], last = true, rank[g]
+		done |= bit
+		last = rank[g]
 	}
 	return true
 }
 
+// assignRows assigns integer vertical rows via weighted median + pool-adjacent-violators
+// isotonic regression (keeping intra-layer order), then enforces group box constraints.
 func (l *layered) assignRows() {
 	nv := len(l.layer)
 	l.row = make([]int, nv)
@@ -585,8 +604,7 @@ func (l *layered) assignRows() {
 				c += l.omega(v, w) * math.Abs(float64(rows[v]-rows[w]))
 			}
 		}
-
-		return c + 0.5*float64(slices.Max(rows))
+		return c + 0.5*float64(slices.Max(rows)-slices.Min(rows))
 	}
 	l.constrain()
 	best, bestC := slices.Clone(l.row), cost(l.row)
@@ -656,6 +674,12 @@ func isotonic(d, w []float64) []float64 {
 func (l *layered) constrain() {
 	nv, groups := len(l.layer), l.g.groups
 	if groups == 0 {
+		if nv > 0 {
+			lo := slices.Min(l.row)
+			for v := range nv {
+				l.row[v] -= lo
+			}
+		}
 		return
 	}
 	type limit struct{ from, to, gap int }
@@ -891,7 +915,17 @@ func (l *layered) place(rowGap float64, titles []float64) (geometry, []int) {
 	geo.labels = make([]rect, len(g.edges))
 	var crowded []int
 	free := func(e int, c rect) bool {
-		for _, r := range slices.Concat(geo.nodes, titleRects, geo.labels) {
+		for _, r := range geo.nodes {
+			if overlaps(c, r) {
+				return false
+			}
+		}
+		for _, r := range titleRects {
+			if overlaps(c, r) {
+				return false
+			}
+		}
+		for _, r := range geo.labels {
 			if overlaps(c, r) {
 				return false
 			}

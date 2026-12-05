@@ -36,24 +36,34 @@ func noticeFor(prior conversation.Ledger, phase round.Phase) notice {
 }
 
 func notifier(getenv func(string) string) string {
-	return filepath.Join(getenv("HOME"), "Applications", "Lavagna.app", "Contents", "MacOS", "lavagna-notifier")
+	home := getenv("HOME")
+	if home == "" || !filepath.IsAbs(home) {
+		return ""
+	}
+	return filepath.Join(home, "Applications", "Lavagna.app", "Contents", "MacOS", "lavagna-notifier")
 }
 
-func announce(getenv func(string) string, errw io.Writer, n notice, page string, target *rex.Target) {
-	if n == noNotice {
+func announce(ctx context.Context, getenv func(string) string, errw io.Writer, n notice, page string, target *rex.Target) {
+	if n == noNotice || ctx.Err() != nil {
 		return
 	}
 	helper := notifier(getenv)
+	if helper == "" {
+		return
+	}
 	if _, err := os.Stat(helper); err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), notifyGrace)
+	notifyCtx, cancel := context.WithTimeout(ctx, notifyGrace)
 	defer cancel()
 	args := []string{string(n), page}
 	if target != nil {
 		args = append(args, "--rex", target.Encode())
 	}
-	err := exec.CommandContext(ctx, helper, args...).Run()
+	err := exec.CommandContext(notifyCtx, helper, args...).Run()
+	if ctx.Err() != nil {
+		return
+	}
 	var exit *exec.ExitError
 	switch {
 	case err == nil:

@@ -34,9 +34,12 @@ func (p *parser) barList(n int, lines []Line) {
 		e.label = m[1]
 		p.label(l.N, "bar label", e.label)
 		value, err := strconv.ParseFloat(m[2], 64)
-		if err != nil || value < 0 {
+		if err != nil || value < 0 || m[2][0] == '-' {
 			p.fail(l.N, "bar value %s must be a non-negative number", m[2])
 			continue
+		}
+		if m[3] != "" {
+			p.label(l.N, "bar unit", m[3])
 		}
 		switch {
 		case unitLine == 0:

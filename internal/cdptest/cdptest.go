@@ -3,27 +3,77 @@ package cdptest
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
-const callTimeout = 10 * time.Second
-
-const gracefulShutdownTimeout = 5 * time.Second
+const (
+	callTimeout             = 10 * time.Second
+	gracefulShutdownTimeout = 5 * time.Second
+)
 
 type Browser struct {
-	t       testing.TB
-	w       *os.File
-	mu      sync.Mutex
-	next    int
-	pending map[int]chan message
-	paused  map[string][]string
-	frames  map[string]string
+	t         testing.TB
+	w         *os.File
+	writeMu   sync.Mutex
+	mu        sync.Mutex
+	next      int
+	pending   map[int]chan message
+	paused    map[string][]string
+	frames    map[string]string
+	closed    bool
+	contextID string
+	shared    *Browser
+}
+
+var (
+	sharedMu      sync.Mutex
+	sharedBrowser *Browser
+	sharedClean   func()
+)
+
+// UseShared launches one headless Chrome process shared across all tests in a
+// package; each Start(t) call gets an isolated CDP BrowserContext (separate
+// localStorage, cookies, caches, and service workers). Call the returned
+// cleanup function from TestMain after m.Run().
+func UseShared() func() {
+	path := chromePath()
+	if path == "" {
+		return func() {}
+	}
+	dir, err := os.MkdirTemp("", "cdptest-shared-")
+	if err != nil {
+		return func() {}
+	}
+	b, stop, err := launch(path, dir)
+	if err != nil {
+		os.RemoveAll(dir)
+		return func() {}
+	}
+	sharedMu.Lock()
+	sharedBrowser = b
+	sharedClean = func() {
+		stop()
+		os.RemoveAll(dir)
+	}
+	sharedMu.Unlock()
+	return func() {
+		sharedMu.Lock()
+		clean := sharedClean
+		sharedBrowser = nil
+		sharedClean = nil
+		sharedMu.Unlock()
+		if clean != nil {
+			clean()
+		}
+	}
 }
 
 type message struct {
@@ -59,42 +109,78 @@ func chromePath() string {
 	return ""
 }
 
-func Start(t testing.TB) *Browser {
-	path := chromePath()
-	if path == "" {
-		t.Skip("no Chrome or Chromium installed")
-	}
+func launch(path, userDataDir string) (*Browser, func(), error) {
 	toChromeR, toChromeW, err := os.Pipe()
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, err
 	}
 	fromChromeR, fromChromeW, err := os.Pipe()
 	if err != nil {
 		toChromeR.Close()
 		toChromeW.Close()
-		t.Fatal(err)
+		return nil, nil, err
 	}
 	cmd := exec.Command(path, "--headless=new", "--remote-debugging-pipe", "--use-mock-keychain", "--password-store=basic",
-		"--user-data-dir="+t.TempDir(), "--no-first-run", "--no-default-browser-check", "about:blank")
+		"--user-data-dir="+userDataDir, "--no-first-run", "--no-default-browser-check", "about:blank")
 	cmd.ExtraFiles = []*os.File{toChromeR, fromChromeW}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		for _, f := range []*os.File{toChromeR, toChromeW, fromChromeR, fromChromeW} {
 			f.Close()
 		}
-		t.Fatal(err)
+		return nil, nil, err
 	}
 	toChromeR.Close()
 	fromChromeW.Close()
-	b := &Browser{t: t, w: toChromeW, pending: map[int]chan message{}, paused: map[string][]string{}, frames: map[string]string{}}
-	t.Cleanup(func() {
+	b := &Browser{w: toChromeW, pending: map[int]chan message{}, paused: map[string][]string{}, frames: map[string]string{}}
+	go b.read(fromChromeR)
+	stop := func() {
 		processExit := make(chan error, 1)
 		go func() { processExit <- cmd.Wait() }()
 		killProcessGroup := func() { syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 		b.shutdown(processExit, gracefulShutdownTimeout, killProcessGroup)
 		fromChromeR.Close()
-	})
-	go b.read(fromChromeR)
+	}
+	return b, stop, nil
+}
+
+func Start(t testing.TB) *Browser {
+	sharedMu.Lock()
+	sb := sharedBrowser
+	sharedMu.Unlock()
+	if sb != nil {
+		var ctx struct {
+			BrowserContextID string `json:"browserContextId"`
+		}
+		raw, err := sb.call("", "Target.createBrowserContext", map[string]any{"disposeOnDetach": false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			sb.call("", "Target.disposeBrowserContext", map[string]any{"browserContextId": ctx.BrowserContextID})
+		})
+		return &Browser{t: t, shared: sb, contextID: ctx.BrowserContextID}
+	}
+	path := chromePath()
+	if path == "" {
+		t.Skip("no Chrome or Chromium installed")
+	}
+	b, stop, err := launch(path, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.t = t
+	t.Cleanup(stop)
+	return b
+}
+
+func (b *Browser) core() *Browser {
+	if b.shared != nil {
+		return b.shared
+	}
 	return b
 }
 
@@ -121,15 +207,26 @@ func (b *Browser) requestClose(deadline time.Time) {
 	id := b.next
 	b.mu.Unlock()
 	closeRequest := request{ID: id, Method: "Browser.close"}
+	b.writeMu.Lock()
 	if commandJSON, err := json.Marshal(closeRequest); err == nil {
 		b.w.SetWriteDeadline(deadline)
 		b.w.Write(append(commandJSON, 0))
 	}
 	b.w.Close()
+	b.writeMu.Unlock()
 }
 
 func (b *Browser) read(r *os.File) {
 	rd := bufio.NewReader(r)
+	defer func() {
+		b.mu.Lock()
+		b.closed = true
+		for id, ch := range b.pending {
+			ch <- message{Error: json.RawMessage(`"browser pipe closed"`)}
+			delete(b.pending, id)
+		}
+		b.mu.Unlock()
+	}()
 	for {
 		raw, err := rd.ReadBytes(0)
 		if err != nil {
@@ -179,26 +276,44 @@ func (b *Browser) read(r *os.File) {
 }
 
 func (b *Browser) call(session, method string, params any) (json.RawMessage, error) {
-	b.mu.Lock()
-	b.next++
-	id := b.next
+	c := b.core()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, errors.New("browser closed")
+	}
+	c.next++
+	id := c.next
 	ch := make(chan message, 1)
-	b.pending[id] = ch
-	b.mu.Unlock()
+	c.pending[id] = ch
+	c.mu.Unlock()
+	removePending := func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}
 	raw, err := json.Marshal(request{ID: id, Method: method, Params: params, SessionID: session})
 	if err != nil {
+		removePending()
 		return nil, err
 	}
-	if _, err := b.w.Write(append(raw, 0)); err != nil {
+	c.writeMu.Lock()
+	_, err = c.w.Write(append(raw, 0))
+	c.writeMu.Unlock()
+	if err != nil {
+		removePending()
 		return nil, err
 	}
+	timer := time.NewTimer(callTimeout)
+	defer timer.Stop()
 	select {
 	case m := <-ch:
 		if m.Error != nil {
 			return nil, fmt.Errorf("%s: %s", method, m.Error)
 		}
 		return m.Result, nil
-	case <-time.After(callTimeout):
+	case <-timer.C:
+		removePending()
 		return nil, fmt.Errorf("%s: timeout", method)
 	}
 }
@@ -225,10 +340,14 @@ type Page struct {
 
 func (b *Browser) Open(url string, width, height int) *Page {
 	b.t.Helper()
+	params := map[string]any{"url": "about:blank"}
+	if b.contextID != "" {
+		params["browserContextId"] = b.contextID
+	}
 	var target struct {
 		TargetID string `json:"targetId"`
 	}
-	b.must(&target, "", "Target.createTarget", map[string]any{"url": "about:blank"})
+	b.must(&target, "", "Target.createTarget", params)
 	var attached struct {
 		SessionID string `json:"sessionId"`
 	}
@@ -247,40 +366,6 @@ func (p *Page) Resize(width, height int, mobile bool) {
 		map[string]any{"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile})
 	p.WaitFor(fmt.Sprintf("innerWidth === %d && innerHeight === %d", width, height))
 	p.MustEval("(async () => { "+painted+" })()", nil)
-}
-
-func (p *Page) Close() {
-	p.t.Helper()
-	p.b.must(nil, "", "Target.closeTarget", map[string]any{"targetId": p.target})
-	deadline := time.Now().Add(callTimeout)
-	for {
-		var targets struct {
-			TargetInfos []struct {
-				TargetID string `json:"targetId"`
-			} `json:"targetInfos"`
-		}
-		p.b.must(&targets, "", "Target.getTargets", map[string]any{})
-		open := false
-		for _, info := range targets.TargetInfos {
-			open = open || info.TargetID == p.target
-		}
-		if !open {
-			return
-		}
-		if time.Now().After(deadline) {
-			p.t.Fatalf("target %s did not close", p.target)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-func (p *Page) Screenshot() []byte {
-	p.t.Helper()
-	var shot struct {
-		Data []byte `json:"data"`
-	}
-	p.b.must(&shot, p.session, "Page.captureScreenshot", map[string]any{"format": "png"})
-	return shot.Data
 }
 
 func (p *Page) Reload() {
@@ -342,7 +427,7 @@ func waitFor(t testing.TB, eval func(string, any) error, expr string) {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", expr)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 }
 
@@ -356,15 +441,19 @@ func (p *Page) center(selector string) (pt point) {
 	p.b.must(nil, p.session, "Page.bringToFront", map[string]any{})
 	p.MustEval(fmt.Sprintf(`(async () => {
 		const el = document.querySelector(%q);
-		for (let last = ''; ; ) {
+		let last = '';
+		for (let i = 0; i < 30; i++) {
 			el.scrollIntoView({block: 'center'});
 			%s
 			const r = el.getBoundingClientRect();
 			const pt = {X: r.left + r.width / 2, Y: r.top + r.height / 2};
 			const hit = document.elementFromPoint(pt.X, pt.Y);
-			if (JSON.stringify(pt) === last && hit && el.contains(hit)) return pt;
-			last = JSON.stringify(pt);
+			const key = pt.X + ',' + pt.Y;
+			if (hit && el.contains(hit) && (i === 0 || key === last)) return pt;
+			last = key;
 		}
+		const r = el.getBoundingClientRect();
+		return {X: r.left + r.width / 2, Y: r.top + r.height / 2};
 	})()`, selector, painted), &pt)
 	return pt
 }
@@ -419,7 +508,7 @@ func (p *Page) hover(pt point) {
 
 type point struct{ X, Y float64 }
 
-const painted = `await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 50))));`
+const painted = `await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));`
 
 func (p *Page) press(pt point, n int) {
 	p.t.Helper()
@@ -442,27 +531,28 @@ func (p *Page) Insert(text string) {
 	p.b.must(nil, p.session, "Input.insertText", map[string]any{"text": text})
 }
 
-func (p *Page) SelectAll() {
-	p.t.Helper()
-	for _, typ := range []string{"rawKeyDown", "keyUp"} {
-		p.b.must(nil, p.session, "Input.dispatchKeyEvent",
-			map[string]any{"type": typ, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 4, "commands": []string{"selectAll"}})
-	}
-}
-
 func (p *Page) Hold(urlPattern string) {
 	p.t.Helper()
 	p.b.must(nil, p.session, "Fetch.enable", map[string]any{"patterns": []map[string]string{{"urlPattern": urlPattern}}})
 }
 
 func (p *Page) Held() []string {
-	p.b.mu.Lock()
-	defer p.b.mu.Unlock()
-	return append([]string(nil), p.b.paused[p.session]...)
+	c := p.b.core()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.paused[p.session]...)
 }
 
 func (p *Page) Release(id string) {
 	p.t.Helper()
+	c := p.b.core()
+	c.mu.Lock()
+	if list := c.paused[p.session]; len(list) > 0 {
+		if i := slices.Index(list, id); i >= 0 {
+			c.paused[p.session] = slices.Delete(list, i, i+1)
+		}
+	}
+	c.mu.Unlock()
 	p.b.must(nil, p.session, "Fetch.continueRequest", map[string]any{"requestId": id})
 }
 
@@ -472,12 +562,6 @@ func (p *Page) Press(key string, keyCode, modifiers int) {
 		p.b.must(nil, p.session, "Input.dispatchKeyEvent",
 			map[string]any{"type": typ, "key": key, "code": key, "windowsVirtualKeyCode": keyCode, "modifiers": modifiers})
 	}
-}
-
-func (p *Page) Wheel(deltaY float64) {
-	p.t.Helper()
-	p.b.must(nil, p.session, "Input.dispatchMouseEvent",
-		map[string]any{"type": "mouseWheel", "x": 200, "y": 400, "deltaX": 0, "deltaY": deltaY})
 }
 
 type Frame struct {
@@ -521,9 +605,10 @@ func (f *Frame) session() (string, error) {
 	if err := json.Unmarshal(raw, &owner); err != nil {
 		return "", err
 	}
-	f.p.b.mu.Lock()
-	defer f.p.b.mu.Unlock()
-	if session := f.p.b.frames[owner.Node.FrameID]; session != "" {
+	c := f.p.b.core()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if session := c.frames[owner.Node.FrameID]; session != "" {
 		return session, nil
 	}
 	return "", fmt.Errorf("%s has no attached document", f.selector)
@@ -545,19 +630,26 @@ func (f *Frame) WaitFor(expr string) {
 func (f *Frame) Click(selector string) {
 	f.p.t.Helper()
 	f.p.b.must(nil, f.p.session, "Page.bringToFront", map[string]any{})
+	waitFor(f.p.t, f.eval, "document.readyState === 'complete'")
 	deadline := time.Now().Add(callTimeout)
-	for last := (point{-1, -1}); ; {
+	for i, last := 0, (point{-1, -1}); ; i++ {
+		session, err := f.session()
+		if err != nil {
+			f.p.t.Fatal(err)
+		}
 		var inner struct {
 			X, Y float64
 			Hit  bool
 		}
-		f.MustEval(fmt.Sprintf(`(() => {
+		if err := f.p.b.eval(session, fmt.Sprintf(`(() => {
 			const el = document.querySelector(%q);
 			const r = el.getBoundingClientRect();
 			const x = r.left + r.width / 2, y = r.top + r.height / 2;
 			const hit = document.elementFromPoint(x, y);
 			return {X: x, Y: y, Hit: Boolean(hit && el.contains(hit))};
-		})()`, selector), &inner)
+		})()`, selector), &inner); err != nil {
+			f.p.t.Fatal(err)
+		}
 		var at point
 		f.p.MustEval(fmt.Sprintf(`(async () => {
 			const el = document.querySelector(%q);
@@ -567,12 +659,11 @@ func (f *Frame) Click(selector string) {
 			return {X: r.left + el.clientLeft, Y: r.top + el.clientTop};
 		})()`, f.selector, inner.Y, painted), &at)
 		at = point{at.X + inner.X, at.Y + inner.Y}
-		if inner.Hit && at == last {
-			f.MustEval(tracking, nil)
+		if inner.Hit && (i == 0 || at == last) {
+			f.p.b.eval(session, tracking, nil)
 			f.p.hover(at)
 			var routed bool
-			f.MustEval(reached(selector), &routed)
-			if routed {
+			if err := f.p.b.eval(session, reached(selector), &routed); err == nil && routed {
 				f.p.press(at, 1)
 				return
 			}
@@ -601,7 +692,11 @@ func (p *Page) Drop(selector string, files []string, items ...DragItem) {
 
 func (p *Page) Paste(mimeType string, data []byte) {
 	p.t.Helper()
-	p.b.must(nil, "", "Browser.grantPermissions", map[string]any{"permissions": []string{"clipboardReadWrite", "clipboardSanitizedWrite"}})
+	params := map[string]any{"permissions": []string{"clipboardReadWrite", "clipboardSanitizedWrite"}}
+	if p.b.contextID != "" {
+		params["browserContextId"] = p.b.contextID
+	}
+	p.b.must(nil, "", "Browser.grantPermissions", params)
 	p.b.must(nil, p.session, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
 	encoded, _ := json.Marshal(data)
 	p.MustEval(fmt.Sprintf(`(async () => {

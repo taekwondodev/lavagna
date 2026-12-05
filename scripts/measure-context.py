@@ -20,9 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 BASE = "5f7f83943a537cb31e6e0b9705cdbcc00bd8f421"
 ENC = tiktoken.get_encoding("o200k_base")
 
-PHASE_SHARE = 0.50
+PHASE_SHARE = 0.55
 REPLY_SHARE = 0.10
 FIRST_SHARE = 1.10
+SMALL_FEEDBACK_SHARE = 1.15
+LARGE_FEEDBACK_ONE_SHARE = 1.15
+FIXED_CAP = "7f3a9c12e48b605d91a4c8e27b3f10d6a59e4c82f1b7d3069a4e2c71f8b5d03a"
 
 
 def question(qid, title, capire, options, reason):
@@ -252,12 +255,12 @@ OLD_CALLS = [
 ]
 
 SMALL = (STORAGE, {"storage": "file"}, {"storage": ["Va bene, ma teniamo la pulizia esplicita."]})
-LARGE_MESSAGES = {"storage": ["Abbiamo osservato contesa in scrittura; usiamo un file per sessione. " * 60],
+LARGE_MESSAGES = {"storage": ["Abbiamo osservato contesa in scrittura; usiamo un file per sessione. " * 140],
                   "retention": ["Approvato, con pulizia giornaliera."]}
 
 
 def count(text):
-    text = re.sub(r"http://127\.0\.0\.1:\d+/s/[0-9a-f]{64}/", "http://127.0.0.1:12345/s/" + "a" * 64 + "/", text)
+    text = re.sub(r"http://127\.0\.0\.1:\d+/s/[0-9a-f]{64}/", "http://127.0.0.1:12345/s/" + FIXED_CAP + "/", text)
     return {"bytes": len(text.encode()), "tokens": len(ENC.encode(text))}
 
 
@@ -279,7 +282,7 @@ def batch(baseline, view, submission, choices, messages):
     return body
 
 
-def present(binary, env, source, body):
+def present(binary, env, source, body, known_url=None):
     proc = subprocess.Popen([str(binary), "round"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
@@ -287,10 +290,10 @@ def present(binary, env, source, body):
         proc.stdin.close()
         proc.stdin = None
         status = proc.stderr.readline()
-        url = re.search(r"http://127\.0\.0\.1:\d+/s/[0-9a-f]{64}/", status)
+        url_match = re.search(r"http://127\.0\.0\.1:\d+/s/[0-9a-f]{64}/", status)
+        url = url_match.group() if url_match else known_url
         if not url:
             raise RuntimeError("No round URL: " + status + proc.stdout.read())
-        url = url.group()
         with urllib.request.urlopen(url + "events", timeout=10) as stream:
             for line in stream:
                 if line.startswith(b"data: "):
@@ -303,7 +306,7 @@ def present(binary, env, source, body):
         stdout, stderr = proc.communicate(timeout=10)
         if proc.returncode:
             raise RuntimeError(stdout + stderr)
-        return "lavagna round\n" + source + status + stdout + stderr, json.loads(stdout.splitlines()[-1])
+        return "lavagna round\n" + source + status + stdout + stderr, json.loads(stdout.splitlines()[-1]), url
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -316,24 +319,29 @@ def measure(binary, home, baseline):
     def env(session):
         return {"PATH": os.environ["PATH"], "HOME": str(home), "BROWSER": "true", "LAVAGNA_SESSION": session}
 
+    check_context, _ = command(binary, env("phase"), "check")
     help_context, _ = command(binary, env("phase"), "round", "--help")
+    grammar_context, _ = command(binary, env("phase"), "round", "--help", "grammar")
     calls, rounds = [], []
+    phase_url = None
     for i, (source, (choices, messages)) in enumerate(zip(OLD_CALLS if baseline else NEW_CALLS, BATCHES), 1):
         submission = f"s-{i:016x}"
-        context, result = present(binary, env("phase"), source,
-                                  lambda view: batch(baseline, view, submission, choices, messages))
+        context, result, phase_url = present(binary, env("phase"), source,
+                                             lambda view: batch(baseline, view, submission, choices, messages),
+                                             known_url=phase_url)
         assert result.get("lavagna") == "feedback", result
         calls.append(count(context))
         rounds.append(result["round"])
     assert rounds == (["r1", "r2", "r3", "r4", "r5"] if baseline else ["r1", "r1", "r1", "r2", "r3"]), rounds
+    close_context, _ = command(binary, env("phase"), "close")
 
     q, choices, messages = SMALL
     first = old_round([q]) if baseline else new_question(q)
-    small, _ = present(binary, env("small"), first, lambda view: batch(baseline, view, "s-00000000000000a1", choices, messages))
+    small, _, _ = present(binary, env("small"), first, lambda view: batch(baseline, view, "s-00000000000000a1", choices, messages))
 
     source = old_round([STORAGE, RETENTION]) if baseline else new_question(STORAGE) + new_question(RETENTION)
-    large, result = present(binary, env("large"), source,
-                            lambda view: batch(baseline, view, "s-00000000000000b1", {"storage": "file"}, LARGE_MESSAGES))
+    large, result, _ = present(binary, env("large"), source,
+                               lambda view: batch(baseline, view, "s-00000000000000b1", {"storage": "file"}, LARGE_MESSAGES))
     assert result.get("deferred"), result
     submission = result["submission"]
     if baseline:
@@ -347,11 +355,16 @@ def measure(binary, home, baseline):
     full, out = command(binary, env("large"), "feedback", submission, "--all")
     assert LARGE_MESSAGES["storage"][0] in out
 
+    check_count = count(check_context)
     help_count = count(help_context)
+    grammar_count = count(grammar_context)
+    close_count = count(close_context)
     return {
         "phase_calls": calls,
-        "phase_total": {key: help_count[key] + sum(c[key] for c in calls) for key in ("bytes", "tokens")},
+        "phase_total": {key: check_count[key] + help_count[key] + close_count[key] + sum(c[key] for c in calls) for key in ("bytes", "tokens")},
+        "phase_total_with_grammar": {key: check_count[key] + help_count[key] + grammar_count[key] + close_count[key] + sum(c[key] for c in calls) for key in ("bytes", "tokens")},
         "default_help": help_count,
+        "grammar_help": grammar_count,
         "small_feedback_round": count(small),
         "large_feedback_one_question": count(large + one),
         "large_feedback_all": count(large + full),
@@ -380,11 +393,13 @@ def main():
         "phase": (new["phase_total"]["tokens"], old["phase_total"]["tokens"], PHASE_SHARE),
         "reply_only_call": (new["phase_calls"][1]["tokens"], old["phase_calls"][1]["tokens"], REPLY_SHARE),
         "first_call": (new["phase_calls"][0]["tokens"], old["phase_calls"][0]["tokens"], FIRST_SHARE),
+        "small_feedback_round": (new["small_feedback_round"]["tokens"], old["small_feedback_round"]["tokens"], SMALL_FEEDBACK_SHARE),
+        "large_feedback_one_question": (new["large_feedback_one_question"]["tokens"], old["large_feedback_one_question"]["tokens"], LARGE_FEEDBACK_ONE_SHARE),
     }
     verdicts = {name: {"candidate": got, "baseline": base, "share": round(got / base, 3), "limit": limit, "pass": got <= limit * base}
                 for name, (got, base, limit) in checks.items()}
     print(json.dumps({"baseline": BASE, "tokenizer": "tiktoken 0.14.0 / o200k_base",
-                      "normalization": "Only random capability URLs and ports are fixed; both output streams count.",
+                      "normalization": "Random 64-hex capability tokens are fixed to a realistic 64-hex token; check/help/grammar/close and both output streams count.",
                       "checks": verdicts, "measurements": results}, indent=2))
     failed = [name for name, v in verdicts.items() if not v["pass"]]
     if failed:

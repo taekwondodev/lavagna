@@ -481,3 +481,53 @@ group Browser: Shell, frame
 		t.Errorf("send draws the risk ①: %s", send)
 	}
 }
+
+func TestRoundParserAndRendererRegressions(t *testing.T) {
+	// Non-ASCII expanding runes (İ, Ⱥ) before <script> / </script> with zero trailing padding
+	// must not panic (strings.ToLower would expand byte lengths and slice past len(scan)),
+	// JS src="..." inside <script> must not be treated as a missing file resource,
+	// and data:image/ is allowed while non-image data: URIs are rejected.
+	phase, errs := ParsePhase([]byte("# Raw script {id=\"raw\"}\n## Capire\n<div>İȺ<script>const s = 'src=\"missing.png\"';</script>\n<div>İȺ<script>\nconst t = 'src=\"also-missing.png\"';\nİȺ</script>\n<img src=\"data:image/png;base64,AAAA\" alt=\"\">\n## Decidere\n- [a] A\n- [b] B\n"))
+	if errs != nil {
+		t.Fatalf("raw script parse: %v", errs)
+	}
+	if errs := RenderPhase(&phase, nil, nil); errs != nil {
+		t.Fatalf("raw script render: %v", errs)
+	}
+	if !strings.Contains(phase.Questions[0].HTML, "İȺ<script>") || !strings.Contains(phase.Questions[0].HTML, "İȺ</script>") {
+		t.Errorf("raw script output: %s", phase.Questions[0].HTML)
+	}
+
+	// Non-image data: URI must be rejected.
+	badData, errs := ParsePhase([]byte("# Bad data {id=\"bad\"}\n## Capire\n<img src=\"data:text/html,hi\" alt=\"\">\n## Decidere\n- [a] A\n- [b] B\n"))
+	if errs != nil {
+		t.Fatalf("bad data parse: %v", errs)
+	}
+	if errs := RenderPhase(&badData, nil, nil); len(errs) == 0 {
+		t.Error("expected non-image data: URI to fail rendering")
+	}
+
+	// {after="a" id="b"} attribute order, escaped table pipes (\\|), and inline() edge cases.
+	ordered, errs := ParsePhase([]byte("# First {id=\"first\"}\n## Decidere\n- [a] A\n- [b] B\n\n# Second {after=\"first\" id=\"second\"}\n## Capire\nUnpaired `tick and **** stars.\n\n| K | V |\n| --- | --- |\n| path\\\\ | val |\n## Decidere\n- [a] A\n- [b] B\n"))
+	if errs != nil {
+		t.Fatalf("ordered parse: %v", errs)
+	}
+	if len(ordered.Questions) != 2 || ordered.Questions[1].ID != "second" || len(ordered.Questions[1].After) != 1 || ordered.Questions[1].After[0] != "first" {
+		t.Fatalf("attribute order: %+v", ordered.Questions)
+	}
+	if errs := RenderPhase(&ordered, nil, nil); errs != nil {
+		t.Fatalf("ordered render: %v", errs)
+	}
+	if h := ordered.Questions[1].HTML; !strings.Contains(h, "Unpaired `tick") || !strings.Contains(h, "****") || !strings.Contains(h, `<th scope="row">path\</th><td data-label="V">val</td>`) {
+		t.Errorf("inline/table render: %s", h)
+	}
+
+	// Planned question must reject attached resources.
+	planned, errs := ParsePhase([]byte("# Planned {id=\"plan\"}\n"))
+	if errs != nil {
+		t.Fatalf("planned parse: %v", errs)
+	}
+	if errs := AttachPhaseFiles(&planned, []File{{Name: "plan/shot.png", Body: []byte("x")}}); len(errs) == 0 {
+		t.Error("expected planned question resource to be rejected")
+	}
+}

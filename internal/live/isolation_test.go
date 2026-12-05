@@ -215,6 +215,15 @@ func TestFrameEscapesStayBlocked(t *testing.T) {
 			t.Errorf("%s: %v, want %s", row.attempt, got[row.attempt], row.want)
 		}
 	}
+	if got["beacon"] == nil || got["beacon"] == "" {
+		t.Errorf("beacon probe did not run: %v", got["beacon"])
+	}
+	if got["socket"] != "SecurityError" && got["socket"] != "error" {
+		t.Errorf("socket: %v, want SecurityError or error", got["socket"])
+	}
+	if got["form"] == nil || got["form"] == "" {
+		t.Errorf("form probe did not run: %v", got["form"])
+	}
 
 	sendPath := "/s/" + o.Cap + "/send"
 	hits := rec.to(sendPath)

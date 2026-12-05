@@ -21,9 +21,11 @@ import (
 	"time"
 )
 
-const maxPayload = 16 * 1024
-
-const terminalCreator = "com.superlogical.terminal"
+const (
+	maxPayload      = 16 * 1024
+	wireVersion     = 2
+	terminalCreator = "com.superlogical.terminal"
+)
 
 var idPattern = regexp.MustCompile(`^(session|block|window|client):[0-9a-zA-Z-]{8,64}$`)
 
@@ -31,7 +33,6 @@ type Target struct {
 	rex     string
 	browser string
 	server  string
-	session string
 	anchor  string
 	home    string
 }
@@ -41,20 +42,32 @@ type wire struct {
 	Rex     string `json:"rex"`
 	Browser string `json:"browser"`
 	Server  string `json:"server"`
-	Session string `json:"session"`
 	Anchor  string `json:"anchor"`
 	Home    string `json:"home"`
 }
 
+func isCustomBrowser(browser string) bool {
+	fields := strings.Fields(browser)
+	if len(fields) == 0 {
+		return false
+	}
+	if len(fields) == 1 && filepath.Base(fields[0]) == "rex-open" {
+		return false
+	}
+	if len(fields) == 2 && filepath.Base(fields[0]) == "rex" && fields[1] == "open" {
+		return false
+	}
+	return true
+}
+
 func Capture(getenv func(string) string) *Target {
-	if len(strings.Fields(getenv("BROWSER"))) > 0 {
+	if isCustomBrowser(getenv("BROWSER")) {
 		return nil
 	}
 	t := &Target{
-		server:  getenv("REX_SERVER"),
-		session: getenv("REX_SESSION"),
-		anchor:  getenv("REX_BLOCK"),
-		home:    getenv("HOME"),
+		server: getenv("REX_SERVER"),
+		anchor: getenv("REX_BLOCK"),
+		home:   getenv("HOME"),
 	}
 	if dir := getenv("REX_BIN_DIR"); dir != "" {
 		t.rex = executable(filepath.Join(dir, "rex"))
@@ -99,10 +112,8 @@ func (t *Target) validate() error {
 	if !filepath.IsAbs(t.home) || strings.ContainsRune(t.home, 0) {
 		return errors.New("home is not absolute")
 	}
-	for _, id := range []struct{ kind, value string }{{"session:", t.session}, {"block:", t.anchor}} {
-		if !strings.HasPrefix(id.value, id.kind) || !idPattern.MatchString(id.value) {
-			return errors.New("malformed Rex id")
-		}
+	if !strings.HasPrefix(t.anchor, "block:") || !idPattern.MatchString(t.anchor) {
+		return errors.New("malformed Rex block id")
 	}
 	u, err := url.Parse(t.server)
 	if err != nil || u.Scheme != "unix" || u.Host != "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
@@ -113,7 +124,7 @@ func (t *Target) validate() error {
 }
 
 func (t *Target) Encode() string {
-	b, _ := json.Marshal(wire{1, t.rex, t.browser, t.server, t.session, t.anchor, t.home})
+	b, _ := json.Marshal(wire{wireVersion, t.rex, t.browser, t.server, t.anchor, t.home})
 	return string(b)
 }
 
@@ -124,10 +135,10 @@ func Decode(raw string) (*Target, error) {
 	var w wire
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&w); err != nil || w.V != 1 || dec.Decode(new(any)) != io.EOF {
+	if err := dec.Decode(&w); err != nil || w.V != wireVersion || dec.Decode(new(any)) != io.EOF {
 		return nil, errors.New("rex target is malformed")
 	}
-	t := &Target{w.Rex, w.Browser, w.Server, w.Session, w.Anchor, w.Home}
+	t := &Target{w.Rex, w.Browser, w.Server, w.Anchor, w.Home}
 	if err := t.validate(); err != nil {
 		return nil, fmt.Errorf("rex target is invalid: %w", err)
 	}
@@ -152,9 +163,9 @@ func (t *Target) Open(ctx context.Context, page string, focus bool) error {
 	}
 	sum := sha256.Sum256([]byte(page))
 	label := "lavagna-" + hex.EncodeToString(sum[:8])
-	dir, err := runtimeDir(t.home, label)
+	dir, err := lockDir()
 	if err != nil {
-		return fmt.Errorf("cannot prepare the Rex browser runtime: %w", err)
+		return fmt.Errorf("cannot prepare the Rex lock directory: %w", err)
 	}
 	unlock, err := lock(ctx, filepath.Join(dir, label+".lock"))
 	if err != nil {
@@ -162,24 +173,29 @@ func (t *Target) Open(ctx context.Context, page string, focus bool) error {
 	}
 	defer unlock()
 
-	panel, found, err := t.find(ctx, label)
+	blocks, err := t.listBlocks(ctx)
 	if err != nil {
 		return err
 	}
+	panel, found := findPanel(blocks, label)
 	if !found {
-		if panel, err = t.create(ctx, dir, label, page); err != nil {
+		panel, err = t.create(ctx, blocks, label, page)
+		if err != nil {
 			return err
 		}
 	}
 	if !focus {
 		return nil
 	}
-	if fresh, found, err := t.find(ctx, label); err != nil {
-		return err
-	} else if found {
-		panel = fresh
-	} else {
-		return errors.New("the Rex panel closed while selecting it; retry the notification")
+	if panel.Window == "" {
+		blocks, err = t.listBlocks(ctx)
+		if err != nil {
+			return err
+		}
+		panel, found = findPanel(blocks, label)
+		if !found {
+			return errors.New("the Rex panel closed while selecting it; retry the notification")
+		}
 	}
 	return t.focus(ctx, panel)
 }
@@ -188,213 +204,139 @@ var pagePath = regexp.MustCompile(`^/s/[0-9a-f]{64}/$`)
 
 func loopback(page string) error {
 	u, err := url.Parse(page)
-	if err == nil && u.Scheme == "http" && u.User == nil && u.Hostname() == "127.0.0.1" &&
-		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.RawPath == "" && pagePath.MatchString(u.Path) {
-		if port, err := strconv.Atoi(u.Port()); err == nil && port > 0 && port <= 65535 {
-			return nil
-		}
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" ||
+		!pagePath.MatchString(u.Path) {
+		return errors.New("not a lavagna loopback page")
 	}
-	return errors.New("page is not a local Lavagna address")
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("not a lavagna loopback page")
+	}
+	return nil
 }
 
-func runtimeDir(home, label string) (string, error) {
-	sum := sha256.Sum256([]byte(home + "\x00" + label))
-	uid := os.Getuid()
-	dir := "/tmp/lr-" + strconv.Itoa(uid) + "-" + hex.EncodeToString(sum[:8])
-	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+func lockDir() (string, error) {
+	dir := filepath.Join("/tmp", fmt.Sprintf("lavagna-rex-%d", os.Getuid()))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return "", err
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("unsafe Rex lock directory")
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); !ok || !info.IsDir() || int(st.Uid) != uid || info.Mode().Perm() != 0o700 {
-		return "", errors.New("existing runtime directory is not private")
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", err
 	}
 	return dir, nil
 }
 
 func lock(ctx context.Context, path string) (func(), error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("cannot lock the Rex panel: %w", err)
-	}
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return func() { f.Close() }, nil
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("cannot lock the Rex panel: %w", err)
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			fi, err1 := f.Stat()
+			pi, err2 := os.Stat(path)
+			if err1 == nil && err2 == nil && os.SameFile(fi, pi) {
+				return func() {
+					syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+					f.Close()
+				}, nil
+			}
+			syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 			f.Close()
+			continue
+		}
+		f.Close()
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 			return nil, fmt.Errorf("cannot lock the Rex panel: %w", err)
 		}
 		select {
 		case <-ctx.Done():
-			f.Close()
-			return nil, errors.New("timed out waiting for another Lavagna process opening this page")
+			return nil, errors.New("timed out waiting for another Rex panel operation")
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
 }
 
-func (t *Target) rexCall(ctx context.Context, args ...string) ([]byte, error) {
-	argv := append([]string{"--server", t.server, "--autostart=false", "--timeout", "3s"}, args...)
-	cmd := exec.CommandContext(ctx, t.rex, argv...)
+func (t *Target) run(ctx context.Context, result any, args ...string) error {
+	base := []string{"--server", t.server, "--autostart=false", "--timeout", "3s"}
+	cmd := exec.CommandContext(ctx, t.rex, append(base, args...)...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
-		return nil, errors.New("Rex is unavailable or refused the request (is the session still open?)")
+		if ctx.Err() != nil {
+			return errors.New("Rex timed out; is the server responding?")
+		}
+		return errors.New("Rex is unavailable or refused the request (is the session still open?)")
 	}
-	return out.Bytes(), nil
-}
-
-func (t *Target) api(ctx context.Context, method string, params any, result any) error {
-	b, _ := json.Marshal(params)
-	out, err := t.rexCall(ctx, "api", "call", method, string(b))
-	if err != nil {
-		return err
-	}
-	if result != nil && json.Unmarshal(out, result) != nil {
-		return errors.New("Rex answered with an unexpected response")
+	if result != nil {
+		if err := json.Unmarshal(out.Bytes(), result); err != nil {
+			return errors.New("Rex returned an unreadable reply")
+		}
 	}
 	return nil
 }
 
-func (t *Target) blocks(ctx context.Context) ([]block, error) {
+func (t *Target) listBlocks(ctx context.Context) ([]block, error) {
 	var res struct {
 		Blocks []block `json:"blocks"`
 	}
-	err := t.api(ctx, "session.list_blocks", map[string]string{"session_id": t.session}, &res)
-	return res.Blocks, err
+	if err := t.run(ctx, &res, "block", "ls", "-s", t.anchor, "--json"); err != nil {
+		return nil, err
+	}
+	return res.Blocks, nil
 }
 
-func (t *Target) find(ctx context.Context, label string) (block, bool, error) {
-	all, err := t.blocks(ctx)
-	if err != nil {
-		return block{}, false, err
-	}
+func findPanel(blocks []block, label string) (block, bool) {
 	var match []block
-	for _, b := range all {
+	for _, b := range blocks {
 		if b.Label == label && b.Placement == "placed" && b.Creator == terminalCreator {
 			match = append(match, b)
 		}
 	}
 	if len(match) == 0 {
-		return block{}, false, nil
+		return block{}, false
 	}
 	slices.SortFunc(match, func(a, b block) int { return strings.Compare(a.ID, b.ID) })
-	return match[0], true, nil
+	return match[0], true
 }
 
-func (t *Target) create(ctx context.Context, runtime, label, page string) (block, error) {
+func (t *Target) create(ctx context.Context, blocks []block, label, page string) (block, error) {
 	if t.browser == "" {
 		return block{}, errors.New("terminal-browser not found; install it to open Lavagna inside Rex")
 	}
-	all, err := t.blocks(ctx)
-	if err != nil {
-		return block{}, err
-	}
-	if !slices.ContainsFunc(all, func(b block) bool { return b.ID == t.anchor && b.Placement == "placed" }) {
+	if !slices.ContainsFunc(blocks, func(b block) bool { return b.ID == t.anchor && b.Placement == "placed" }) {
 		return block{}, errors.New("the agent's Rex pane is gone; start a new round from the agent's current pane")
 	}
-	env, err := t.prepareBrowser(runtime, label)
+	var splitRes struct {
+		BlockIDs []string `json:"block_ids"`
+	}
+	splitErr := t.run(ctx, &splitRes,
+		"split", "-s", t.anchor, "-b", t.anchor,
+		"--split=right", "--ratio", "50",
+		"--label", label, "--focus=false", "--shell=none", "--json",
+		"--", t.browser, "open", page,
+	)
+	if splitErr == nil && len(splitRes.BlockIDs) > 0 {
+		return block{ID: splitRes.BlockIDs[0], Label: label, Placement: "placed", Creator: terminalCreator}, nil
+	}
+	after, err := t.listBlocks(ctx)
+	if err == nil {
+		if panel, ok := findPanel(after, label); ok {
+			return panel, nil
+		}
+	}
 	if err != nil {
 		return block{}, err
 	}
-	cmd := exec.CommandContext(ctx, t.browser, "config", "set", "render.fps", "30")
-	cmd.Env = append(os.Environ(), env...)
-	if cmd.Run() != nil {
-		return block{}, errors.New("terminal-browser configuration failed")
-	}
-	command := append(append([]string{"/usr/bin/env"}, env...), t.browser, "open", page, "--no-merge")
-	options := map[string]any{"shell": "none", "command": command}
-	if size, ok := t.displayedSize(ctx); ok {
-		options["size"] = size
-	}
-	splitErr := t.api(ctx, "session.new_split", map[string]any{
-		"session_id": t.session, "anchor_id": t.anchor, "direction": "horizontal", "side": "after", "ratio": 0.5, "focus": false,
-		"layout": map[string]any{"block": map[string]any{"flavor": terminalCreator + ".shell", "label": label, "options": options}},
-	}, nil)
-
-	panel, found, err := t.find(ctx, label)
-	switch {
-	case found:
-		return panel, nil
-	case err != nil:
-		return block{}, err
-	case splitErr != nil:
+	if splitErr != nil {
 		return block{}, splitErr
 	}
 	return block{}, errors.New("Rex did not place the Lavagna panel")
-}
-
-type termSize struct {
-	Columns    int    `json:"columns"`
-	Rows       int    `json:"rows"`
-	CellWidth  int    `json:"cell_width_px"`
-	CellHeight int    `json:"cell_height_px"`
-	Owner      string `json:"owner,omitempty"`
-}
-
-// displayedSize gives the new panel the anchor's cell metrics. A block no
-// client has displayed yet reports placeholder 8x16 px cells, and
-// terminal-browser scales the page zoom by the cell change when the panel is
-// first shown (from 16 to 54 px is 338%). A size is only known once a client
-// has displayed the anchor.
-func (t *Target) displayedSize(ctx context.Context) (termSize, bool) {
-	var s termSize
-	err := t.api(ctx, "block.method", map[string]string{"session_id": t.session, "block_id": t.anchor, "method": "size"}, &s)
-	if err != nil || s.Owner == "" || s.Columns < 2 || s.Rows < 1 || s.CellWidth < 1 || s.CellHeight < 1 {
-		return termSize{}, false
-	}
-	return termSize{Columns: s.Columns / 2, Rows: s.Rows, CellWidth: s.CellWidth, CellHeight: s.CellHeight}, true
-}
-
-func (t *Target) prepareBrowser(runtime, label string) ([]string, error) {
-	base := filepath.Join(t.home, ".local", "share", "lavagna", "rex-browser", label)
-	env := []string{"TERMINAL_BROWSER_NO_TELEMETRY=1", "TERMINAL_BROWSER_PRESENT=animation"}
-	for _, dir := range []struct{ name, path string }{
-		{"TERMINAL_BROWSER_APPDATA", filepath.Join(base, "profiles")},
-		{"TERMINAL_BROWSER_CONFIG_DIR", filepath.Join(base, "config")},
-		{"XDG_DATA_HOME", filepath.Join(base, "data")},
-		{"XDG_CACHE_HOME", filepath.Join(base, "cache")},
-		{"XDG_RUNTIME_DIR", runtime},
-	} {
-		if err := os.MkdirAll(dir.path, 0o700); err != nil {
-			return nil, fmt.Errorf("cannot prepare the Rex browser profile: %w", err)
-		}
-		env = append(env, dir.name+"="+dir.path)
-	}
-	resetZoom(filepath.Join(base, "profiles"))
-	return env, nil
-}
-
-// resetZoom is a temporary workaround for
-// https://github.com/zenbu-labs/terminal-browser/issues/166: terminal-browser
-// raises Chromium's saved zoom on resizes, and the zoom saved for 127.0.0.1
-// reopens every later panel of the conversation enlarged (330% and more).
-// The browser exits with its panel, so clearing the saved levels before a new
-// panel starts it at 100%. When that issue is fixed in terminal-browser,
-// delete this function and its test.
-func resetZoom(profiles string) {
-	paths, _ := filepath.Glob(filepath.Join(profiles, "*", "Preferences"))
-	for _, path := range paths {
-		var prefs, partition map[string]json.RawMessage
-		b, err := os.ReadFile(path)
-		if err != nil || json.Unmarshal(b, &prefs) != nil || json.Unmarshal(prefs["partition"], &partition) != nil {
-			continue
-		}
-		if _, ok := partition["per_host_zoom_levels"]; !ok {
-			continue
-		}
-		delete(partition, "per_host_zoom_levels")
-		prefs["partition"], _ = json.Marshal(partition)
-		out, _ := json.Marshal(prefs)
-		tmp := path + ".lavagna"
-		if os.WriteFile(tmp, out, 0o600) != nil || os.Rename(tmp, path) != nil {
-			os.Remove(tmp)
-		}
-	}
 }
 
 type client struct {
@@ -407,13 +349,19 @@ type client struct {
 }
 
 func (t *Target) focus(ctx context.Context, panel block) error {
-	if err := t.api(ctx, "session.focus_block", map[string]string{"session_id": t.session, "block_id": panel.ID}, nil); err != nil {
+	if err := t.run(ctx, nil, "block", "focus", "-s", t.anchor, panel.ID); err != nil {
 		return err
+	}
+	var sess struct {
+		ID string `json:"session_id"`
+	}
+	if err := t.run(ctx, &sess, "session", "inspect", t.anchor, "--json"); err != nil || sess.ID == "" {
+		return errors.New("cannot identify the Rex session; retry from a live session")
 	}
 	var res struct {
 		Clients []client `json:"clients"`
 	}
-	if err := t.api(ctx, "client.list", struct{}{}, &res); err != nil {
+	if err := t.run(ctx, &res, "client", "ls", "-s", t.anchor, "--json"); err != nil {
 		return err
 	}
 	suitable := func(c client) bool {
@@ -425,18 +373,18 @@ func (t *Target) focus(ctx context.Context, panel block) error {
 			chosen = c.ID
 			break
 		}
-		if chosen == "" && suitable(c) && slices.Contains(c.Sessions, t.session) {
+		if chosen == "" && suitable(c) && (len(c.Sessions) == 0 || slices.Contains(c.Sessions, sess.ID)) {
 			chosen = c.ID
 		}
 	}
 	if chosen == "" {
 		return errors.New("no Rex app is connected to show the panel")
 	}
-	if err := t.api(ctx, "client.perform", map[string]any{
-		"client_id": chosen,
-		"action":    "session.select",
-		"args":      map[string]string{"session_id": t.session, "window_id": panel.Window},
-	}, nil); err != nil {
+	doArgs := []string{"-C", chosen, "do", "session.select", "session_id=" + sess.ID}
+	if panel.Window != "" {
+		doArgs = append(doArgs, "window_id="+panel.Window)
+	}
+	if err := t.run(ctx, nil, doArgs...); err != nil {
 		return errors.New("cannot select the Rex window; check Remote Control in Rex Settings > Rex Server and retry from a live session")
 	}
 	return nil

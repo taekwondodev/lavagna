@@ -2,6 +2,7 @@ package live
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/taekwondodev/lavagna/internal/conversation"
@@ -16,17 +18,31 @@ import (
 	"github.com/taekwondodev/lavagna/internal/round"
 )
 
-const maxCallStored = 6 << 20
+const (
+	maxCallStored     = 6 << 20
+	inlineResultBytes = 8 << 10
+)
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
 
 type questionArtifact struct {
 	Question  round.PhaseQuestion `json:"question"`
-	Source    string              `json:"source,omitempty"`
 	HTML      string              `json:"html,omitempty"`
 	Resources []round.File        `json:"resources,omitempty"`
 }
 
 func PhaseRound(getenv func(string) string, src io.Reader, dir string, within time.Duration, out, errw io.Writer) int {
 	started := time.Now()
+	errw = &syncWriter{w: errw}
 	caller, c, err := bound(getenv)
 	if err != nil {
 		return invalid(out, err.Error())
@@ -77,7 +93,7 @@ func PhaseRound(getenv func(string) string, src io.Reader, dir string, within ti
 		if q.Planned {
 			continue
 		}
-		data, err := json.Marshal(questionArtifact{Question: q, Source: q.Source, HTML: q.HTML, Resources: q.Resources})
+		data, err := json.Marshal(questionArtifact{Question: q, HTML: q.HTML, Resources: q.Resources})
 		if err != nil {
 			return failure(out, err)
 		}
@@ -106,7 +122,7 @@ func PhaseRound(getenv func(string) string, src io.Reader, dir string, within ti
 	defer ln.Close()
 
 	committed := st.Ledger.Artifacts()
-	if !stale {
+	if !stale && len(written) > 0 {
 		if err := lease.Prune("question", committed); err != nil {
 			return failure(out, err)
 		}
@@ -119,7 +135,13 @@ func PhaseRound(getenv func(string) string, src io.Reader, dir string, within ti
 		}
 	}
 	for name, data := range written {
-		if err := lease.StoreArtifact("question", name, data); err != nil {
+		var err error
+		if stale {
+			err = lease.ReplaceArtifact("question", name, data)
+		} else {
+			err = lease.StoreArtifact("question", name, data)
+		}
+		if err != nil {
 			rollback()
 			return failure(out, err)
 		}
@@ -136,25 +158,30 @@ func PhaseRound(getenv func(string) string, src io.Reader, dir string, within ti
 			fmt.Fprintf(errw, "lavagna: cannot delete the old phase data (%v); close removes it\n", err)
 		}
 	}
-	if err := lease.Prune("question", ledger.Artifacts()); err != nil {
-		fmt.Fprintf(errw, "lavagna: cannot remove replaced question versions (%v); the next call retries\n", err)
+	if stale || len(written) > 0 {
+		if err := lease.Prune("question", ledger.Artifacts()); err != nil {
+			fmt.Fprintf(errw, "lavagna: cannot remove replaced question versions (%v); the next call retries\n", err)
+		}
 	}
 
 	spec := roundSpec{Origin: origin, ID: st.RoundID(), Call: st.Live, Token: conversation.Secret(16), FrameKey: conversation.Secret(16), Previous: st.Previous, Images: c.Images(), Ledger: st.Ledger, Questions: questions}
 	if !st.Ledger.Awaiting() {
-		fmt.Fprintf(errw, "lavagna · round %s · %s · nessuna domanda aperta\n", st.RoundID(), origin.URL())
-		return unawaited(out, errw, lease, st, "no-open-question", c.Relay(), ln, spec)
+		printRoundStatus(errw, st.RoundID(), origin.URL(), fresh || stale, "nessuna domanda aperta")
+		return unawaited(out, errw, lease, st, "no-open-question", c.Relay(), ln, spec, fresh)
 	}
 	srv := newRound(spec)
 	h := listen(srv, ln)
 	defer h.stop()
-	fmt.Fprintf(errw, "lavagna · round %s · %s · Esc per interrompere\n", st.RoundID(), origin.URL())
+	printRoundStatus(errw, st.RoundID(), origin.URL(), fresh || stale, "")
+	callCtx, cancelCall := context.WithCancel(context.Background())
+	defer cancelCall()
 	target := rex.Capture(getenv)
-	go reveal(getenv, errw, origin.URL(), fresh, srv.seen, target)
-	go announce(getenv, errw, kind, origin.URL(), target)
+	go reveal(callCtx, getenv, errw, origin.URL(), fresh, srv.seen, target)
+	go announce(callCtx, getenv, errw, kind, origin.URL(), target)
 	got, ok := await(srv, caller.Deadline(getenv, within), started)
+	cancelCall()
 	if !ok {
-		return unawaited(out, errw, lease, st, "waiting", c.Relay(), ln, spec)
+		return unawaited(out, errw, lease, st, "waiting", c.Relay(), ln, spec, false)
 	}
 	st = st.Step(conversation.BatchAccepted{Batch: got.ledgerBatch()})
 	record(errw, lease, st)
@@ -171,8 +198,8 @@ func PhaseRound(getenv func(string) string, src io.Reader, dir string, within ti
 		return failure(out, err)
 	}
 	var response any = line
-	if len(encoded) > 2048 {
-		response = got.deferredPhaseLine()
+	if len(encoded) > inlineResultBytes {
+		response = deferredSummary(line)
 	}
 	if result(out, exitOK, response) != exitOK {
 		return exitError
@@ -185,7 +212,20 @@ func PhaseRound(getenv func(string) string, src io.Reader, dir string, within ti
 	return exitOK
 }
 
-func unawaited(out, errw io.Writer, lease *conversation.Lease, st conversation.State, outcome, relay string, ln net.Listener, spec roundSpec) int {
+func printRoundStatus(errw io.Writer, roundID, pageURL string, fresh bool, note string) {
+	switch {
+	case fresh && note != "":
+		fmt.Fprintf(errw, "lavagna · round %s · %s · %s\n", roundID, pageURL, note)
+	case fresh:
+		fmt.Fprintf(errw, "lavagna · round %s · %s\n", roundID, pageURL)
+	case note != "":
+		fmt.Fprintf(errw, "lavagna · round %s · %s\n", roundID, note)
+	default:
+		fmt.Fprintf(errw, "lavagna · round %s\n", roundID)
+	}
+}
+
+func unawaited(out, errw io.Writer, lease *conversation.Lease, st conversation.State, outcome, relay string, ln net.Listener, spec roundSpec, skipRelay bool) int {
 	st = st.Step(conversation.CallPaused{})
 	record(errw, lease, st)
 	if result(out, exitOK, struct {
@@ -194,7 +234,9 @@ func unawaited(out, errw io.Writer, lease *conversation.Lease, st conversation.S
 	}{outcome, st.RoundID()}) != exitOK {
 		return exitError
 	}
-	handOver(errw, relay, ln, relayed{Round: spec, Paused: true})
+	if !skipRelay {
+		handOver(errw, relay, ln, relayed{Round: spec, Paused: true})
+	}
 	return exitOK
 }
 

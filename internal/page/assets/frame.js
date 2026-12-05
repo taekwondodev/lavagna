@@ -71,6 +71,7 @@
 
   function fitBlock(block) {
     const stage = block.querySelector(':scope > .raw-stage');
+    if (!stage) return;
     const open = expanded && block === expanding;
     block.classList.remove('wide');
     block.classList.toggle('expanded', open);
@@ -109,15 +110,11 @@
   }
 
   function layout() {
-    const sections = {};
-    for (const section of document.querySelectorAll('main > section.chapter')) {
-      sections[section.id] = Math.round(section.getBoundingClientRect().top + window.scrollY);
-    }
     const height = Math.ceil(document.body.scrollHeight);
-    const report = JSON.stringify({ height, sections });
+    const report = String(height);
     if (report === reported) return;
     reported = report;
-    post('layout', { height, sections });
+    post('layout', { height });
   }
 
   window.addEventListener('message', event => {

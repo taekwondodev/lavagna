@@ -64,13 +64,29 @@ func Open(path string, format Format) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	offset := size
-	tail := make([]byte, min(size, 1<<20))
-	if _, err := f.ReadAt(tail, size-int64(len(tail))); err != nil {
-		return Session{}, err
-	}
-	if i := bytes.LastIndexByte(tail, '\n'); i >= 0 {
-		offset = size - int64(len(tail)) + int64(i) + 1
+	offset := int64(0)
+	if size > 0 {
+		// Scan from the tail in growing chunks (4 KiB -> 1 MiB) so normal
+		// transcripts ending in '\n' avoid allocating and reading 1 MiB.
+		found := false
+		for chunk := int64(4 << 10); ; chunk *= 4 {
+			n := min(size, min(chunk, 1<<20))
+			tail := make([]byte, n)
+			if _, err := f.ReadAt(tail, size-n); err != nil {
+				return Session{}, err
+			}
+			if i := bytes.LastIndexByte(tail, '\n'); i >= 0 {
+				offset = size - n + int64(i) + 1
+				found = true
+				break
+			}
+			if n >= size || n >= 1<<20 {
+				break
+			}
+		}
+		if !found && size > 1<<20 {
+			offset = size
+		}
 	}
 	return Session{Path: path, Format: format, Offset: offset}, nil
 }
@@ -100,6 +116,11 @@ func (s Session) follow(w reader, poll, idle time.Duration, stop <-chan struct{}
 	var partial []byte
 	buf := make([]byte, 64<<10)
 	quiet := time.Now()
+	timer := time.NewTimer(poll)
+	defer timer.Stop()
+	if !timer.Stop() {
+		<-timer.C
+	}
 	for {
 		n, err := f.ReadAt(buf, pos)
 		if err != nil && err != io.EOF {
@@ -135,26 +156,26 @@ func (s Session) follow(w reader, poll, idle time.Duration, stop <-chan struct{}
 					return Unwitnessed
 				}
 			}
+			if len(partial) == 0 {
+				partial = nil
+			}
 			continue
 		}
-		if info, err := f.Stat(); err != nil || info.Size() < pos {
+		info, err := f.Stat()
+		if err != nil || info.Size() < pos {
 			return Unwitnessed
 		}
-		if named, err := os.Stat(s.Path); err != nil || !sameFile(f, named) {
+		if named, err := os.Stat(s.Path); err != nil || !os.SameFile(info, named) {
 			return Unwitnessed
 		}
 		if time.Since(quiet) >= idle {
 			return Unwitnessed
 		}
+		timer.Reset(poll)
 		select {
 		case <-stop:
 			return Stopped
-		case <-time.After(poll):
+		case <-timer.C:
 		}
 	}
-}
-
-func sameFile(f *os.File, named os.FileInfo) bool {
-	held, err := f.Stat()
-	return err == nil && os.SameFile(held, named)
 }

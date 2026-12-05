@@ -41,6 +41,10 @@ func (f *Font) wrap(label string, width float64, s style) []string {
 		if line != "" {
 			lines = append(lines, line)
 		}
+		if f.Width(word, s.size, s.weight) <= width {
+			line = word
+			continue
+		}
 		line = ""
 		for _, r := range word {
 			if line != "" && f.Width(line+string(r), s.size, s.weight) > width {

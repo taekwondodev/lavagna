@@ -76,7 +76,11 @@ func spawnRelay(sock string, ln net.Listener, r relayed) (err error) {
 			os.Remove(sock)
 		}
 	}()
-	tcp, err := dupSocket(ln.(*net.TCPListener), "origin")
+	sc, ok := ln.(syscall.Conn)
+	if !ok {
+		return errors.New("listener does not expose raw socket")
+	}
+	tcp, err := dupSocket(sc, "origin")
 	if err != nil {
 		return err
 	}
@@ -110,9 +114,14 @@ func spawnRelay(sock string, ln net.Listener, r relayed) (err error) {
 	if err != nil {
 		return err
 	}
-	cmd.Process.Release()
 	specW.SetWriteDeadline(time.Now().Add(handoffGrace))
-	return gob.NewEncoder(specW).Encode(r)
+	if err = gob.NewEncoder(specW).Encode(r); err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		return err
+	}
+	cmd.Process.Release()
+	return nil
 }
 
 func dupSocket(c syscall.Conn, name string) (*os.File, error) {
@@ -165,6 +174,10 @@ func take(sock string) net.Listener {
 		ln.Close()
 		return nil
 	}
+	// Wait for relay to close its copy of the listener (signaled by closing conn)
+	// so both processes do not concurrently Accept() on the same socket.
+	var ack [1]byte
+	conn.Read(ack[:])
 	return ln
 }
 

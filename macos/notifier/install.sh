@@ -8,7 +8,21 @@ case "$lavagna" in
 	*) echo "lavagna-notifier: expected an absolute lavagna binary path" >&2; exit 2 ;;
 esac
 src=$(cd "$(dirname "$0")" && pwd)
-work=$(mktemp -d)
+
+stamp=$(
+	{
+		shasum -a 256 "$src/install.sh" "$src/main.swift" "$src/Info.plist" "$src/AppIcon.png"
+		printf '%s\n' "$lavagna"
+	} | shasum -a 256 | awk '{print $1}'
+)
+stamp_file="$app/Contents/Resources/build-stamp"
+if [ -x "$app/Contents/MacOS/lavagna-notifier" ] && [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$stamp" ]; then
+	exit 0
+fi
+
+parent=$(dirname "$app")
+mkdir -p "$parent"
+work=$(mktemp -d "$parent/.Lavagna.app.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 bundle=$work/Lavagna.app
@@ -22,10 +36,16 @@ done
 iconutil -c icns "$work/AppIcon.iconset" -o "$bundle/Contents/Resources/AppIcon.icns"
 cp "$src/Info.plist" "$bundle/Contents/Info.plist"
 printf '%s\n' "$lavagna" > "$bundle/Contents/Resources/lavagna-path"
+printf '%s\n' "$stamp" > "$bundle/Contents/Resources/build-stamp"
 codesign --force --sign - "$bundle"
 
-mkdir -p "$(dirname "$app")"
-rm -rf "$app"
-mv "$bundle" "$app"
+backup="$work/old.app"
+if [ -e "$app" ]; then
+	mv "$app" "$backup"
+fi
+if ! mv "$bundle" "$app"; then
+	[ -e "$backup" ] && mv "$backup" "$app" || true
+	exit 1
+fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 open -g "$app" --args authorize

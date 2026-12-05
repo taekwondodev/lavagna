@@ -23,12 +23,13 @@ const (
 )
 
 type Ledger struct {
-	Title     string              `json:"title,omitempty"`
-	Round     int                 `json:"round"`
-	Order     []string            `json:"order,omitempty"`
-	Questions map[string]Question `json:"questions,omitempty"`
-	Overview  []Message           `json:"overview,omitempty"`
-	Decisions []Decision          `json:"decisions,omitempty"`
+	Title       string              `json:"title,omitempty"`
+	Round       int                 `json:"round"`
+	Order       []string            `json:"order,omitempty"`
+	Questions   map[string]Question `json:"questions,omitempty"`
+	Overview    []Message           `json:"overview,omitempty"`
+	Decisions   []Decision          `json:"decisions,omitempty"`
+	Submissions []string            `json:"submissions,omitempty"`
 }
 
 type Question struct {
@@ -133,17 +134,24 @@ func (l Ledger) Apply(c Call) (Ledger, []string) {
 	fail := func(line int, format string, args ...any) {
 		errs = append(errs, fmt.Sprintf("round.md:%d: ", line)+fmt.Sprintf(format, args...))
 	}
+	hinted := false
 	unknown := func(line int, element, id string) {
-		fail(line, "%s names unknown question %q; after close, expiry or an upgrade the phase starts empty: send complete questions", element, id)
+		if len(n.Questions) == 0 && !hinted {
+			hinted = true
+			fail(line, "%s names unknown question %q; after close, expiry or an upgrade the phase starts empty: send complete questions", element, id)
+			return
+		}
+		fail(line, "%s names unknown question %q", element, id)
 	}
 
 	if c.PhaseLine != 0 {
-		if len(n.Questions) > 0 {
+		if n.Round > 0 || len(n.Questions) > 0 {
 			fail(c.PhaseLine, "::: phase is valid only in the first call of a phase")
 		}
 		n.Title = c.Phase
 	}
 
+	settledIDs := map[string]bool{}
 	for _, s := range c.Settled {
 		q, ok := n.Questions[s.ID]
 		if !ok {
@@ -185,9 +193,11 @@ func (l Ledger) Apply(c Call) (Ledger, []string) {
 		}
 		q.Status = Settled
 		n.Questions[s.ID] = q
+		settledIDs[s.ID] = true
 	}
 
 	var fresh []Version
+	reopened := map[string]bool{}
 	for _, v := range c.Questions {
 		q, ok := n.Questions[v.ID]
 		switch {
@@ -198,6 +208,8 @@ func (l Ledger) Apply(c Call) (Ledger, []string) {
 		case v.Planned:
 			q.Title, q.After = v.Title, v.After
 			n.Questions[v.ID] = q
+		case settledIDs[v.ID]:
+			fail(v.Line, "question %s cannot be both settled and replaced in the same call", v.ID)
 		default:
 			q.Title, q.After, q.Options, q.Version = v.Title, v.After, v.Options, q.Version+1
 			if q.Answer != nil && q.Answer.Choice != "" && q.label(q.Answer.Choice) == "" {
@@ -207,13 +219,15 @@ func (l Ledger) Apply(c Call) (Ledger, []string) {
 				q.Marks = append(q.Marks, Marked{Round: q.Round, Mark: Reopened})
 				q.Status, q.Round = Open, n.Round
 				n.strike(v.ID)
+				reopened[v.ID] = true
 			}
 			n.Questions[v.ID] = q
 		}
 	}
 
+	replyRound := max(n.Round, 1)
 	for _, r := range c.Replies {
-		message := Message{Author: agent, Round: n.Round, Text: r.Text}
+		message := Message{Author: agent, Round: replyRound, Text: r.Text}
 		if r.ID == "" {
 			n.Overview = append(n.Overview, message)
 			continue
@@ -233,7 +247,9 @@ func (l Ledger) Apply(c Call) (Ledger, []string) {
 		n.Round++
 		for id, q := range n.Questions {
 			if q.Status == Open && q.Round == old && old > 0 {
-				q.Marks = append(q.Marks, Marked{Round: old, Mark: Moved})
+				if !reopened[id] {
+					q.Marks = append(q.Marks, Marked{Round: old, Mark: Moved})
+				}
 				q.Round = n.Round
 				n.Questions[id] = q
 			}
@@ -288,6 +304,9 @@ func (l Ledger) Accept(b Batch) Ledger {
 		n.Questions[id] = q
 	}
 	n.Overview = append(n.Overview, n.posted(b.Submission, b.Overview)...)
+	if b.Submission != "" {
+		n.Submissions = append(n.Submissions, b.Submission)
+	}
 	return n
 }
 
@@ -303,6 +322,9 @@ func (l Ledger) posted(submission string, f Feedback) []Message {
 }
 
 func (l Ledger) received(submission string) bool {
+	if slices.Contains(l.Submissions, submission) {
+		return true
+	}
 	from := func(m Message) bool { return m.Author == user && m.Submission == submission }
 	if slices.ContainsFunc(l.Overview, from) {
 		return true
@@ -366,6 +388,7 @@ func (l Ledger) clone() Ledger {
 	n.Order = slices.Clone(l.Order)
 	n.Overview = cloneThread(l.Overview)
 	n.Decisions = slices.Clone(l.Decisions)
+	n.Submissions = slices.Clone(l.Submissions)
 	for i := range n.Decisions {
 		n.Decisions[i].Rejected = slices.Clone(n.Decisions[i].Rejected)
 	}

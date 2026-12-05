@@ -61,11 +61,12 @@ func (w *claude) entry(line []byte) verdict {
 	if json.Unmarshal(e.Message.Content, &blocks) != nil {
 		return unrecognized
 	}
+	gotReceipt := false
 	for _, b := range blocks {
 		switch b.Type {
 		case "tool_result":
 			if w.receive(b.Content) {
-				return received
+				gotReceipt = true
 			}
 		case "text":
 			if b.Text == nil {
@@ -77,6 +78,9 @@ func (w *claude) entry(line []byte) verdict {
 		case "":
 			return unrecognized
 		}
+	}
+	if gotReceipt {
+		return received
 	}
 	return watching
 }

@@ -21,11 +21,11 @@ const (
 	tombstone    = "swept-"
 	imagesDir    = "images"
 	artifactsDir = "artifacts"
-	relayName    = "relay.sock"
-	eventsName   = "events.jsonl"
-	idleAfter    = 24 * time.Hour
-	sweepGrace   = 2 * time.Second
-	sweepRetry   = 20 * time.Millisecond
+	relayName   = "relay.sock"
+	eventsName  = "events.jsonl"
+	idleAfter   = 24 * time.Hour
+	sweepGrace  = 2 * time.Second
+	sweepRetry  = 20 * time.Millisecond
 )
 
 var keyPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
@@ -86,6 +86,14 @@ type Lease struct {
 }
 
 func Acquire(c Conversation) (*Lease, error) {
+	return acquire(c, syscall.LOCK_EX)
+}
+
+func AcquireShared(c Conversation) (*Lease, error) {
+	return acquire(c, syscall.LOCK_SH)
+}
+
+func acquire(c Conversation, mode int) (*Lease, error) {
 	deadline := time.Now().Add(sweepGrace)
 	for {
 		if err := os.MkdirAll(c.dir, 0o700); err != nil {
@@ -93,9 +101,10 @@ func Acquire(c Conversation) (*Lease, error) {
 		}
 		f, err := os.OpenFile(filepath.Join(c.dir, lockName), os.O_CREATE|os.O_RDWR, 0o600)
 		if err == nil {
-			err = hold(f)
+			err = holdMode(f, mode)
 		}
-		swept := errors.Is(err, errSwept) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrBusy) && untouched(c.dir, time.Now())
+		swept := errors.Is(err, errSwept) || errors.Is(err, fs.ErrNotExist) ||
+			errors.Is(err, ErrBusy) && untouched(c.dir, time.Now()) && !liveCall(c)
 		if swept && time.Now().Before(deadline) {
 			time.Sleep(sweepRetry)
 			continue
@@ -112,8 +121,17 @@ func Acquire(c Conversation) (*Lease, error) {
 	}
 }
 
+func liveCall(c Conversation) bool {
+	st, err := Peek(c)
+	return err == nil && st.Live != ""
+}
+
 func hold(f *os.File) error {
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	return holdMode(f, syscall.LOCK_EX)
+}
+
+func holdMode(f *os.File, mode int) error {
+	if err := syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return ErrBusy
@@ -197,8 +215,10 @@ func (l *Lease) Current() (s State, stale bool, err error) {
 	case head.Format < Format:
 		return State{Format: Format, Origin: head.Origin}, true, nil
 	}
-	s, err = l.Load()
-	return s, false, err
+	if err := json.Unmarshal(b, &s); err != nil {
+		return State{}, false, fmt.Errorf("conversation state %s: %w", l.conv.dir, err)
+	}
+	return s, false, nil
 }
 
 func (l *Lease) Purge() error {
@@ -244,6 +264,10 @@ func (l *Lease) Save(s State) error {
 		tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -256,15 +280,16 @@ func (l *Lease) Discard() error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, e := range entries {
 		if e.Name() == lockName {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(l.conv.dir, e.Name())); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func Secret(n int) string {
