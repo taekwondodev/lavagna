@@ -153,12 +153,14 @@ func TestRepoMarkdownLinksAndAnchors(t *testing.T) {
 			docs = append(docs, top)
 		}
 	}
-	_ = filepath.WalkDir("docs", func(p string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
-			docs = append(docs, p)
-		}
-		return nil
-	})
+	for _, dir := range []string{"docs", "skills"} {
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
+				docs = append(docs, p)
+			}
+			return nil
+		})
+	}
 	if len(docs) == 0 {
 		t.Fatal("no markdown docs discovered")
 	}
