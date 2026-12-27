@@ -84,8 +84,8 @@ func TestBuildCompassZeroConfigAndLavagnaJSON(t *testing.T) {
 	if got := strings.Count(c2.MapSVG, `<rect class="dg-box"`); got != 4 {
 		t.Fatalf("expected exactly 4 nodes (root + 3 areas, zero orphan nodes), got %d:\n%s", got, c2.MapSVG)
 	}
-	if !strings.Contains(c2.MapSVG, `<g class="dg-problem"><rect class="dg-group"`) || !strings.Contains(c2.MapSVG, `>Critical Path</text>`) {
-		t.Fatalf("expected crimson dg-problem Critical Path group without raw '!', got:\n%s", c2.MapSVG)
+	if !strings.Contains(c2.MapSVG, `<g class="dg-problem"><rect class="dg-group"`) || !strings.Contains(c2.MapSVG, `>Critical areas</text>`) {
+		t.Fatalf("expected dg-problem Critical areas group without raw '!', got:\n%s", c2.MapSVG)
 	}
 
 	// Regression: area names containing arrows, HTML tags, or ::: must render safely without hijacking diagram syntax
@@ -390,5 +390,3 @@ func TestSecurityRegressionsGitOptionInjectionAndPipedReviewDefault(t *testing.T
 		t.Fatalf("expected prefixed heading IDs:\n%s", doc.HTML)
 	}
 }
-
-

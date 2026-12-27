@@ -371,7 +371,7 @@ const (
 	groupTitlePad = 6.0
 )
 
-var groupStyle = style{11, 650, 14}
+var groupStyle = style{12, 650, 15}
 
 type flowView struct {
 	g            graph

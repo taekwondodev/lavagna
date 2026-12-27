@@ -1,12 +1,46 @@
 (() => {
   "use strict";
 
+  // Note tags: ids are the JSON contract; labels are UI copy.
   const TAGS = [
     { id: "fix", label: "Fix" },
-    { id: "drift", label: "Drift" },
-    { id: "critical-path", label: "Critical Path" },
-    { id: "question", label: "Domanda" },
-    { id: "remove", label: "Rimuovi" },
+    { id: "question", label: "Question" },
+    { id: "remove", label: "Remove" },
+    { id: "drift", label: "Off scope" },
+    { id: "critical-path", label: "Risky" },
+  ];
+
+  const SEND_LABEL = {
+    approve: "Approve & send",
+    changes: "Request changes & send",
+    comment: "Send comments",
+  };
+
+  const RISK_LABEL = {
+    "critical-path": "Critical",
+    dependency: "Dependencies",
+    security: "Security",
+    persistence: "Data / schema",
+    contract: "Public API",
+  };
+
+  const STATUS_LABEL = { A: "Added", M: "Modified", D: "Deleted", R: "Renamed" };
+
+  const SEVERITY_LABEL = {
+    hard: "Must fix",
+    spec: "Spec gap",
+    high: "High",
+    error: "Error",
+    act_on: "Should fix",
+    consider: "Consider",
+    smell: "Smell",
+  };
+
+  const FINDING_ACTIONS = [
+    ["fix", "Fix", "Ask the agent to fix this"],
+    ["waive", "Waive", "Accept it as it is"],
+    ["defer", "Defer", "Handle it later"],
+    ["dismiss", "Dismiss", "Not a real problem"],
   ];
 
   const state = {
@@ -29,7 +63,6 @@
     verdict: "approve",
     verdictTouched: false,
     direction: "on-track",
-    note: "",
     diffComments: [], // {id, path, side, startLine, endLine, tag, comment}
     docComments: [], // {id, file, startLine, endLine, quote, tag, comment}
     choices: {},
@@ -39,8 +72,11 @@
     acStatus: {}, // id -> pass|fail|na
     composer: null, // {path, side, startLine, endLine, tag, text}
     docComposer: null, // {file, startLine, endLine, quote, tag, text}
-    pinComposer: null, // {target, visualID, x, y, tag, text, imgEl}
+    pinComposer: null, // {target, visualID, x, y, tag, text, imgSrc}
     selPopover: null,
+    cancelArmed: false,
+    acInitial: {}, // AC statuses that came with the review
+    pendingCrops: [],
     submitting: false,
     done: false,
     nextID: 1,
@@ -48,19 +84,23 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function plural(n, one, many) {
+    return n + " " + (n === 1 ? one : many);
+  }
+
+  // Theme follows the system on every run; the toggle applies to this run only.
   function initTheme() {
-    let saved = null;
-    try { saved = localStorage.getItem("lavagna-theme"); } catch {}
     const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const theme = saved || (prefersDark ? "dark" : "light");
-    applyTheme(theme);
+    applyTheme(prefersDark ? "dark" : "light");
   }
 
   function applyTheme(theme) {
     document.documentElement.dataset.theme = theme;
-    try { localStorage.setItem("lavagna-theme", theme); } catch {}
     const btn = $("theme-toggle");
-    if (btn) btn.textContent = theme === "dark" ? "☀" : "☾";
+    if (btn) {
+      btn.textContent = theme === "dark" ? "☀" : "☾";
+      btn.title = theme === "dark" ? "Switch to light theme (t)" : "Switch to dark theme (t)";
+    }
   }
 
   function toggleTheme() {
@@ -68,12 +108,36 @@
   }
 
   let toastTimer = null;
-  function showToast(msg) {
-    const el = $("toast");
-    el.textContent = msg;
-    el.hidden = false;
+  // Pending Undo actions, newest last. An informational toast never drops
+  // them: Undo stays available until the toast times out.
+  const undoStack = [];
+  // Feedback for keyboard actions appears without motion.
+  let lastInput = "pointer";
+
+  function showToast(msg, undo) {
+    if (typeof undo === "function") undoStack.push({ msg, undo });
+    const toast = $("toast");
+    $("toast-text").textContent = msg;
+    $("toast-action").hidden = undoStack.length === 0;
+    if (toast.hidden) toast.classList.toggle("instant", lastInput === "key");
+    toast.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.hidden = true; }, 2200);
+    toastTimer = setTimeout(hideToast, undoStack.length ? 5000 : 2400);
+  }
+
+  function hideToast() {
+    clearTimeout(toastTimer);
+    $("toast").hidden = true;
+    undoStack.length = 0;
+  }
+
+  function undoLast() {
+    const entry = undoStack.pop();
+    if (!entry) { hideToast(); return; }
+    entry.undo();
+    const next = undoStack[undoStack.length - 1];
+    if (next) showToast(next.msg);
+    else hideToast();
   }
 
   function el(tag, attrs = {}, children = []) {
@@ -94,6 +158,18 @@
     return node;
   }
 
+  function kbd(...keys) {
+    return el("span", { class: "kbd", "aria-hidden": "true" }, keys.map((k) => el("kbd", { text: k })));
+  }
+
+  function emptyState(title, detail, extra) {
+    return el("div", { class: "empty-state" }, [
+      el("strong", { text: title }),
+      detail && el("span", { text: detail }),
+      extra || null,
+    ]);
+  }
+
   async function boot() {
     initTheme();
     bindGlobalUI();
@@ -105,12 +181,12 @@
       state.payload = data.payload;
       if (state.payload.title) document.title = state.payload.title + " — lavagna";
 
-      // Seed any pre-populated AC status from findings JSON
       for (const ac of state.payload.acs || []) {
         if (ac.status) state.acStatus[ac.id] = ac.status;
       }
+      // Statuses loaded with the review are not the reader's work yet.
+      state.acInitial = { ...state.acStatus };
 
-      // Select initial tab
       const tabs = availableTabs();
       state.activeTab = tabs[0]?.id || "diff";
       if ((state.payload.visuals || []).length >= 2) {
@@ -121,20 +197,20 @@
       renderChrome();
       renderCompass();
       renderWorkspace();
+      $("footer").hidden = false;
       updateFooter();
       $("app").dataset.state = "ready";
-      $("footer").hidden = false;
     } catch (err) {
-      $("loading-card").textContent = "Impossibile caricare la review: " + err.message;
+      $("loading-card").textContent = "Couldn't load the review: " + err.message;
     }
   }
 
   function availableTabs() {
     const p = state.payload;
     const out = [];
-    if (p.diff) out.push({ id: "diff", label: "Diff", count: (p.diff.files || []).length });
-    if (p.docs && p.docs.length) out.push({ id: "docs", label: "Spec", count: p.docs.length });
-    if (p.visuals && p.visuals.length) out.push({ id: "visuals", label: "Visual", count: p.visuals.length });
+    if (p.diff) out.push({ id: "diff", label: "Changes", count: (p.diff.files || []).length });
+    if (p.docs && p.docs.length) out.push({ id: "docs", label: p.docs.length === 1 ? "Document" : "Documents", count: p.docs.length });
+    if (p.visuals && p.visuals.length) out.push({ id: "visuals", label: "Visuals", count: p.visuals.length });
     return out;
   }
 
@@ -152,16 +228,19 @@
     if (tabs.length > 1) {
       nav.hidden = false;
       tabs.forEach((t, idx) => {
-        const btn = el("button", {
+        const on = state.activeTab === t.id;
+        nav.appendChild(el("button", {
           type: "button",
-          class: "tab-btn" + (state.activeTab === t.id ? " on" : ""),
+          class: on ? "on" : "",
+          "aria-pressed": String(on),
+          dataset: { tab: t.id },
           onclick: () => switchTab(t.id),
-          title: `${t.label} (${idx + 1})`,
+          title: t.label + " (" + (idx + 1) + ")",
         }, [
           t.label,
-          el("span", { class: "tab-count", text: String(t.count) }),
-        ]);
-        nav.appendChild(btn);
+          el("span", { class: "count", text: String(t.count) }),
+          kbd(String(idx + 1)),
+        ]));
       });
     } else {
       nav.hidden = true;
@@ -169,96 +248,93 @@
   }
 
   function switchTab(id) {
+    if (state.activeTab === id) return;
     state.activeTab = id;
     renderChrome();
     renderWorkspace();
+    updateFooter();
+  }
+
+  // ---------- Overview (Compass) ----------
+
+  function overviewSentence() {
+    const p = state.payload;
+    const c = p.compass || {};
+    if (p.diff) {
+      const total = c.totalFiles || (p.diff.files || []).length;
+      if (total === 0) return { text: "No changes in this range", tone: "" };
+      if (c.criticalFiles > 0) {
+        return { text: plural(c.criticalFiles, "file touches", "files touch") + " critical areas", tone: "warn" };
+      }
+      if (c.scope === "wide") {
+        const blast = c.blastRadius || [];
+        const areas = blast.some((m) => m.area === "other") ? blast.length + "+" : String(blast.length);
+        return { text: "Wide change · " + areas + " areas, " + plural(total, "file", "files"), tone: "" };
+      }
+      return { text: "Small change · " + plural(total, "file", "files"), tone: "" };
+    }
+    if (p.docs && p.docs.length) {
+      return { text: plural(p.docs.length, "document", "documents") + " to review", tone: (c.signals || []).length ? "warn" : "" };
+    }
+    if (p.visuals && p.visuals.length) {
+      return { text: plural(p.visuals.length, "visual", "visuals") + " to review", tone: "" };
+    }
+    return { text: "Nothing to review", tone: "" };
+  }
+
+  function drawerHasContent() {
+    const p = state.payload;
+    const c = p.compass || {};
+    return Boolean(
+      (c.signals && c.signals.length) ||
+      (c.blastRadius && c.blastRadius.length) ||
+      (c.invariants && c.invariants.length) ||
+      (c.avoid && c.avoid.length) ||
+      (c.compassDocs && c.compassDocs.length) ||
+      c.mapSvg ||
+      (p.acs && p.acs.length) ||
+      (p.findings && p.findings.length)
+    );
   }
 
   function renderCompass() {
     const p = state.payload;
     const c = p.compass || {};
     const bar = $("compass");
-    const hasDetails =
-      (c.invariants && c.invariants.length) ||
-      (c.avoid && c.avoid.length) ||
-      (c.compassDocs && c.compassDocs.length) ||
-      Boolean(c.mapSvg) ||
-      (p.acs && p.acs.length) ||
-      (p.findings && p.findings.length);
-
     bar.hidden = false;
-    const pill = $("scope-pill");
-    const scopeMap = {
-      focused: "Focused",
-      wide: "Wide Scope",
-      critical: `Critical Path (${c.criticalFiles || 0})`,
-    };
-    pill.textContent = scopeMap[c.scope] || "Focused";
-    pill.dataset.scope = c.scope || "focused";
 
-    const goalText = c.goal || c.direction || p.title || "Controlla direzione e critical path";
-    $("compass-goal").textContent = goalText;
+    const s = overviewSentence();
+    $("compass-sentence").textContent = s.text;
+    bar.dataset.tone = s.tone;
 
-    const subParts = [];
-    if (c.goal && c.direction) subParts.push("Direzione: " + c.direction);
-    else if (c.source) subParts.push("Bussola: " + c.source);
-    if (c.totalFiles > 0) subParts.push(`${c.totalFiles} file · +${c.totalAdds} / -${c.totalDels}`);
-    if (p.findings && p.findings.length) subParts.push(`${p.findings.length} finding`);
-    if (p.acs && p.acs.length) subParts.push(`${p.acs.length} AC`);
-    $("compass-sub").textContent = subParts.join(" · ");
-
-    // Blast radius bar
-    const blastWrap = $("blast-wrap");
-    const blastBar = $("blast-bar");
-    const blastLegend = $("blast-legend");
-    blastBar.innerHTML = "";
-    blastLegend.innerHTML = "";
-    const blast = c.blastRadius || [];
-    if (blast.length > 0) {
-      blastWrap.hidden = false;
-      const totalChurn = blast.reduce((acc, m) => acc + Math.max(1, m.adds + m.dels), 0);
-      blast.forEach((m, i) => {
-        const w = Math.max(4, Math.round((Math.max(1, m.adds + m.dels) / totalChurn) * 100));
-        const cls = "blast-seg " + (m.criticalCount > 0 ? "critical" : `seg-${(i % 5) + 1}`);
-        const seg = el("div", {
-          class: cls,
-          title: `${m.area}: ${m.files} file (+${m.adds}/-${m.dels})${m.criticalCount ? " · critical" : ""}`,
-        });
-        seg.style.width = w + "%";
-        blastBar.appendChild(seg);
-        if (i < 4) {
-          blastLegend.appendChild(el("span", { class: "blast-item" }, [
-            el("span", { class: "blast-swatch" + (m.criticalCount > 0 ? " critical" : "") }),
-            `${m.area} (${m.files})`,
-          ]));
-        }
-      });
+    const goal = c.goal || c.direction || "";
+    const goalEl = $("compass-goal");
+    if (goal) {
+      const from = !c.goal && c.source ? " (from " + c.source + ")" : "";
+      goalEl.textContent = "Goal" + from + ": " + goal;
+      goalEl.title = goal;
+      goalEl.hidden = false;
     } else {
-      blastWrap.hidden = true;
+      goalEl.hidden = true;
     }
 
-    // Signals row
-    const sigBox = $("compass-signals");
-    sigBox.innerHTML = "";
-    if (c.signals && c.signals.length) {
-      sigBox.hidden = false;
-      c.signals.forEach((s) => sigBox.appendChild(el("span", { class: "signal-chip", text: s })));
-    } else {
-      sigBox.hidden = true;
-    }
-
-    // Drawer toggle label
     const toggleBtn = $("compass-toggle");
-    toggleBtn.hidden = !hasDetails;
-    if (hasDetails) {
-      const parts = [];
-      if (c.mapSvg) parts.push("Mappa");
-      if (p.acs?.length) parts.push(`AC (${p.acs.length})`);
-      if (p.findings?.length) parts.push(`Finding (${p.findings.length})`);
-      if (!parts.length) parts.push("Bussola");
-      $("compass-toggle-label").textContent = parts.join(" · ");
+    const has = drawerHasContent();
+    toggleBtn.hidden = !has;
+    if (has) {
+      const toCheck = (p.acs || []).length + (p.findings || []).length;
+      $("compass-toggle-label").textContent = toCheck > 0 ? "Details · " + toCheck + " to check" : "Details";
       renderCompassDrawer();
     }
+  }
+
+  function toggleDrawer(instant) {
+    const drawer = $("compass-drawer");
+    if ($("compass-toggle").hidden) return;
+    const open = drawer.hidden;
+    drawer.classList.toggle("instant", Boolean(instant));
+    drawer.hidden = !open;
+    $("compass-toggle").setAttribute("aria-expanded", String(open));
   }
 
   function renderCompassDrawer() {
@@ -267,79 +343,110 @@
     const drawer = $("compass-drawer");
     drawer.innerHTML = "";
 
+    if (c.signals && c.signals.length) {
+      drawer.appendChild(el("div", { class: "drawer-card" }, [
+        el("h3", { text: "What needs attention" }),
+        el("p", { class: "card-sub", text: "Detected automatically from the changed files." }),
+        el("ul", { class: "drawer-list signal-list" }, c.signals.map((sig) => el("li", { text: sig }))),
+      ]));
+    }
+
+    const blast = c.blastRadius || [];
+    if (blast.length) {
+      const totalChurn = blast.reduce((acc, m) => acc + Math.max(1, m.adds + m.dels), 0);
+      const barEl = el("div", { class: "blast-bar", "aria-hidden": "true" });
+      const legend = el("div", { class: "blast-legend" });
+      blast.forEach((m, i) => {
+        const w = Math.max(4, Math.round((Math.max(1, m.adds + m.dels) / totalChurn) * 100));
+        const seg = el("div", {
+          class: "blast-seg " + (m.criticalCount > 0 ? "critical" : (i % 2 ? "shade-2" : "")),
+          title: m.area + ": " + plural(m.files, "file", "files") + " (+" + m.adds + " / −" + m.dels + ")",
+        });
+        seg.style.width = w + "%";
+        barEl.appendChild(seg);
+        legend.appendChild(el("div", { class: "blast-item" }, [
+          el("span", { class: "blast-swatch" + (m.criticalCount > 0 ? " critical" : "") }),
+          el("span", { text: m.area + (m.criticalCount > 0 ? " · critical" : "") }),
+          el("span", { class: "num", text: plural(m.files, "file", "files") + " · +" + m.adds + " −" + m.dels }),
+        ]));
+      });
+      drawer.appendChild(el("div", { class: "drawer-card" }, [
+        el("h3", { text: "Where the changes are" }),
+        barEl,
+        legend,
+      ]));
+    }
+
     if (c.mapSvg) {
       drawer.appendChild(el("div", { class: "drawer-card compass-map-card" }, [
-        el("h3", { text: "Mappa di impatto e Critical Path" }),
+        el("h3", { text: "Impact map" }),
         el("div", { html: c.mapSvg }),
       ]));
     }
 
-    if ((c.invariants && c.invariants.length) || (c.avoid && c.avoid.length) || (c.compassDocs && c.compassDocs.length)) {
-      const card = el("div", { class: "drawer-card" }, [
-        el("h3", { text: c.configPresent ? "Bussola (.lavagna.json)" : "Bussola progetto" }),
-      ]);
-      const list = el("ul", { class: "drawer-list" });
-      (c.invariants || []).forEach((inv) => list.appendChild(el("li", { text: "Invariante: " + inv })));
-      (c.avoid || []).forEach((av) => list.appendChild(el("li", { class: "drawer-avoid", text: "Evita: " + av })));
-      if (!c.configPresent && c.compassDocs) {
-        c.compassDocs.slice(0, 4).forEach((d) => {
-          list.appendChild(el("li", { text: d.path + (d.summary ? " — " + d.summary : "") }));
-        });
-      }
-      card.appendChild(list);
-      drawer.appendChild(card);
+    const rules = [];
+    (c.invariants || []).forEach((inv) => rules.push(el("li", {}, [el("span", { class: "label", text: "Must hold: " }), inv])));
+    (c.avoid || []).forEach((av) => rules.push(el("li", {}, [el("span", { class: "label", text: "Avoid: " }), av])));
+    if (!c.configPresent && c.compassDocs) {
+      c.compassDocs.slice(0, 4).forEach((d) => {
+        rules.push(el("li", { text: d.path + (d.summary ? " — " + d.summary : "") }));
+      });
+    }
+    if (rules.length) {
+      drawer.appendChild(el("div", { class: "drawer-card" }, [
+        el("h3", { text: c.configPresent ? "Project rules (.lavagna.json)" : "Project docs" }),
+        el("ul", { class: "drawer-list" }, rules),
+      ]));
     }
 
     if (p.acs && p.acs.length) {
-      const card = el("div", { class: "drawer-card" }, [
-        el("h3", { text: `Acceptance Criteria (${p.acs.length})` }),
-      ]);
       const acList = el("div", { class: "ac-list" });
       p.acs.forEach((ac) => {
         const cur = state.acStatus[ac.id] || "";
-        const row = el("div", { class: "ac-row" }, [
+        acList.appendChild(el("div", { class: "ac-row", dataset: { ac: ac.id } }, [
           el("div", {}, [el("span", { class: "ac-id", text: ac.id }), ac.text]),
-          el("div", { class: "ac-btns" }, [
-            ...[["pass", "Pass"], ["fail", "Fail"], ["na", "N/A"]].map(([val, lbl]) =>
-              el("button", {
-                type: "button",
-                class: "mini-pill" + (cur === val ? " on-" + val : ""),
-                text: lbl,
-                onclick: () => {
-                  if (state.acStatus[ac.id] === val) delete state.acStatus[ac.id];
-                  else state.acStatus[ac.id] = val;
-                  if (val === "fail") autoSuggestChanges();
-                  renderCompassDrawer();
-                  updateFooter();
-                },
-              })
-            ),
-          ]),
-        ]);
-        acList.appendChild(row);
+          el("div", { class: "mini-seg" }, [["pass", "Pass"], ["fail", "Fail"], ["na", "N/A"]].map(([val, lbl]) =>
+            el("button", {
+              type: "button",
+              class: "mini-pill" + (cur === val ? " on" : ""),
+              "aria-pressed": String(cur === val),
+              dataset: { value: val },
+              text: lbl,
+              onclick: () => {
+                if (state.acStatus[ac.id] === val) delete state.acStatus[ac.id];
+                else state.acStatus[ac.id] = val;
+                if (val === "fail" && state.acStatus[ac.id] === "fail") autoSuggestChanges();
+                renderCompassDrawer();
+                updateFooter();
+              },
+            })
+          )),
+        ]));
       });
-      card.appendChild(acList);
-      drawer.appendChild(card);
+      drawer.appendChild(el("div", { class: "drawer-card" }, [
+        el("h3", { text: "Acceptance criteria (" + p.acs.length + ")" }),
+        el("p", { class: "card-sub", text: "Mark each criterion the change meets or misses." }),
+        acList,
+      ]));
     }
 
     if (p.findings && p.findings.length) {
-      const card = el("div", { class: "drawer-card" }, [
-        el("h3", { text: `Findings (${p.findings.length})` }),
-      ]);
       const deck = el("div", { class: "finding-deck" });
-      p.findings.forEach((f) => {
-        deck.appendChild(renderFindingCard(f, true));
-      });
-      card.appendChild(deck);
-      drawer.appendChild(card);
+      p.findings.forEach((f) => deck.appendChild(renderFindingCard(f, true)));
+      drawer.appendChild(el("div", { class: "drawer-card" }, [
+        el("h3", { text: "Findings (" + p.findings.length + ")" }),
+        el("p", { class: "card-sub", text: "Issues an automated review raised. Decide what the agent should do with each." }),
+        deck,
+      ]));
     }
   }
 
   function renderFindingCard(f, compact) {
     const dec = state.findingDecisions[f.id] || { decision: "", note: "" };
-    const card = el("div", { class: `finding-card sev-${f.severity || "act_on"}` });
+    const sev = f.severity || "act_on";
+    const card = el("div", { class: "finding-card sev-" + sev, dataset: { finding: f.id } });
     const head = el("div", { class: "finding-head" }, [
-      el("span", { class: "sev-pill", text: f.severity || "finding" }),
+      el("span", { class: "sev-pill", text: SEVERITY_LABEL[sev] || sev.replace(/_/g, " ") }),
       el("strong", { text: f.id }),
       el("span", { text: f.title }),
     ]);
@@ -347,6 +454,7 @@
       head.appendChild(el("button", {
         type: "button",
         class: "mini-pill",
+        title: "Show in Changes",
         text: f.path + (f.line ? ":" + f.line : ""),
         onclick: () => jumpToFile(f.path),
       }));
@@ -355,10 +463,13 @@
     if (f.detail) card.appendChild(el("p", { class: "finding-detail", text: f.detail }));
 
     const actions = el("div", { class: "finding-actions" });
-    [["fix", "Fix"], ["waive", "Waive"], ["defer", "Defer"], ["dismiss", "Dismiss"]].forEach(([val, lbl]) => {
+    FINDING_ACTIONS.forEach(([val, lbl, tip]) => {
       actions.appendChild(el("button", {
         type: "button",
-        class: "mini-pill" + (dec.decision === val ? " on-" + val : ""),
+        class: "mini-pill" + (dec.decision === val ? " on" : ""),
+        "aria-pressed": String(dec.decision === val),
+        dataset: { value: val },
+        title: tip,
         text: lbl,
         onclick: () => {
           if (dec.decision === val) {
@@ -373,10 +484,11 @@
         },
       }));
     });
-    const noteInput = el("input", {
+    actions.appendChild(el("input", {
       type: "text",
       class: "finding-note",
-      placeholder: "Nota opzionale…",
+      placeholder: "Note (optional)",
+      "aria-label": "Note on " + f.id,
       value: dec.note || "",
       oninput: (e) => {
         const cur = state.findingDecisions[f.id] || { decision: "fix", note: "" };
@@ -384,11 +496,12 @@
         state.findingDecisions[f.id] = cur;
         updateFooter();
       },
-    });
-    actions.appendChild(noteInput);
+    }));
     card.appendChild(actions);
     return card;
   }
+
+  // ---------- Workspace ----------
 
   function renderWorkspace() {
     hideSelectionPopover();
@@ -396,26 +509,203 @@
     ws.innerHTML = "";
     if (state.activeTab === "diff" && state.payload.diff) {
       renderDiffView(ws);
-      return;
-    }
-    if (state.activeTab === "docs" && state.payload.docs && state.payload.docs.length) {
+    } else if (state.activeTab === "docs" && state.payload.docs && state.payload.docs.length) {
       renderDocsView(ws);
-      return;
-    }
-    if (state.activeTab === "visuals" && state.payload.visuals && state.payload.visuals.length) {
+    } else if (state.activeTab === "visuals" && state.payload.visuals && state.payload.visuals.length) {
       renderVisualsView(ws);
-      return;
+    } else {
+      ws.appendChild(emptyState("Nothing to show here", "This review has no content in this view. You can still send or cancel it."));
     }
-    ws.appendChild(el("div", { class: "empty-state", text: "Nessun contenuto da visualizzare." }));
+    // Any view change (mode, document, sidebar) can change the next step.
+    updateHint();
   }
+
+  // Re-render the current view without losing the reader's scroll position.
+  function refreshView() {
+    if (state.activeTab === "diff" && $("diff-scroll")) {
+      renderFileTree();
+      renderDiffContent();
+    } else {
+      const scroller = document.querySelector("#doc-scroll, #vis-stage");
+      const top = scroller ? scroller.scrollTop : 0;
+      renderWorkspace();
+      const next = document.querySelector("#doc-scroll, #vis-stage");
+      if (next) next.scrollTop = top;
+      // Restoring the scroll position must not hide a draft that just opened.
+      if (next && activeComposerKind()) focusComposer(next);
+    }
+    updateFooter();
+  }
+
+  function sideToggle(label) {
+    return el("button", {
+      type: "button",
+      class: "ghost-btn compact",
+      title: (state.sidebarOpen ? "Hide " : "Show ") + label + " (f)",
+      onclick: () => { state.sidebarOpen = !state.sidebarOpen; renderWorkspace(); },
+    }, [(state.sidebarOpen ? "Hide " : "Show ") + label, kbd("f")]);
+  }
+
+  function segButtons(current, items, onPick, extraClass) {
+    return el("div", { class: "seg" + (extraClass ? " " + extraClass : "") }, items.filter(Boolean).map(([id, label, title]) =>
+      el("button", {
+        type: "button",
+        class: current === id ? "on" : "",
+        "aria-pressed": String(current === id),
+        dataset: { value: id },
+        title: title || label,
+        text: label,
+        onclick: () => onPick(id),
+      })
+    ));
+  }
+
+  function tagRow(current, onPick) {
+    const row = el("div", { class: "tag-row" }, [el("span", { class: "tag-row-label", text: "Type:" })]);
+    TAGS.forEach((t) => {
+      row.appendChild(el("button", {
+        type: "button",
+        class: "tag-chip" + (current === t.id ? " on" : ""),
+        "aria-pressed": String(current === t.id),
+        dataset: { tag: t.id },
+        text: t.label,
+        onclick: () => onPick(t.id),
+      }));
+    });
+    return row;
+  }
+
+  function composerBox({ title, subtitle, quote, tag, text, placeholder, onTag, onInput, onSave, onDiscard }) {
+    const box = el("div", { class: "composer-box" });
+    box.appendChild(el("div", { class: "composer-head" }, [
+      el("strong", { text: title }),
+      subtitle ? el("span", { text: subtitle }) : null,
+    ]));
+    if (quote) box.appendChild(el("div", { class: "quote-pill", text: "“" + quote + "”" }));
+    box.appendChild(tagRow(tag, onTag));
+    const ta = el("textarea", {
+      placeholder,
+      "aria-label": title,
+      oninput: (ev) => onInput(ev.target.value),
+      onkeydown: (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          onDiscard();
+        } else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          onSave();
+        }
+      },
+    });
+    ta.value = text || "";
+    box.appendChild(ta);
+    box.appendChild(el("div", { class: "composer-actions" }, [
+      el("span", { class: "composer-tip", text: "Ctrl/⌘+Enter to add · Esc to cancel" }),
+      el("div", { class: "composer-buttons" }, [
+        el("button", { type: "button", class: "ghost-btn compact", text: "Cancel", onclick: onDiscard }),
+        el("button", { type: "button", class: "secondary-btn add-note-btn", text: "Add note", onclick: onSave }),
+      ]),
+    ]));
+    return box;
+  }
+
+  function noteCard(note, rangeText, onRemove) {
+    const tagObj = TAGS.find((t) => t.id === note.tag) || TAGS[0];
+    return el("div", { class: "comment-card", dataset: { tag: note.tag } }, [
+      el("div", { class: "comment-meta" }, [
+        el("span", { class: "comment-tag", text: tagObj.label }),
+        rangeText ? el("span", { text: rangeText }) : null,
+        el("button", { type: "button", class: "comment-del", text: "Remove", title: "Remove this note (you can undo)", onclick: onRemove }),
+      ]),
+      note.quote ? el("div", { class: "quote-pill", text: "“" + note.quote + "”" }) : null,
+      el("div", { class: "comment-body", text: note.comment }),
+    ]);
+  }
+
+  // Remove a staged note and offer Undo that restores it at the same position.
+  function removeWithUndo(listName, item) {
+    const list = state[listName];
+    const idx = list.indexOf(item);
+    if (idx < 0) return;
+    list.splice(idx, 1);
+    refreshView();
+    showToast("Note removed", () => {
+      state[listName].splice(Math.min(idx, state[listName].length), 0, item);
+      refreshView();
+    });
+  }
+
+  const COMPOSER_TAB = { composer: "diff", docComposer: "docs", pinComposer: "visuals" };
+
+  // The open note draft on the current tab, if any.
+  function activeComposerKind() {
+    return Object.keys(COMPOSER_TAB).find((k) => state[k] && COMPOSER_TAB[k] === state.activeTab) || null;
+  }
+
+  // Only one note draft is open at a time. Opening another closes the current
+  // one, wherever it is; if it held text, a toast offers Undo.
+  function openComposer(kind, draft) {
+    let replaced = null;
+    for (const k of Object.keys(COMPOSER_TAB)) {
+      if (state[k] && (state[k].text || "").trim()) replaced = { kind: k, draft: state[k] };
+      state[k] = null;
+    }
+    state[kind] = draft;
+    if (replaced) offerDraftUndo(replaced);
+  }
+
+  // Undo brings the draft back on its own tab and document, closing (with its
+  // own Undo) whatever draft is open by then.
+  function offerDraftUndo({ kind, draft }) {
+    showToast("Draft discarded", () => {
+      if (kind === "docComposer") {
+        const idx = (state.payload.docs || []).findIndex((d) => d.path === draft.file);
+        if (idx >= 0) state.activeDocIdx = idx;
+      }
+      openComposer(kind, draft);
+      const tab = COMPOSER_TAB[kind];
+      if (state.activeTab !== tab) switchTab(tab);
+      else refreshView();
+    });
+  }
+
+  // Close an open composer; offer Undo when it held text.
+  function discardComposer(kind) {
+    const draft = state[kind];
+    if (!draft) return;
+    state[kind] = null;
+    refreshView();
+    if ((draft.text || "").trim()) offerDraftUndo({ kind, draft });
+  }
+
+  function noteAdded(tag) {
+    if (tag === "drift" && state.direction === "on-track") setDirection("drift");
+    if (tag === "critical-path" && state.direction === "on-track") setDirection("critical-path");
+    autoSuggestChanges();
+  }
+
+  function focusComposer(root) {
+    const ta = (root || document).querySelector(".composer-box textarea");
+    if (ta && document.activeElement !== ta) {
+      ta.focus({ preventScroll: true });
+      const n = ta.value.length;
+      ta.setSelectionRange(n, n);
+    }
+    // Keep the draft on screen: a line near the bottom edge would otherwise
+    // open its composer below the fold.
+    if (ta) ta.closest(".composer-box").scrollIntoView({ block: "nearest" });
+  }
+
+  // ---------- Visuals ----------
 
   function renderVisualsView(ws) {
     const visuals = state.payload.visuals || [];
-    const layout = el("div", { class: "vis-layout" });
+    const layout = el("div", { class: "split-layout" });
 
-    // Sidebar: variants + spatial pins list
-    const sidebar = el("aside", { class: "vis-sidebar" + (state.sidebarOpen ? "" : " collapsed") });
-    const vList = el("div", { class: "doc-switcher" });
+    const sidebar = el("aside", { class: "side-panel padded" + (state.sidebarOpen ? "" : " collapsed") });
+    const vList = el("div", { class: "stack" });
     visuals.forEach((v, idx) => {
       const pins = state.visualPins.filter((p) => p.target === v.path).length;
       const isPicked = state.pick === v.path;
@@ -428,161 +718,109 @@
           renderWorkspace();
         },
       }, [
-        el("span", { class: "st-badge " + (v.kind === "html" ? "st-A" : "st-M"), text: v.kind === "html" ? "UI" : "IMG" }),
+        el("span", { class: "st-badge", text: v.kind === "html" ? "UI" : "IMG" }),
         el("div", { class: "file-path-col" }, [
           el("div", { class: "file-base", text: v.name }),
-          el("div", { class: "file-dir", text: isPicked ? "★ Scelta preferita" : v.path }),
+          el("div", { class: "file-dir", text: isPicked ? "★ Chosen" : v.path }),
         ]),
-        pins > 0 ? el("span", { class: "cnt-tag", text: String(pins) }) : null,
+        pins > 0 ? el("span", { class: "cnt-tag", title: plural(pins, "pinned note", "pinned notes"), text: String(pins) }) : null,
       ]));
     });
     sidebar.appendChild(el("div", {}, [
-      el("div", { class: "doc-section-title", text: `Artefatti (${visuals.length})` }),
+      el("div", { class: "doc-section-title", text: "Visuals (" + visuals.length + ")" }),
       vList,
     ]));
 
-    const pinList = el("div", { class: "doc-ann-list" });
+    const pinList = el("div", { class: "stack" });
     if (state.visualPins.length === 0) {
-      pinList.appendChild(el("div", { style: "font-size:12px; color:var(--muted); padding:2px 6px;", text: "Clicca sull’immagine per posizionare un pin con commento e crop automatico." }));
+      pinList.appendChild(el("div", { class: "side-empty", text: "Click an image to pin a note to a spot. A cropped screenshot is attached automatically." }));
     } else {
       state.visualPins.forEach((pin, idx) => {
         const tagObj = TAGS.find((t) => t.id === pin.tag) || TAGS[0];
-        pinList.appendChild(el("div", { class: "doc-ann-item" }, [
-          el("div", { style: "display:flex; justify-content:space-between; align-items:center; gap:6px; font-weight:700;" }, [
-            el("span", { text: `#${idx + 1} · ${tagObj.label}` }),
-            el("button", {
-              type: "button",
-              class: "comment-del",
-              text: "✕",
-              onclick: () => {
-                state.visualPins = state.visualPins.filter((x) => x.id !== pin.id);
-                renderWorkspace();
-                updateFooter();
-              },
-            }),
+        pinList.appendChild(el("div", { class: "ann-item" }, [
+          el("div", { class: "ann-item-head" }, [
+            el("span", { text: "#" + (idx + 1) + " · " + tagObj.label }),
+            el("button", { type: "button", class: "comment-del", text: "Remove", onclick: () => removeWithUndo("visualPins", pin) }),
           ]),
-          el("div", { class: "doc-ann-quote", text: `${pin.target} (${Math.round(pin.x * 100)}%, ${Math.round(pin.y * 100)}%)` }),
+          el("div", { class: "ann-quote", text: pin.target + " (" + Math.round(pin.x * 100) + "%, " + Math.round(pin.y * 100) + "%)" }),
           el("div", { text: pin.comment }),
         ]));
       });
     }
     sidebar.appendChild(el("div", {}, [
-      el("div", { class: "doc-section-title", text: `Pin spaziali (${state.visualPins.length})` }),
+      el("div", { class: "doc-section-title", text: "Pinned notes (" + state.visualPins.length + ")" }),
       pinList,
     ]));
     layout.appendChild(sidebar);
 
-    // Main visual canvas
-    const main = el("div", { class: "vis-main" });
+    const main = el("div", { class: "main-pane" });
     const hasImagesForSlider = visuals.length >= 2 && visuals[0].kind !== "html" && visuals[1].kind !== "html";
     const hasHTML = visuals.some((v) => v.kind === "html");
 
-    const modeButtons = [];
-    if (visuals.length >= 2) {
-      modeButtons.push(
-        visModeBtn("side-by-side", "Fianco a fianco"),
-        visModeBtn("single", "Singola"),
-        hasImagesForSlider && visModeBtn("slider", "Slider"),
-        visModeBtn("toggle", "Alterna")
-      );
-    }
-
-    const toolbar = el("div", { class: "diff-toolbar" }, [
+    const toolbar = el("div", { class: "pane-toolbar" }, [
       el("div", { class: "toolbar-left" }, [
-        el("button", {
-          type: "button",
-          class: "ghost-btn compact",
-          text: state.sidebarOpen ? "Nascondi lista (f)" : "Mostra lista (f)",
-          onclick: () => { state.sidebarOpen = !state.sidebarOpen; renderWorkspace(); },
-        }),
-        modeButtons.length > 0 && el("div", { class: "seg-toggle" }, modeButtons),
-        hasHTML && el("div", { class: "seg-toggle" }, [
-          vpBtn("auto", "Auto"),
-          vpBtn("390", "390px"),
-          vpBtn("768", "768px"),
-          vpBtn("1280", "1280px"),
-        ]),
+        sideToggle("list"),
+        visuals.length >= 2 && segButtons(state.visualMode, [
+          ["side-by-side", "Side by side", "Show all variants next to each other"],
+          ["single", "Single", "Show one variant at a time"],
+          hasImagesForSlider && ["slider", "Slider", "Wipe between the first two images"],
+          ["toggle", "Flip", "Flip between variants with Space"],
+        ], (id) => { state.visualMode = id; renderWorkspace(); }, "vis-modes"),
+        hasHTML && segButtons(state.visualViewport, [
+          ["auto", "Auto", "Fit the page to the available width"],
+          ["390", "390px", "Phone width"],
+          ["768", "768px", "Tablet width"],
+          ["1280", "1280px", "Desktop width"],
+        ], (id) => { state.visualViewport = id; renderWorkspace(); }, "vis-widths"),
         hasHTML && el("button", {
           type: "button",
-          class: "filter-pill" + (state.htmlPinMode ? " on" : ""),
-          text: state.htmlPinMode ? "Modalità Pin: ATTIVA" : "Posiziona pin su HTML",
-          onclick: () => { state.htmlPinMode = !state.htmlPinMode; renderWorkspace(); },
+          class: "mini-pill pin-mode" + (state.htmlPinMode ? " on" : ""),
+          "aria-pressed": String(state.htmlPinMode),
+          title: "When on, clicking the page pins a note instead of using the page",
+          text: "Pin on page",
+          onclick: () => { state.htmlPinMode = !state.htmlPinMode; renderWorkspace(); updateFooter(); },
         }),
       ]),
       el("div", { class: "toolbar-right" }, [
-        el("div", { class: "seg-toggle" }, [
-          bgBtn("checker", "Scacchiera"),
-          bgBtn("light", "Chiaro"),
-          bgBtn("dark", "Scuro"),
-        ]),
+        segButtons(state.visualBg, [
+          ["checker", "Checkerboard", "Checkerboard backdrop (shows transparency)"],
+          ["light", "Light", "Light backdrop"],
+          ["dark", "Dark", "Dark backdrop"],
+        ], (id) => { state.visualBg = id; renderWorkspace(); }, "vis-backdrops"),
       ]),
     ]);
     main.appendChild(toolbar);
 
-    const stage = el("div", { class: `vis-stage-scroll bg-${state.visualBg}` });
+    const stage = el("div", { class: "vis-stage-scroll bg-" + state.visualBg, id: "vis-stage" });
     if (state.visualMode === "slider" && hasImagesForSlider) {
       stage.appendChild(renderSliderCard(visuals[0], visuals[1]));
     } else if (state.visualMode === "toggle" && visuals.length >= 2) {
       const cur = visuals[state.activeVisualIdx % visuals.length];
-      const grid = el("div", { class: "vis-grid single" });
-      grid.appendChild(renderVisualCard(cur, true));
-      stage.appendChild(grid);
+      stage.appendChild(el("div", { class: "vis-grid single" }, [renderVisualCard(cur, true)]));
     } else if (state.visualMode === "side-by-side" && visuals.length >= 2) {
-      const grid = el("div", { class: "vis-grid" });
-      visuals.forEach((v) => grid.appendChild(renderVisualCard(v, false)));
-      stage.appendChild(grid);
+      stage.appendChild(el("div", { class: "vis-grid" }, visuals.map((v) => renderVisualCard(v, false))));
     } else {
-      const grid = el("div", { class: "vis-grid single" });
-      grid.appendChild(renderVisualCard(visuals[state.activeVisualIdx] || visuals[0], false));
-      stage.appendChild(grid);
+      stage.appendChild(el("div", { class: "vis-grid single" }, [renderVisualCard(visuals[state.activeVisualIdx] || visuals[0], false)]));
     }
 
     main.appendChild(stage);
     layout.appendChild(main);
     ws.appendChild(layout);
-
-    const ta = stage.querySelector(".composer-box textarea");
-    if (ta) ta.focus();
-  }
-
-  function visModeBtn(id, label) {
-    return el("button", {
-      type: "button",
-      class: state.visualMode === id ? "on" : "",
-      text: label,
-      onclick: () => { state.visualMode = id; renderWorkspace(); },
-    });
-  }
-
-  function bgBtn(id, label) {
-    return el("button", {
-      type: "button",
-      class: state.visualBg === id ? "on" : "",
-      text: label,
-      onclick: () => { state.visualBg = id; renderWorkspace(); },
-    });
-  }
-
-  function vpBtn(id, label) {
-    return el("button", {
-      type: "button",
-      class: state.visualViewport === id ? "on" : "",
-      text: label,
-      onclick: () => { state.visualViewport = id; renderWorkspace(); },
-    });
+    focusComposer(stage);
   }
 
   function renderSliderCard(a, b) {
-    const card = el("article", { class: "vis-card", style: "max-width:1100px; margin:0 auto;" });
+    const card = el("article", { class: "vis-card narrow" });
+    const pos = el("span", { class: "side-hint", text: state.sliderPos + "%" });
     card.appendChild(el("div", { class: "vis-card-head" }, [
-      el("span", { class: "vis-card-name", text: `${a.name}  ⟷  ${b.name}` }),
-      el("span", { style: "color:var(--muted);", text: `${state.sliderPos}%` }),
+      el("span", { class: "vis-card-name", text: a.name + "  ⟷  " + b.name }),
+      pos,
     ]));
-    const surface = el("div", { class: "vis-surface", style: "flex-direction:column; align-items:center;" });
+    const surface = el("div", { class: "vis-surface column" });
     const wrap = el("div", { class: "slider-wrap" });
     const imgB = el("img", { src: b.url, alt: b.name });
     const overlay = el("div", { class: "slider-overlay" });
-    overlay.style.clipPath = `inset(0 ${100 - state.sliderPos}% 0 0)`;
+    overlay.style.clipPath = "inset(0 " + (100 - state.sliderPos) + "% 0 0)";
     overlay.appendChild(el("img", { src: a.url, alt: a.name }));
     const handle = el("div", { class: "slider-handle" });
     handle.style.left = state.sliderPos + "%";
@@ -593,11 +831,13 @@
       class: "slider-range",
       min: "0",
       max: "100",
+      "aria-label": "Wipe position between " + a.name + " and " + b.name,
       value: String(state.sliderPos),
       oninput: (e) => {
         state.sliderPos = Number(e.target.value);
-        overlay.style.clipPath = `inset(0 ${100 - state.sliderPos}% 0 0)`;
+        overlay.style.clipPath = "inset(0 " + (100 - state.sliderPos) + "% 0 0)";
         handle.style.left = state.sliderPos + "%";
+        pos.textContent = state.sliderPos + "%";
       },
     });
     surface.append(wrap, slider);
@@ -605,39 +845,60 @@
     return card;
   }
 
+  function pinHints(host) {
+    const follow = el("span", { class: "pin-hint", "aria-hidden": "true", text: "Click to pin a comment" });
+    const fixed = el("span", { class: "pin-hint static", "aria-hidden": "true", text: "Tap to pin a comment" });
+    host.addEventListener("pointermove", (ev) => {
+      const r = host.getBoundingClientRect();
+      const x = ev.clientX - r.left + 14;
+      const y = ev.clientY - r.top + 14;
+      follow.style.transform = "translate(" + Math.min(x, Math.max(0, r.width - follow.offsetWidth - 4)) + "px, " + Math.min(y, Math.max(0, r.height - follow.offsetHeight - 4)) + "px)";
+    });
+    host.append(follow, fixed);
+  }
+
+  function startPin(v, host, ev) {
+    const rect = host.getBoundingClientRect();
+    const x = round3((ev.clientX - rect.left) / Math.max(1, rect.width));
+    const y = round3((ev.clientY - rect.top) / Math.max(1, rect.height));
+    openComposer("pinComposer", { target: v.path, visualID: v.id, x, y, tag: "fix", text: "", imgSrc: v.kind === "html" ? "" : v.url });
+    refreshView();
+  }
+
   function renderVisualCard(v, showToggleBtn) {
     const visuals = state.payload.visuals || [];
     const picked = state.pick === v.path;
     const card = el("article", { class: "vis-card" + (picked ? " picked" : ""), dataset: { visual: v.path } });
 
-    const headRight = el("div", { style: "display:flex; align-items:center; gap:6px;" });
+    const actions = el("div", { class: "vis-card-actions" });
     if (showToggleBtn && visuals.length >= 2) {
-      headRight.appendChild(el("button", {
+      actions.appendChild(el("button", {
         type: "button",
         class: "ghost-btn compact",
-        text: "Prossima variante (Spazio)",
+        title: "Show the next variant (Space)",
         onclick: () => {
           state.activeVisualIdx = (state.activeVisualIdx + 1) % visuals.length;
           renderWorkspace();
         },
-      }));
+      }, ["Next variant", kbd("Space")]));
     }
     if (visuals.length >= 2) {
-      headRight.appendChild(el("button", {
+      actions.appendChild(el("button", {
         type: "button",
-        class: "filter-pill" + (picked ? " on" : ""),
-        text: picked ? "★ Preferita" : "Scegli variante",
+        class: "mini-pill pick-btn" + (picked ? " on" : ""),
+        "aria-pressed": String(picked),
+        title: picked ? "Click to unchoose" : "Tell the agent this variant is the one to keep",
+        text: picked ? "★ Chosen" : "Choose this",
         onclick: () => {
           state.pick = picked ? "" : v.path;
-          renderWorkspace();
-          updateFooter();
+          refreshView();
         },
       }));
     }
 
     card.appendChild(el("div", { class: "vis-card-head" }, [
       el("span", { class: "vis-card-name", text: v.name, title: v.path }),
-      headRight,
+      actions,
     ]));
 
     const surface = el("div", { class: "vis-surface" });
@@ -647,28 +908,17 @@
 
     if (v.kind === "html") {
       const frameWrap = el("div", { class: "vis-frame-wrap" });
-      if (state.visualViewport !== "auto") {
-        frameWrap.style.width = state.visualViewport + "px";
-      }
-      const iframe = el("iframe", {
+      if (state.visualViewport !== "auto") frameWrap.style.width = state.visualViewport + "px";
+      frameWrap.appendChild(el("iframe", {
         class: "vis-frame",
         src: v.frameUrl,
         sandbox: "allow-scripts",
         title: v.name,
-      });
-      frameWrap.appendChild(iframe);
+      }));
       if (state.htmlPinMode) {
-        const shield = el("div", {
-          class: "vis-pin-shield",
-          title: "Clicca per aggiungere un pin spaziale",
-          onclick: (ev) => {
-            const rect = shield.getBoundingClientRect();
-            const x = round3((ev.clientX - rect.left) / Math.max(1, rect.width));
-            const y = round3((ev.clientY - rect.top) / Math.max(1, rect.height));
-            state.pinComposer = { target: v.path, visualID: v.id, x, y, tag: "fix", text: "", imgEl: null };
-            renderWorkspace();
-          },
-        });
+        const shield = el("div", { class: "vis-pin-shield" });
+        shield.addEventListener("click", (ev) => startPin(v, shield, ev));
+        pinHints(shield);
         frameWrap.appendChild(shield);
       }
       appendPinDots(frameWrap, pinsForCard, v.path);
@@ -679,84 +929,31 @@
         src: v.url,
         alt: v.name,
         draggable: "false",
-        onclick: (ev) => {
-          const rect = img.getBoundingClientRect();
-          const x = round3((ev.clientX - rect.left) / Math.max(1, rect.width));
-          const y = round3((ev.clientY - rect.top) / Math.max(1, rect.height));
-          state.pinComposer = { target: v.path, visualID: v.id, x, y, tag: "fix", text: "", imgSrc: v.url };
-          renderWorkspace();
-        },
+        onclick: (ev) => startPin(v, img, ev),
       });
       host.appendChild(img);
+      pinHints(host);
       appendPinDots(host, pinsForCard, v.path);
       surface.appendChild(host);
     }
-
     card.appendChild(surface);
 
-    // Inline pin composer anchored to this visual card
     if (state.pinComposer && state.pinComposer.target === v.path) {
       const pc = state.pinComposer;
-      const slot = el("div", { class: "vis-composer-slot" });
-      const box = el("div", { class: "composer-box" });
-      box.appendChild(el("div", { class: "composer-head" }, [
-        el("strong", { text: `Pin su ${v.name} (${Math.round(pc.x * 100)}%, ${Math.round(pc.y * 100)}%)` }),
-        v.kind !== "html" ? el("span", { text: "Crop PNG generato automaticamente" }) : null,
+      card.appendChild(el("div", { class: "vis-composer-slot" }, [
+        composerBox({
+          title: "Pin on " + v.name + " (" + Math.round(pc.x * 100) + "%, " + Math.round(pc.y * 100) + "%)",
+          subtitle: v.kind !== "html" ? "A cropped screenshot of this spot is attached" : "",
+          tag: pc.tag,
+          text: pc.text,
+          placeholder: "What should change at this spot?",
+          onTag: (t) => { pc.tag = t; refreshView(); },
+          onInput: (val) => { pc.text = val; },
+          onSave: savePinComposer,
+          onDiscard: () => discardComposer("pinComposer"),
+        }),
       ]));
-
-      const tagRow = el("div", { class: "tag-row" });
-      TAGS.forEach((t) => {
-        tagRow.appendChild(el("button", {
-          type: "button",
-          class: "tag-chip" + (pc.tag === t.id ? " on" : ""),
-          dataset: { tag: t.id },
-          text: t.label,
-          onclick: () => { pc.tag = t.id; renderWorkspace(); },
-        }));
-      });
-      box.appendChild(tagRow);
-
-      const ta = el("textarea", {
-        placeholder: "Cosa vuoi modificare in questo punto?",
-        oninput: (ev) => { pc.text = ev.target.value; },
-        onkeydown: (ev) => {
-          if (ev.key === "Escape") {
-            ev.stopPropagation();
-            state.pinComposer = null;
-            renderWorkspace();
-          } else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            savePinComposer();
-          }
-        },
-      });
-      ta.value = pc.text || "";
-      box.appendChild(ta);
-
-      box.appendChild(el("div", { class: "composer-actions" }, [
-        el("span", { class: "composer-tip", text: "⌘/⌃+Enter per salvare · Esc per annullare" }),
-        el("div", { style: "display:flex; gap:6px;" }, [
-          el("button", {
-            type: "button",
-            class: "ghost-btn compact",
-            text: "Annulla",
-            onclick: () => { state.pinComposer = null; renderWorkspace(); },
-          }),
-          el("button", {
-            type: "button",
-            class: "primary-btn",
-            style: "padding:5px 12px; font-size:12.5px;",
-            text: "Salva pin",
-            onclick: savePinComposer,
-          }),
-        ]),
-      ]));
-
-      slot.appendChild(box);
-      card.appendChild(slot);
     }
-
     return card;
   }
 
@@ -767,10 +964,10 @@
         class: "pin-dot",
         dataset: { tag: p.tag },
         text: String(p.num),
-        title: `#${p.num}: ${p.comment}`,
+        title: "#" + p.num + ": " + p.comment,
         onclick: (ev) => {
           ev.stopPropagation();
-          showToast(`Pin #${p.num}: ${p.comment}`);
+          showToast("Pin #" + p.num + ": " + p.comment);
         },
       });
       dot.style.left = (p.x * 100) + "%";
@@ -818,13 +1015,11 @@
       const ctx = canvas.getContext("2d");
       ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
 
-      // Draw crisp pin crosshair at the exact target coordinate inside the crop
-      const px = cx - sx;
-      const py = cy - sy;
+      // Mark the exact target coordinate inside the crop.
       ctx.strokeStyle = "#be123c";
       ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.arc(px, py, 10, 0, Math.PI * 2);
+      ctx.arc(cx - sx, cy - sy, 10, 0, Math.PI * 2);
       ctx.stroke();
 
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
@@ -832,10 +1027,7 @@
       const resp = await fetch("crop", {
         method: "POST",
         credentials: "same-origin",
-        headers: {
-          "Content-Type": "image/png",
-          "Lavagna-Token": state.token,
-        },
+        headers: { "Content-Type": "image/png", "Lavagna-Token": state.token },
         body: blob,
       });
       if (!resp.ok) return "";
@@ -851,141 +1043,136 @@
     if (!pc) return;
     const text = (pc.text || "").trim();
     if (!text) {
-      showToast("Scrivi un commento prima di salvare il pin");
+      showToast("Write a note before adding it");
       return;
     }
-    const cropID = await capturePinCrop(pc.imgSrc, pc.x, pc.y);
-    state.visualPins.push({
+    const pin = {
       id: state.nextID++,
       target: pc.target,
       x: pc.x,
       y: pc.y,
       tag: pc.tag || "fix",
       comment: text,
-      crop: cropID,
-    });
-    if (pc.tag === "drift" && state.direction === "on-track") setDirection("drift");
-    if (pc.tag === "critical-path" && state.direction === "on-track") setDirection("critical-path");
-    autoSuggestChanges();
+      crop: "",
+    };
+    state.visualPins.push(pin);
     state.pinComposer = null;
-    renderWorkspace();
-    updateFooter();
+    noteAdded(pin.tag);
+    refreshView();
+    // The note shows at once; its crop uploads in the background and submit waits for it.
+    state.pendingCrops.push(capturePinCrop(pc.imgSrc, pc.x, pc.y).then((id) => { pin.crop = id; }));
   }
+
+  // ---------- Document ----------
 
   function renderDocsView(ws) {
     const docs = state.payload.docs || [];
     const doc = docs[state.activeDocIdx] || docs[0];
     if (!doc) return;
 
-    const layout = el("div", { class: "doc-layout" });
-
-    // Sidebar: multi-doc switcher, TOC, and staged annotations on this doc
-    const sidebar = el("aside", { class: "doc-sidebar" + (state.sidebarOpen ? "" : " collapsed") });
+    const layout = el("div", { class: "split-layout" });
+    const sidebar = el("aside", { class: "side-panel padded" + (state.sidebarOpen ? "" : " collapsed") });
 
     if (docs.length > 1) {
-      const sw = el("div", { class: "doc-switcher" });
+      const sw = el("div", { class: "stack" });
       docs.forEach((d, idx) => {
         const cnt = state.docComments.filter((c) => c.file === d.path).length;
         sw.appendChild(el("button", {
           type: "button",
           class: "file-item" + (idx === state.activeDocIdx ? " active" : ""),
           onclick: () => {
-            state.activeDocIdx = idx;
+            if (idx === state.activeDocIdx) return;
+            const draft = state.docComposer;
             state.docComposer = null;
+            state.activeDocIdx = idx;
             renderWorkspace();
+            updateFooter();
+            if (draft && (draft.text || "").trim()) offerDraftUndo({ kind: "docComposer", draft });
           },
         }, [
-          el("span", { class: "st-badge st-M", text: "MD" }),
+          el("span", { class: "st-badge", text: "MD" }),
           el("div", { class: "file-path-col" }, [
             el("div", { class: "file-base", text: d.title }),
             el("div", { class: "file-dir", text: d.path }),
           ]),
-          cnt > 0 ? el("span", { class: "cnt-tag", text: String(cnt) }) : null,
+          cnt > 0 ? el("span", { class: "cnt-tag", title: plural(cnt, "note", "notes"), text: String(cnt) }) : null,
         ]));
       });
       sidebar.appendChild(el("div", {}, [
-        el("div", { class: "doc-section-title", text: `Documenti (${docs.length})` }),
+        el("div", { class: "doc-section-title", text: "Documents (" + docs.length + ")" }),
         sw,
       ]));
     }
 
     if (doc.toc && doc.toc.length) {
-      const tocList = el("div", { class: "toc-list" });
+      const tocList = el("div", { class: "stack" });
       doc.toc.forEach((entry) => {
         tocList.appendChild(el("button", {
           type: "button",
-          class: `toc-item lvl-${entry.level}`,
+          class: "toc-item lvl-" + entry.level,
           text: entry.text,
-          title: `${entry.text} (L${entry.line})`,
+          title: entry.text + " (line " + entry.line + ")",
           onclick: () => {
             const target = document.getElementById(entry.id);
-            if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+            if (target) target.scrollIntoView({ block: "start" });
           },
         }));
       });
       sidebar.appendChild(el("div", {}, [
-        el("div", { class: "doc-section-title", text: "Indice" }),
+        el("div", { class: "doc-section-title", text: "Contents" }),
         tocList,
       ]));
     }
 
     const docAnns = state.docComments.filter((c) => c.file === doc.path);
-    const annList = el("div", { class: "doc-ann-list" });
+    const annList = el("div", { class: "stack" });
     if (docAnns.length === 0) {
-      annList.appendChild(el("div", { style: "font-size:12px; color:var(--muted); padding:2px 6px;", text: "Seleziona un testo o clicca + su un blocco." }));
+      annList.appendChild(el("div", { class: "side-empty", text: "Select text, or hover a paragraph and click +, to add a note." }));
     } else {
       docAnns.forEach((a) => {
         const tagObj = TAGS.find((t) => t.id === a.tag) || TAGS[0];
         annList.appendChild(el("button", {
           type: "button",
-          class: "doc-ann-item",
+          class: "ann-item",
           onclick: () => {
-            const blk = document.querySelector(`.md-block[data-line-start="${a.startLine}"]`);
-            if (blk) blk.scrollIntoView({ behavior: "smooth", block: "center" });
+            const blk = document.querySelector('.md-block[data-line-start="' + a.startLine + '"]');
+            if (blk) blk.scrollIntoView({ block: "center" });
           },
         }, [
-          el("div", { style: "display:flex; justify-content:space-between; gap:6px; font-weight:700;" }, [
+          el("div", { class: "ann-item-head" }, [
             el("span", { text: tagObj.label }),
-            el("span", { style: "color:var(--muted);", text: formatLines(a.startLine, a.endLine) }),
+            el("span", { class: "muted", text: formatLines(a.startLine, a.endLine) }),
           ]),
-          a.quote && el("div", { class: "doc-ann-quote", text: "“" + a.quote + "”" }),
+          a.quote && el("div", { class: "ann-quote", text: "“" + a.quote + "”" }),
           el("div", { text: a.comment }),
         ]));
       });
     }
     sidebar.appendChild(el("div", {}, [
-      el("div", { class: "doc-section-title", text: `Annotazioni (${docAnns.length})` }),
+      el("div", { class: "doc-section-title", text: "Your notes (" + docAnns.length + ")" }),
       annList,
     ]));
-
     layout.appendChild(sidebar);
 
-    // Main document pane
-    const main = el("div", { class: "doc-main" });
-    const toolbar = el("div", { class: "diff-toolbar" }, [
+    const main = el("div", { class: "main-pane" });
+    main.appendChild(el("div", { class: "pane-toolbar" }, [
       el("div", { class: "toolbar-left" }, [
-        el("button", {
-          type: "button",
-          class: "ghost-btn compact",
-          text: state.sidebarOpen ? "Nascondi indice (f)" : "Mostra indice (f)",
-          onclick: () => {
-            state.sidebarOpen = !state.sidebarOpen;
-            renderWorkspace();
-          },
-        }),
-        el("span", { style: "font-size:12px; color:var(--muted);", text: "Seleziona qualsiasi testo o clicca + a lato di un blocco per annotare" }),
+        sideToggle("contents"),
+        el("span", { class: "side-hint", text: "Select text to comment on it" }),
       ]),
       el("div", { class: "toolbar-right" }, [
-        el("span", { style: "font-size:12px; color:var(--muted);", text: `${doc.lines} righe` }),
+        el("span", { class: "side-hint", text: plural(doc.lines, "line", "lines") }),
       ]),
-    ]);
-    main.appendChild(toolbar);
+    ]));
 
     const scroll = el("div", { class: "doc-scroll", id: "doc-scroll" });
     const sheet = el("article", { class: "doc-sheet" });
+    const metaParts = [plural(doc.lines, "line", "lines")];
+    if ((doc.decisions || []).length) metaParts.push(plural(doc.decisions.length, "decision", "decisions"));
+    metaParts.push(plural(docAnns.length, "note", "notes"));
     sheet.appendChild(el("div", { class: "doc-sheet-meta" }, [
       el("span", { class: "doc-sheet-path", text: doc.path }),
-      el("span", { text: `${doc.lines} righe · ${(doc.decisions || []).length ? doc.decisions.length + " decisioni · " : ""}${docAnns.length} annotazioni` }),
+      el("span", { text: metaParts.join(" · ") }),
     ]));
 
     const body = el("div", { class: "md-body", id: "md-body", html: doc.html });
@@ -994,53 +1181,51 @@
     scroll.appendChild(sheet);
     main.appendChild(scroll);
     layout.appendChild(main);
-
     ws.appendChild(layout);
-
-    const ta = body.querySelector(".composer-box textarea");
-    if (ta) ta.focus();
+    focusComposer(body);
   }
 
   function formatLines(s, e) {
     if (!s) return "";
-    return s === e || !e ? `L${s}` : `L${s}-${e}`;
+    return s === e || !e ? "L" + s : "L" + s + "–" + e;
   }
 
   function enhanceDocBody(body, doc) {
-    // Wire interactive grilling decision option buttons
     body.querySelectorAll(".md-opt-btn").forEach((btn) => {
       const decID = btn.dataset.decision;
       const optID = btn.dataset.option;
       if (state.choices[decID] === optID) btn.classList.add("on");
+      btn.setAttribute("aria-pressed", String(state.choices[decID] === optID));
       btn.addEventListener("click", () => {
         if (state.choices[decID] === optID) delete state.choices[decID];
         else state.choices[decID] = optID;
-        body.querySelectorAll(`.md-opt-btn[data-decision="${CSS.escape(decID)}"]`).forEach((b) => {
-          b.classList.toggle("on", state.choices[decID] === b.dataset.option);
+        body.querySelectorAll('.md-opt-btn[data-decision="' + CSS.escape(decID) + '"]').forEach((b) => {
+          const on = state.choices[decID] === b.dataset.option;
+          b.classList.toggle("on", on);
+          b.setAttribute("aria-pressed", String(on));
         });
         updateFooter();
       });
     });
 
-    // Add margin `+` button and render anchored comments / composer on every block
     const blocks = [...body.querySelectorAll(".md-block")];
     blocks.forEach((blk) => {
       const sLine = Number(blk.dataset.lineStart || 0);
       const eLine = Number(blk.dataset.lineEnd || sLine);
       if (!sLine) return;
 
-      const addBtn = el("button", {
+      blk.prepend(el("button", {
         type: "button",
         class: "block-add-btn",
-        title: `Annota blocco (${formatLines(sLine, eLine)})`,
+        title: "Comment on this paragraph (" + formatLines(sLine, eLine) + ")",
+        "aria-label": "Comment on " + formatLines(sLine, eLine),
         text: "+",
         onclick: (ev) => {
           ev.stopPropagation();
           const preview = (blk.textContent || "").replace(/^\+/, "").trim().slice(0, 110);
           openDocComposer(doc.path, sLine, eLine, preview, "fix");
         },
-      });
-      blk.prepend(addBtn);
+      }));
 
       const anns = state.docComments.filter((c) => c.file === doc.path && c.startLine === sLine);
       const hasComp = state.docComposer && state.docComposer.file === doc.path && state.docComposer.startLine === sLine;
@@ -1048,36 +1233,25 @@
 
       if (anns.length > 0 || hasComp) {
         const slot = el("div", { class: "doc-inline-slot" });
-        anns.forEach((a) => {
-          const tagObj = TAGS.find((t) => t.id === a.tag) || TAGS[0];
-          slot.appendChild(el("div", { class: "comment-card", dataset: { tag: a.tag } }, [
-            el("div", { class: "comment-meta" }, [
-              el("span", { class: "comment-tag", text: tagObj.label }),
-              el("span", { text: formatLines(a.startLine, a.endLine) }),
-              el("button", {
-                type: "button",
-                class: "comment-del",
-                text: "Rimuovi",
-                onclick: () => {
-                  state.docComments = state.docComments.filter((x) => x.id !== a.id);
-                  renderWorkspace();
-                  updateFooter();
-                },
-              }),
-            ]),
-            a.quote && el("div", { class: "quote-pill", text: "“" + a.quote + "”" }),
-            el("div", { class: "comment-body", text: a.comment }),
-          ]));
-        });
-
+        anns.forEach((a) => slot.appendChild(noteCard(a, formatLines(a.startLine, a.endLine), () => removeWithUndo("docComments", a))));
         if (hasComp) {
-          slot.appendChild(buildDocComposer(state.docComposer));
+          const comp = state.docComposer;
+          slot.appendChild(composerBox({
+            title: "Note on " + formatLines(comp.startLine, comp.endLine),
+            quote: comp.quote,
+            tag: comp.tag,
+            text: comp.text,
+            placeholder: "What should change in this passage?",
+            onTag: (t) => { comp.tag = t; refreshView(); },
+            onInput: (val) => { comp.text = val; },
+            onSave: saveDocComposer,
+            onDiscard: () => discardComposer("docComposer"),
+          }));
         }
         blk.insertAdjacentElement("afterend", slot);
       }
     });
 
-    // Mouse text selection → floating 1-click comment popover
     body.addEventListener("mouseup", () => {
       setTimeout(() => inspectDocSelection(body, doc), 10);
     });
@@ -1110,123 +1284,46 @@
     const sLine = Number(startBlock.dataset.lineStart || 1);
     const eLine = Number(endBlock?.dataset.lineEnd || startBlock.dataset.lineEnd || sLine);
     const quote = text.replace(/\s+/g, " ").slice(0, 180);
-    const rect = range.getBoundingClientRect();
-    showSelectionPopover(rect, doc.path, sLine, eLine, quote);
+    showSelectionPopover(range.getBoundingClientRect(), doc.path, sLine, eLine, quote);
   }
 
   function showSelectionPopover(rect, file, startLine, endLine, quote) {
     hideSelectionPopover();
-    const pop = el("div", { class: "sel-popover", id: "sel-popover" }, [
-      el("button", {
-        type: "button",
-        text: "Commenta",
-        onclick: () => openDocComposer(file, startLine, endLine, quote, "fix"),
-      }),
-      el("button", {
-        type: "button",
-        text: "Drift",
-        onclick: () => openDocComposer(file, startLine, endLine, quote, "drift"),
-      }),
-      el("button", {
-        type: "button",
-        text: "Critical Path",
-        onclick: () => openDocComposer(file, startLine, endLine, quote, "critical-path"),
-      }),
-      el("button", {
-        type: "button",
-        text: "Domanda",
-        onclick: () => openDocComposer(file, startLine, endLine, quote, "question"),
-      }),
+    const btn = (label, tag, cls) => el("button", {
+      type: "button",
+      class: cls || "",
+      dataset: { tag },
+      text: label,
+      onclick: () => openDocComposer(file, startLine, endLine, quote, tag),
+    });
+    const pop = el("div", { class: "sel-popover", id: "sel-popover", role: "toolbar", "aria-label": "Comment on selection" }, [
+      btn("Comment", "fix", "lead"),
+      btn("Off scope", "drift"),
+      btn("Risky", "critical-path"),
+      btn("Question", "question"),
     ]);
     document.body.appendChild(pop);
-    const top = Math.max(58, rect.top - 42);
-    const left = Math.min(window.innerWidth - pop.offsetWidth - 12, Math.max(12, rect.left + rect.width / 2 - pop.offsetWidth / 2));
+    const top = Math.max(8, rect.top - pop.offsetHeight - 8);
+    const left = Math.min(window.innerWidth - pop.offsetWidth - 8, Math.max(8, rect.left + rect.width / 2 - pop.offsetWidth / 2));
     pop.style.top = top + "px";
     pop.style.left = left + "px";
     state.selPopover = pop;
+    updateHint();
   }
 
   function hideSelectionPopover() {
     if (state.selPopover) {
       state.selPopover.remove();
       state.selPopover = null;
+      updateHint();
     }
   }
 
   function openDocComposer(file, startLine, endLine, quote, tag) {
     hideSelectionPopover();
     try { window.getSelection()?.removeAllRanges(); } catch {}
-    state.docComposer = { file, startLine, endLine, quote, tag: tag || "fix", text: "" };
-    const scroll = $("doc-scroll");
-    const top = scroll ? scroll.scrollTop : 0;
-    renderWorkspace();
-    const newScroll = $("doc-scroll");
-    if (newScroll) newScroll.scrollTop = top;
-  }
-
-  function buildDocComposer(comp) {
-    const box = el("div", { class: "composer-box" });
-    box.appendChild(el("div", { class: "composer-head" }, [
-      el("strong", { text: `Annotazione ${formatLines(comp.startLine, comp.endLine)}` }),
-    ]));
-    if (comp.quote) {
-      box.appendChild(el("div", { class: "quote-pill", text: "“" + comp.quote + "”" }));
-    }
-    const tagRow = el("div", { class: "tag-row" });
-    TAGS.forEach((t) => {
-      tagRow.appendChild(el("button", {
-        type: "button",
-        class: "tag-chip" + (comp.tag === t.id ? " on" : ""),
-        dataset: { tag: t.id },
-        text: t.label,
-        onclick: () => {
-          comp.tag = t.id;
-          const scroll = $("doc-scroll");
-          const top = scroll ? scroll.scrollTop : 0;
-          renderWorkspace();
-          if ($("doc-scroll")) $("doc-scroll").scrollTop = top;
-        },
-      }));
-    });
-    box.appendChild(tagRow);
-
-    const ta = el("textarea", {
-      placeholder: "Scrivi il feedback su questo passaggio…",
-      oninput: (ev) => { comp.text = ev.target.value; },
-      onkeydown: (ev) => {
-        if (ev.key === "Escape") {
-          ev.stopPropagation();
-          state.docComposer = null;
-          renderWorkspace();
-        } else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          saveDocComposer();
-        }
-      },
-    });
-    ta.value = comp.text || "";
-    box.appendChild(ta);
-
-    box.appendChild(el("div", { class: "composer-actions" }, [
-      el("span", { class: "composer-tip", text: "⌘/⌃+Enter per salvare · Esc per annullare" }),
-      el("div", { style: "display:flex; gap:6px;" }, [
-        el("button", {
-          type: "button",
-          class: "ghost-btn compact",
-          text: "Annulla",
-          onclick: () => { state.docComposer = null; renderWorkspace(); },
-        }),
-        el("button", {
-          type: "button",
-          class: "primary-btn",
-          style: "padding:5px 12px; font-size:12.5px;",
-          text: "Aggiungi annotazione",
-          onclick: saveDocComposer,
-        }),
-      ]),
-    ]));
-    return box;
+    openComposer("docComposer", { file, startLine, endLine, quote, tag: tag || "fix", text: "" });
+    refreshView();
   }
 
   function saveDocComposer() {
@@ -1234,7 +1331,7 @@
     if (!c) return;
     const text = (c.text || "").trim();
     if (!text) {
-      showToast("Scrivi un commento prima di salvare");
+      showToast("Write a note before adding it");
       return;
     }
     state.docComments.push({
@@ -1246,16 +1343,12 @@
       tag: c.tag || "fix",
       comment: text,
     });
-    if (c.tag === "drift" && state.direction === "on-track") setDirection("drift");
-    if (c.tag === "critical-path" && state.direction === "on-track") setDirection("critical-path");
-    autoSuggestChanges();
     state.docComposer = null;
-    const scroll = $("doc-scroll");
-    const top = scroll ? scroll.scrollTop : 0;
-    renderWorkspace();
-    if ($("doc-scroll")) $("doc-scroll").scrollTop = top;
-    updateFooter();
+    noteAdded(c.tag);
+    refreshView();
   }
+
+  // ---------- Changes (diff) ----------
 
   function filteredFiles() {
     const files = state.payload.diff?.files || [];
@@ -1271,15 +1364,15 @@
 
   function renderDiffView(ws) {
     ws.innerHTML = "";
-    const layout = el("div", { class: "diff-layout" });
+    const layout = el("div", { class: "split-layout" });
 
-    // Sidebar
-    const sidebar = el("aside", { class: "sidebar" + (state.sidebarOpen ? "" : " collapsed"), id: "diff-sidebar" });
+    const sidebar = el("aside", { class: "side-panel" + (state.sidebarOpen ? "" : " collapsed"), id: "diff-sidebar" });
     const search = el("input", {
       type: "search",
       class: "filter-input",
       id: "file-filter-input",
-      placeholder: "Filtra file… (/)",
+      placeholder: "Filter files (/)",
+      "aria-label": "Filter files",
       value: state.fileFilter,
       oninput: (e) => {
         state.fileFilter = e.target.value;
@@ -1292,63 +1385,48 @@
     const critCount = files.filter((f) => f.critical).length;
     const findCount = files.filter((f) => f.findingCount > 0).length;
     const pills = el("div", { class: "filter-pills" }, [
-      facetBtn("all", `Tutti (${files.length})`),
-      critCount > 0 && facetBtn("critical", `Critici (${critCount})`),
-      findCount > 0 && facetBtn("findings", `Finding (${findCount})`),
-      facetBtn("commented", "Commentati"),
+      facetBtn("all", "All (" + files.length + ")"),
+      critCount > 0 && facetBtn("critical", "Critical (" + critCount + ")"),
+      findCount > 0 && facetBtn("findings", "With findings (" + findCount + ")"),
+      facetBtn("commented", "With notes"),
     ]);
     sidebar.appendChild(el("div", { class: "sidebar-head" }, [search, pills]));
     sidebar.appendChild(el("div", { class: "file-list", id: "file-list" }));
     layout.appendChild(sidebar);
 
-    // Main pane
-    const main = el("div", { class: "diff-main" });
-    const toolbar = el("div", { class: "diff-toolbar" }, [
+    const main = el("div", { class: "main-pane" });
+    const allCollapsed = state.collapsedFiles.size === files.length && files.length > 0;
+    main.appendChild(el("div", { class: "pane-toolbar" }, [
       el("div", { class: "toolbar-left" }, [
-        el("button", {
-          type: "button",
-          class: "ghost-btn compact",
-          text: state.sidebarOpen ? "Nascondi file (f)" : "Mostra file (f)",
-          onclick: () => {
-            state.sidebarOpen = !state.sidebarOpen;
-            renderWorkspace();
-          },
-        }),
-        el("div", { class: "seg-toggle" }, [
-          el("button", {
-            type: "button",
-            class: state.diffMode === "unified" ? "on" : "",
-            text: "Unified",
-            onclick: () => { state.diffMode = "unified"; renderWorkspace(); },
-          }),
-          el("button", {
-            type: "button",
-            class: state.diffMode === "split" ? "on" : "",
-            text: "Side-by-side",
-            onclick: () => { state.diffMode = "split"; renderWorkspace(); },
-          }),
+        sideToggle("files"),
+        el("div", { class: "toolbar-left view-toggle" }, [
+          segButtons(state.diffMode, [
+            ["unified", "Unified", "Old and new lines in one column (s)"],
+            ["split", "Side by side", "Old version left, new version right (s)"],
+          ], (id) => { state.diffMode = id; renderWorkspace(); }, "diff-modes"),
+          kbd("s"),
         ]),
       ]),
       el("div", { class: "toolbar-right" }, [
         critCount > 0 && el("button", {
           type: "button",
           class: "ghost-btn compact",
-          text: "Salta al critico",
-          onclick: () => jumpNext((f) => f.critical),
-        }),
-        el("button", {
+          id: "next-critical-btn",
+          title: "Jump to the next file in a critical area (n)",
+          onclick: () => jumpNext((f) => f.critical, false),
+        }, ["Next critical file", kbd("n")]),
+        files.length > 0 && el("button", {
           type: "button",
           class: "ghost-btn compact",
-          text: state.collapsedFiles.size === files.length && files.length > 0 ? "Espandi tutti" : "Comprimi tutti",
+          text: allCollapsed ? "Expand all" : "Collapse all",
           onclick: () => {
-            if (state.collapsedFiles.size === files.length) state.collapsedFiles.clear();
+            if (allCollapsed) state.collapsedFiles.clear();
             else files.forEach((f) => state.collapsedFiles.add(f.path));
-            renderDiffContent();
+            renderWorkspace();
           },
         }),
       ]),
-    ]);
-    main.appendChild(toolbar);
+    ]));
     main.appendChild(el("div", { class: "diff-scroll", id: "diff-scroll" }));
     layout.appendChild(main);
 
@@ -1360,10 +1438,13 @@
   function facetBtn(id, label) {
     return el("button", {
       type: "button",
-      class: "filter-pill" + (state.fileFacet === id ? " on" : ""),
+      class: "mini-pill" + (state.fileFacet === id ? " on" : ""),
+      "aria-pressed": String(state.fileFacet === id),
+      dataset: { facet: id },
       text: label,
       onclick: () => {
         state.fileFacet = id;
+        state.activeFileIdx = 0;
         renderWorkspace();
       },
     });
@@ -1375,7 +1456,7 @@
     list.innerHTML = "";
     const files = filteredFiles();
     if (!files.length) {
-      list.appendChild(el("div", { class: "empty-state", text: "Nessun file corrisponde al filtro." }));
+      list.appendChild(el("div", { class: "side-empty", text: "No files match this filter." }));
       return;
     }
     files.forEach((f, idx) => {
@@ -1384,29 +1465,30 @@
       const dir = slash >= 0 ? f.path.slice(0, slash) : "";
       const cCount = state.diffComments.filter((c) => c.path === f.path).length;
 
-      const item = el("button", {
+      list.appendChild(el("button", {
         type: "button",
         class: "file-item" + (idx === state.activeFileIdx ? " active" : ""),
+        title: f.path,
         onclick: () => {
           state.activeFileIdx = idx;
           state.collapsedFiles.delete(f.path);
           renderFileTree();
           renderDiffContent();
           scrollToFile(f.path);
+          if (window.innerWidth <= 820) { state.sidebarOpen = false; renderWorkspace(); scrollToFile(f.path); }
         },
       }, [
-        el("span", { class: "st-badge st-" + f.status, text: f.status }),
+        el("span", { class: "st-badge st-" + f.status, title: STATUS_LABEL[f.status] || f.status, text: f.status }),
         el("div", { class: "file-path-col" }, [
           el("div", { class: "file-base", text: base }),
           dir && el("div", { class: "file-dir", text: dir }),
         ]),
         el("div", { class: "file-badges" }, [
-          f.critical && el("span", { class: "cp-tag", text: "CP" }),
-          f.findingCount > 0 && el("span", { class: "find-tag", text: String(f.findingCount) }),
-          cCount > 0 && el("span", { class: "cnt-tag", text: String(cCount) }),
+          f.critical && el("span", { class: "critical-tag", title: "Touches a critical area", text: "Critical" }),
+          f.findingCount > 0 && el("span", { class: "find-tag", title: plural(f.findingCount, "finding", "findings"), text: String(f.findingCount) }),
+          cCount > 0 && el("span", { class: "cnt-tag", title: plural(cCount, "note", "notes"), text: String(cCount) }),
         ]),
-      ]);
-      list.appendChild(item);
+      ]));
     });
   }
 
@@ -1418,12 +1500,17 @@
 
     const files = filteredFiles();
     if (!files.length) {
-      scroll.appendChild(el("div", {
-        class: "empty-state",
-        text: (state.payload.diff.files || []).length === 0
-          ? "Nessuna modifica nel diff Git selezionato."
-          : "Nessun file corrisponde al filtro attivo.",
-      }));
+      if ((state.payload.diff.files || []).length === 0) {
+        scroll.appendChild(emptyState("No changes in this range", "There is nothing to read here. You can still approve and send, or cancel the review."));
+      } else {
+        scroll.appendChild(emptyState("No files match this filter", "Clear the filter to see every changed file.", el("button", {
+          type: "button",
+          class: "ghost-btn compact",
+          text: "Clear filter",
+          onclick: () => { state.fileFilter = ""; state.fileFacet = "all"; renderWorkspace(); },
+        })));
+      }
+      updateHint();
       return;
     }
 
@@ -1442,26 +1529,27 @@
       });
 
       const titleChildren = [
-        el("span", { class: "st-badge st-" + file.status, text: file.status }),
+        el("span", { class: "st-badge st-" + file.status, title: STATUS_LABEL[file.status] || file.status, text: file.status }),
         el("span", {
           class: "diff-card-path",
-          text: file.oldPath ? `${file.oldPath} → ${file.path}` : file.path,
+          text: file.oldPath ? file.oldPath + " → " + file.path : file.path,
           title: file.path,
         }),
       ];
       (file.riskTags || []).forEach((t) => {
-        titleChildren.push(el("span", { class: "risk-pill", text: t }));
+        titleChildren.push(el("span", { class: "risk-pill", text: RISK_LABEL[t] || t }));
       });
 
-      const head = el("div", { class: "diff-card-head" }, [
+      card.appendChild(el("div", { class: "diff-card-head" }, [
         el("div", { class: "diff-card-title" }, titleChildren),
         el("div", { class: "diff-stats" }, [
-          file.adds > 0 && el("span", { class: "stat-add", text: "+" + file.adds }),
-          file.dels > 0 && el("span", { class: "stat-del", text: "-" + file.dels }),
+          file.adds > 0 && el("span", { class: "stat-add", title: plural(file.adds, "line added", "lines added"), text: "+" + file.adds }),
+          file.dels > 0 && el("span", { class: "stat-del", title: plural(file.dels, "line removed", "lines removed"), text: "−" + file.dels }),
           el("button", {
             type: "button",
             class: "ghost-btn compact",
-            text: collapsed ? "Espandi" : "Comprimi",
+            "aria-expanded": String(!collapsed),
+            text: collapsed ? "Expand" : "Collapse",
             onclick: () => {
               if (state.collapsedFiles.has(file.path)) state.collapsedFiles.delete(file.path);
               else state.collapsedFiles.add(file.path);
@@ -1469,30 +1557,32 @@
             },
           }),
         ]),
-      ]);
-      card.appendChild(head);
+      ]));
 
       if (!collapsed) {
         if (file.binary) {
-          card.appendChild(el("div", { class: "empty-state", text: "File binario modificato." }));
+          card.appendChild(el("div", { class: "empty-state inline" }, [
+            el("strong", { text: "Binary file" }),
+            el("span", { text: "Its contents can't be shown here. Open it locally to check it." }),
+          ]));
         } else if (file.truncated) {
-          card.appendChild(el("div", { class: "empty-state", text: "File troppo grande per il diff inline." }));
+          card.appendChild(el("div", { class: "empty-state inline" }, [
+            el("strong", { text: "Too large to show here" }),
+            el("span", { text: "Open this file locally to read it. You can still leave notes on the other files." }),
+          ]));
         } else if (!file.hunks || file.hunks.length === 0) {
-          card.appendChild(el("div", { class: "empty-state", text: "Nessuna riga modificata (solo metadati/rinomina)." }));
+          card.appendChild(el("div", { class: "empty-state inline" }, [
+            el("strong", { text: "No line changes" }),
+            el("span", { text: "Only the file's name or mode changed, so there are no lines to review." }),
+          ]));
         } else {
           const fileFindings = findingsByPath[file.path] || [];
           const fileTopFindings = fileFindings.filter((f) => !f.line);
           if (fileTopFindings.length) {
-            const topWrap = el("div", { style: "padding:8px 12px; display:grid; gap:6px; border-bottom:1px solid var(--line-soft);" });
-            fileTopFindings.forEach((f) => topWrap.appendChild(renderFindingCard(f, false)));
-            card.appendChild(topWrap);
+            card.appendChild(el("div", { class: "doc-inline-slot file-findings" }, fileTopFindings.map((f) => renderFindingCard(f, false))));
           }
-
           const wrap = el("div", { class: "diff-table-wrap" });
-          const table = state.diffMode === "split"
-            ? buildSplitTable(file, fileFindings)
-            : buildUnifiedTable(file, fileFindings);
-          wrap.appendChild(table);
+          wrap.appendChild(state.diffMode === "split" ? buildSplitTable(file, fileFindings) : buildUnifiedTable(file, fileFindings));
           card.appendChild(wrap);
         }
       }
@@ -1500,8 +1590,8 @@
     });
 
     scroll.scrollTop = prevTop;
-    const activeTextarea = scroll.querySelector(".composer-box textarea");
-    if (activeTextarea) activeTextarea.focus();
+    focusComposer(scroll);
+    updateHint();
   }
 
   function isLineSelected(path, side, lineNum) {
@@ -1515,16 +1605,26 @@
     if (e.shiftKey && state.composer && state.composer.path === path && state.composer.side === side) {
       state.composer.endLine = lineNum;
     } else {
-      state.composer = {
-        path,
-        side,
-        startLine: lineNum,
-        endLine: lineNum,
-        tag: "fix",
-        text: "",
-      };
+      openComposer("composer", { path, side, startLine: lineNum, endLine: lineNum, tag: "fix", text: "" });
     }
     renderDiffContent();
+    updateFooter();
+  }
+
+  // Clicking the code opens a note too, unless the reader is selecting text to copy.
+  function codeClick(path, side, lineNum) {
+    return (e) => {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed) return;
+      onLineClick(e, path, side, lineNum);
+    };
+  }
+
+  function lnCell(cls, num, onclick) {
+    return el("td", { class: "ln" + (num ? " clickable" : "") + (cls ? " " + cls : ""), onclick: num ? onclick : null }, [
+      num ? el("span", { class: "add-plus", "aria-hidden": "true", text: "+" }) : null,
+      num ? String(num) : "",
+    ]);
   }
 
   function buildUnifiedTable(file, fileFindings) {
@@ -1538,42 +1638,24 @@
     });
 
     file.hunks.forEach((hunk) => {
-      tbody.appendChild(el("tr", { class: "hunk-row" }, [
-        el("td", { colspan: 3, text: hunk.header }),
-      ]));
+      tbody.appendChild(el("tr", { class: "hunk-row" }, [el("td", { colspan: 3, text: hunk.header })]));
 
       hunk.lines.forEach((line) => {
         const side = line.kind === "del" ? "old" : "new";
         const anchorLine = side === "old" ? line.oldLine : line.newLine;
         const selected = isLineSelected(file.path, side, anchorLine);
-
-        const tr = el("tr", { class: `dline ${line.kind}` + (selected ? " selected" : "") });
-        const oldClickSide = line.kind === "del" ? "old" : "new";
-        const oldClickLine = line.kind === "del" ? line.oldLine : line.newLine;
-        const oldTd = el("td", {
-          class: "ln" + (line.oldLine ? " clickable" : ""),
-          onclick: (e) => oldClickLine && onLineClick(e, file.path, oldClickSide, oldClickLine),
-        }, [
-          line.oldLine ? el("span", { class: "add-plus", text: "+" }) : null,
-          line.oldLine ? String(line.oldLine) : "",
-        ]);
-        const newTd = el("td", {
-          class: "ln" + (line.newLine ? " clickable" : ""),
-          onclick: (e) => line.newLine && onLineClick(e, file.path, "new", line.newLine),
-        }, [
-          line.newLine ? el("span", { class: "add-plus", text: "+" }) : null,
-          line.newLine ? String(line.newLine) : "",
-        ]);
-
+        const tr = el("tr", { class: "dline " + line.kind + (selected ? " selected" : ""), dataset: { side, line: String(anchorLine || "") } });
+        const click = (e) => onLineClick(e, file.path, side, anchorLine);
         const sigil = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-        const codeTd = el("td", { class: "code-cell" }, [
-          el("span", { class: "sigil", text: sigil }),
-          el("span", { html: line.html || "" }),
-        ]);
-
-        tr.append(oldTd, newTd, codeTd);
+        tr.append(
+          lnCell("", line.oldLine, click),
+          lnCell("", line.newLine, click),
+          el("td", { class: "code-cell clickable", onclick: codeClick(file.path, side, anchorLine) }, [
+            el("span", { class: "sigil", text: sigil }),
+            el("span", { html: line.html || "" }),
+          ])
+        );
         tbody.appendChild(tr);
-
         appendLineAttachments(tbody, file.path, side, anchorLine, 3, anchoredFindings);
       });
     });
@@ -1593,63 +1675,39 @@
     });
 
     file.hunks.forEach((hunk) => {
-      tbody.appendChild(el("tr", { class: "hunk-row" }, [
-        el("td", { colspan: 4, text: hunk.header }),
-      ]));
+      tbody.appendChild(el("tr", { class: "hunk-row" }, [el("td", { colspan: 4, text: hunk.header })]));
 
-      const pairs = pairHunkLines(hunk.lines);
-      pairs.forEach(([left, right]) => {
-        const leftSel = left && (left.kind === "del"
-          ? isLineSelected(file.path, "old", left.oldLine)
-          : isLineSelected(file.path, "new", left.newLine));
-        const rightSel = right && isLineSelected(file.path, "new", right.newLine);
+      pairHunkLines(hunk.lines).forEach(([left, right]) => {
         const tr = el("tr", { class: "dline" });
 
-        // Left side (old for deletions; context routes cleanly to new line)
         if (left) {
-          const lcls = left.kind === "del" ? "del" : "ctx";
           const lSide = left.kind === "del" ? "old" : "new";
           const lNum = left.kind === "del" ? left.oldLine : left.newLine;
+          const sel = isLineSelected(file.path, lSide, lNum);
+          const cls = (left.kind === "del" ? "del" : "ctx") + (sel ? " selected" : "");
+          const lnTd = lnCell(cls, left.oldLine, (e) => onLineClick(e, file.path, lSide, lNum));
           tr.append(
-            el("td", {
-              class: `ln clickable ${lcls}` + (leftSel ? " selected" : ""),
-              style: left.kind === "del" ? "background:var(--del-gutter);color:var(--del-ink);" : "",
-              onclick: (e) => onLineClick(e, file.path, lSide, lNum),
-            }, [el("span", { class: "add-plus", text: "+" }), String(left.oldLine)]),
-            el("td", {
-              class: "code-cell",
-              style: leftSel ? "background:var(--select-bg);" : (left.kind === "del" ? "background:var(--del-bg);" : ""),
-            }, [el("span", { html: left.html || "" })])
+            lnTd,
+            el("td", { class: "code-cell clickable " + cls, onclick: codeClick(file.path, lSide, lNum) }, [el("span", { html: left.html || "" })])
           );
         } else {
           tr.append(el("td", { class: "ln empty-cell" }), el("td", { class: "code-cell empty-cell" }));
         }
 
-        // Right side (new)
         if (right) {
+          const sel = isLineSelected(file.path, "new", right.newLine);
+          const cls = (right.kind === "add" ? "add" : "ctx") + (sel ? " selected" : "");
           tr.append(
-            el("td", {
-              class: "ln clickable split-sep" + (rightSel ? " selected" : ""),
-              style: right.kind === "add" ? "background:var(--add-gutter);color:var(--add-ink);" : "",
-              onclick: (e) => onLineClick(e, file.path, "new", right.newLine),
-            }, [el("span", { class: "add-plus", text: "+" }), String(right.newLine)]),
-            el("td", {
-              class: "code-cell",
-              style: rightSel ? "background:var(--select-bg);" : (right.kind === "add" ? "background:var(--add-bg);" : ""),
-            }, [el("span", { html: right.html || "" })])
+            lnCell(cls + " split-sep", right.newLine, (e) => onLineClick(e, file.path, "new", right.newLine)),
+            el("td", { class: "code-cell clickable " + cls, onclick: codeClick(file.path, "new", right.newLine) }, [el("span", { html: right.html || "" })])
           );
         } else {
           tr.append(el("td", { class: "ln empty-cell split-sep" }), el("td", { class: "code-cell empty-cell" }));
         }
 
         tbody.appendChild(tr);
-
-        if (left && left.kind === "del") {
-          appendLineAttachments(tbody, file.path, "old", left.oldLine, 4, null);
-        }
-        if (right) {
-          appendLineAttachments(tbody, file.path, "new", right.newLine, 4, anchoredFindings);
-        }
+        if (left && left.kind === "del") appendLineAttachments(tbody, file.path, "old", left.oldLine, 4, null);
+        if (right) appendLineAttachments(tbody, file.path, "new", right.newLine, 4, anchoredFindings);
       });
     });
 
@@ -1671,117 +1729,44 @@
       while (i < lines.length && lines[i].kind === "del") { dels.push(lines[i]); i++; }
       while (i < lines.length && lines[i].kind === "add") { adds.push(lines[i]); i++; }
       const n = Math.max(dels.length, adds.length);
-      for (let k = 0; k < n; k++) {
-        out.push([dels[k] || null, adds[k] || null]);
-      }
+      for (let k = 0; k < n; k++) out.push([dels[k] || null, adds[k] || null]);
     }
     return out;
+  }
+
+  function sideName(side) {
+    return side === "old" ? "old version" : "new version";
   }
 
   function appendLineAttachments(tbody, path, side, lineNum, colspan, anchoredFindings) {
     if (!lineNum) return;
 
-    // Anchored findings on new-side line
     if (side === "new" && anchoredFindings && anchoredFindings.has(lineNum)) {
       anchoredFindings.get(lineNum).forEach((f) => {
-        tbody.appendChild(el("tr", { class: "inline-row" }, [
-          el("td", { colspan }, [renderFindingCard(f, false)]),
-        ]));
+        tbody.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [renderFindingCard(f, false)])]));
       });
     }
 
-    // Existing comments ending at this line
-    const matching = state.diffComments.filter((c) => c.path === path && c.side === side && c.endLine === lineNum);
-    matching.forEach((c) => {
-      const rangeStr = c.startLine === c.endLine ? `L${c.startLine}` : `L${c.startLine}-${c.endLine}`;
-      const tagObj = TAGS.find((t) => t.id === c.tag) || TAGS[0];
-      const card = el("div", { class: "comment-card", dataset: { tag: c.tag } }, [
-        el("div", { class: "comment-meta" }, [
-          el("span", { class: "comment-tag", text: tagObj.label }),
-          el("span", { text: `${rangeStr} (${c.side})` }),
-          el("button", {
-            type: "button",
-            class: "comment-del",
-            text: "Rimuovi",
-            onclick: () => {
-              state.diffComments = state.diffComments.filter((x) => x.id !== c.id);
-              renderFileTree();
-              renderDiffContent();
-              updateFooter();
-            },
-          }),
-        ]),
-        el("div", { class: "comment-body", text: c.comment }),
-      ]);
-      tbody.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [card])]));
+    state.diffComments.filter((c) => c.path === path && c.side === side && c.endLine === lineNum).forEach((c) => {
+      const range = (c.startLine === c.endLine ? "L" + c.startLine : "L" + c.startLine + "–" + c.endLine) + " (" + sideName(c.side) + ")";
+      tbody.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [noteCard(c, range, () => removeWithUndo("diffComments", c))])]));
     });
 
-    // Active composer anchored at max(startLine, endLine)
     const comp = state.composer;
     if (comp && comp.path === path && comp.side === side && Math.max(comp.startLine, comp.endLine) === lineNum) {
       const s = Math.min(comp.startLine, comp.endLine);
       const e = Math.max(comp.startLine, comp.endLine);
-      const rangeLabel = s === e ? `Riga ${s} (${side})` : `Righe ${s}–${e} (${side})`;
-
-      const box = el("div", { class: "composer-box" });
-      box.appendChild(el("div", { class: "composer-head" }, [
-        el("strong", { text: rangeLabel }),
-        el("span", { text: "Shift+click su un'altra riga per un range" }),
-      ]));
-
-      const tagRow = el("div", { class: "tag-row" });
-      TAGS.forEach((t) => {
-        tagRow.appendChild(el("button", {
-          type: "button",
-          class: "tag-chip" + (comp.tag === t.id ? " on" : ""),
-          dataset: { tag: t.id },
-          text: t.label,
-          onclick: () => {
-            comp.tag = t.id;
-            renderDiffContent();
-          },
-        }));
-      });
-      box.appendChild(tagRow);
-
-      const ta = el("textarea", {
-        placeholder: "Scrivi il commento per l’agente…",
-        oninput: (ev) => { comp.text = ev.target.value; },
-        onkeydown: (ev) => {
-          if (ev.key === "Escape") {
-            ev.stopPropagation();
-            state.composer = null;
-            renderDiffContent();
-          } else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            saveComposer();
-          }
-        },
-      });
-      ta.value = comp.text || "";
-      box.appendChild(ta);
-
-      box.appendChild(el("div", { class: "composer-actions" }, [
-        el("span", { class: "composer-tip", text: "⌘/⌃+Enter per salvare · Esc per annullare" }),
-        el("div", { style: "display:flex; gap:6px;" }, [
-          el("button", {
-            type: "button",
-            class: "ghost-btn compact",
-            text: "Annulla",
-            onclick: () => { state.composer = null; renderDiffContent(); },
-          }),
-          el("button", {
-            type: "button",
-            class: "primary-btn",
-            style: "padding:5px 12px; font-size:12.5px;",
-            text: "Aggiungi commento",
-            onclick: saveComposer,
-          }),
-        ]),
-      ]));
-
-      tbody.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [box])]));
+      tbody.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [composerBox({
+        title: (s === e ? "Note on line " + s : "Note on lines " + s + "–" + e) + " (" + sideName(side) + ")",
+        subtitle: "Shift+click another line to cover a range",
+        tag: comp.tag,
+        text: comp.text,
+        placeholder: "What should the agent change or answer here?",
+        onTag: (t) => { comp.tag = t; renderDiffContent(); },
+        onInput: (val) => { comp.text = val; },
+        onSave: saveComposer,
+        onDiscard: () => discardComposer("composer"),
+      })])]));
     }
   }
 
@@ -1790,75 +1775,27 @@
     if (!c) return;
     const text = (c.text || "").trim();
     if (!text) {
-      showToast("Scrivi un commento prima di salvare");
+      showToast("Write a note before adding it");
       return;
     }
-    const s = Math.min(c.startLine, c.endLine);
-    const e = Math.max(c.startLine, c.endLine);
     state.diffComments.push({
       id: state.nextID++,
       path: c.path,
       side: c.side,
-      startLine: s,
-      endLine: e,
+      startLine: Math.min(c.startLine, c.endLine),
+      endLine: Math.max(c.startLine, c.endLine),
       tag: c.tag || "fix",
       comment: text,
     });
-    if (c.tag === "drift" && state.direction === "on-track") setDirection("drift");
-    if (c.tag === "critical-path" && state.direction === "on-track") setDirection("critical-path");
-    autoSuggestChanges();
     state.composer = null;
-    renderFileTree();
-    renderDiffContent();
-    updateFooter();
+    noteAdded(c.tag);
+    refreshView();
   }
 
-  function autoSuggestChanges() {
-    if (!state.verdictTouched) {
-      state.verdict = "changes";
-      syncVerdictButtons();
-    }
-  }
-
-  function setDirection(dir) {
-    state.direction = dir;
-    document.querySelectorAll(".route-btn").forEach((b) => {
-      b.classList.toggle("on", b.dataset.direction === dir);
-    });
-    if (dir !== "on-track") autoSuggestChanges();
-    updateFooter();
-  }
-
-  function syncVerdictButtons() {
-    document.querySelectorAll(".verdict-btn").forEach((b) => {
-      b.classList.toggle("on", b.dataset.verdict === state.verdict);
-    });
-  }
-
-  function updateFooter() {
-    syncVerdictButtons();
-    const parts = [];
-    const totalComments = state.diffComments.length + state.docComments.length + state.visualPins.length;
-    if (totalComments > 0) parts.push(`${totalComments} annotaz.`);
-    const choiceCount = Object.keys(state.choices).length + (state.pick ? 1 : 0);
-    if (choiceCount > 0) parts.push(`${choiceCount} scelte`);
-    const fCount = Object.keys(state.findingDecisions).length;
-    if (fCount > 0) parts.push(`${fCount} finding`);
-    const acCount = Object.keys(state.acStatus).length;
-    if (acCount > 0) parts.push(`${acCount} AC`);
-    if (state.direction === "drift") parts.push("Drift");
-    if (state.direction === "critical-path") parts.push("Critical Path");
-
-    $("staged-summary").textContent = parts.length ? parts.join(" · ") : "Pronto all'invio";
-    const total = totalComments + choiceCount + fCount + acCount + (state.direction !== "on-track" ? 1 : 0);
-    const badge = $("send-badge");
-    badge.hidden = total === 0;
-    badge.textContent = String(total);
-  }
-
-  function scrollToFile(path) {
-    const card = document.querySelector(`.diff-card[data-file="${CSS.escape(path)}"]`);
-    if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+  function scrollToFile(path, instant) {
+    const card = document.querySelector('.diff-card[data-file="' + CSS.escape(path) + '"]');
+    const still = instant || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (card) card.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "start" });
   }
 
   function jumpToFile(path) {
@@ -1869,24 +1806,130 @@
     state.collapsedFiles.delete(clean);
     renderChrome();
     renderWorkspace();
+    updateFooter();
     requestAnimationFrame(() => scrollToFile(clean));
   }
 
-  function jumpNext(pred) {
+  function jumpNext(pred, instant) {
     const files = filteredFiles();
     if (!files.length) return;
+    const start = state.activeFileIdx;
     for (let step = 1; step <= files.length; step++) {
-      const idx = (state.activeFileIdx + step) % files.length;
+      const idx = (start + step) % files.length;
       if (pred(files[idx])) {
         state.activeFileIdx = idx;
         state.collapsedFiles.delete(files[idx].path);
         renderFileTree();
         renderDiffContent();
-        scrollToFile(files[idx].path);
+        scrollToFile(files[idx].path, instant);
         return;
       }
     }
   }
+
+  // ---------- Verdict, direction, footer ----------
+
+  function autoSuggestChanges() {
+    if (!state.verdictTouched && state.verdict !== "changes") {
+      state.verdict = "changes";
+    }
+  }
+
+  function setDirection(dir) {
+    state.direction = dir;
+    document.querySelectorAll(".route-group > button").forEach((b) => {
+      const on = b.dataset.direction === dir;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    if (dir !== "on-track") autoSuggestChanges();
+    updateFooter();
+  }
+
+  function stagedCounts() {
+    const notes = state.diffComments.length + state.docComments.length + state.visualPins.length;
+    const choices = Object.keys(state.choices).length + (state.pick ? 1 : 0);
+    const findings = Object.keys(state.findingDecisions).length;
+    const initial = state.acInitial || {};
+    const acs = new Set([...Object.keys(state.acStatus), ...Object.keys(initial)].filter((id) => state.acStatus[id] !== initial[id])).size;
+    const direction = state.direction !== "on-track" ? 1 : 0;
+    return { notes, choices, findings, acs, direction, total: notes + choices + findings + acs + direction };
+  }
+
+  function stagedNoun(c) {
+    return c.total === c.notes ? plural(c.total, "note", "notes") : plural(c.total, "item", "items");
+  }
+
+  function stagedBreakdown(c) {
+    const parts = [];
+    if (c.notes) parts.push(plural(c.notes, "note", "notes"));
+    if (c.choices) parts.push(plural(c.choices, "choice", "choices"));
+    if (c.findings) parts.push(plural(c.findings, "finding decision", "finding decisions"));
+    if (c.acs) parts.push(plural(c.acs, "criterion", "criteria"));
+    if (c.direction) parts.push("direction: " + (state.direction === "drift" ? "off scope" : "risky"));
+    return parts.join(" · ");
+  }
+
+  function nextHint() {
+    if (activeComposerKind()) {
+      return "Type your note · Ctrl/⌘+Enter to add · Esc to cancel";
+    }
+    if (state.selPopover) return "Click Comment to annotate the selected text";
+    const c = stagedCounts();
+    if (c.total > 0) {
+      const breakdown = c.total === c.notes ? "" : " (" + stagedBreakdown(c) + ")";
+      return stagedNoun(c) + " ready" + breakdown + ". Check the verdict, then send.";
+    }
+    if (state.activeTab === "docs") {
+      const doc = (state.payload.docs || [])[state.activeDocIdx];
+      return (doc && (doc.decisions || []).length)
+        ? "Select text or hover a paragraph to comment. Pick an option in any decision card."
+        : "Select text or hover a paragraph to comment, or approve and send.";
+    }
+    if (state.activeTab === "visuals") {
+      const visuals = state.payload.visuals || [];
+      if (visuals.length && visuals.every((v) => v.kind === "html") && !state.htmlPinMode) {
+        return "Turn on Pin on page, then click the page to pin a comment, or approve and send.";
+      }
+      if (state.visualMode === "slider") {
+        return "Slider compares the first two images. Switch to Side by side or Single to pin a comment.";
+      }
+      return "Click the image to pin a comment, or approve and send.";
+    }
+    if (state.payload.diff && (state.payload.diff.files || []).length === 0) {
+      return "Nothing changed in this range. Approve and send, or cancel the review.";
+    }
+    return "Read the changes. Click a line to comment, or approve and send.";
+  }
+
+  function updateHint() {
+    const h = $("next-hint");
+    if (!h || !state.payload) return;
+    const text = nextHint();
+    if (h.textContent !== text) h.textContent = text;
+  }
+
+  function updateFooter() {
+    if (!state.payload) return;
+    document.querySelectorAll(".verdict-group > button").forEach((b) => {
+      const on = b.dataset.verdict === state.verdict;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    const c = stagedCounts();
+    $("send-label").textContent = SEND_LABEL[state.verdict] || SEND_LABEL.approve;
+    const badge = $("send-badge");
+    badge.hidden = c.total === 0;
+    badge.textContent = String(c.total);
+    $("send-btn").setAttribute("aria-label", (SEND_LABEL[state.verdict] || "") + (c.total ? " (" + stagedNoun(c) + ")" : ""));
+    if (state.cancelArmed) {
+      if (c.total === 0) disarmCancel();
+      else $("cancel-btn").textContent = "Discard " + stagedNoun(c) + "?";
+    }
+    updateHint();
+  }
+
+  // ---------- Send and cancel ----------
 
   async function submitReview() {
     if (state.submitting || state.done) return;
@@ -1895,6 +1938,7 @@
     btn.disabled = true;
 
     try {
+      await Promise.all(state.pendingCrops);
       const noteEl = $("overall-note");
       const payload = {
         verdict: state.verdict,
@@ -1903,13 +1947,13 @@
         diff: state.diffComments.map((c) => ({
           path: c.path,
           side: c.side,
-          lines: c.startLine === c.endLine ? String(c.startLine) : `${c.startLine}-${c.endLine}`,
+          lines: c.startLine === c.endLine ? String(c.startLine) : c.startLine + "-" + c.endLine,
           tag: c.tag,
           comment: c.comment,
         })),
         doc: state.docComments.map((c) => ({
           file: c.file,
-          lines: c.startLine === c.endLine ? String(c.startLine) : `${c.startLine}-${c.endLine}`,
+          lines: c.startLine === c.endLine ? String(c.startLine) : c.startLine + "-" + c.endLine,
           quote: c.quote,
           tag: c.tag,
           comment: c.comment,
@@ -1931,10 +1975,7 @@
       const resp = await fetch("submit", {
         method: "POST",
         credentials: "same-origin",
-        headers: {
-          "Content-Type": "application/json",
-          "Lavagna-Token": state.token,
-        },
+        headers: { "Content-Type": "application/json", "Lavagna-Token": state.token },
         body: JSON.stringify(payload),
       });
       if (!resp.ok) {
@@ -1942,12 +1983,35 @@
         throw new Error(err.error || "HTTP " + resp.status);
       }
       state.done = true;
-      showDoneScreen("Review inviata all’agente", "Puoi tornare al terminale: la sessione è stata chiusa automaticamente.");
+      showDoneScreen("Review sent", "The agent has your review. You can go back to the terminal.", false);
     } catch (err) {
       state.submitting = false;
       btn.disabled = false;
-      showToast("Invio fallito: " + err.message);
+      showToast("Couldn't send: " + err.message);
     }
+  }
+
+  function onCancelClick() {
+    if (state.submitting || state.done) return;
+    const c = stagedCounts();
+    if (c.total === 0 || state.cancelArmed) {
+      cancelReview();
+      return;
+    }
+    state.cancelArmed = true;
+    const btn = $("cancel-btn");
+    btn.classList.add("danger");
+    btn.textContent = "Discard " + stagedNoun(c) + "?";
+    btn.title = "Click again to discard everything and close. Esc keeps your work.";
+  }
+
+  function disarmCancel() {
+    if (!state.cancelArmed) return;
+    state.cancelArmed = false;
+    const btn = $("cancel-btn");
+    btn.classList.remove("danger");
+    btn.textContent = "Cancel review";
+    btn.title = "Close without sending anything to the agent";
   }
 
   async function cancelReview() {
@@ -1961,44 +2025,70 @@
       });
     } catch {}
     state.done = true;
-    showDoneScreen("Review annullata", "Nessun feedback inviato. Puoi tornare al terminale.");
+    showDoneScreen("Review cancelled", "Nothing was sent. You can go back to the terminal.", true);
   }
 
-  function showDoneScreen(title, subtitle) {
+  function showDoneScreen(title, subtitle, cancelled) {
+    hideToast();
+    hideSelectionPopover();
     $("compass").hidden = true;
     $("footer").hidden = true;
     $("tabs").hidden = true;
+    $("cancel-btn").hidden = true;
     const ws = $("workspace");
     ws.innerHTML = "";
-    ws.appendChild(el("div", { class: "done-card" }, [
-      el("div", { class: "done-icon", text: "✓" }),
+    ws.appendChild(el("div", { class: "done-card" + (cancelled ? " cancelled" : "") }, [
+      el("div", { class: "done-icon", "aria-hidden": "true", text: cancelled ? "✕" : "✓" }),
       el("h2", { text: title }),
       el("p", { text: subtitle }),
     ]));
   }
 
+  // ---------- Global bindings ----------
+
+  function openHelp(instant) {
+    const m = $("help-modal");
+    m.classList.toggle("instant", Boolean(instant));
+    m.hidden = false;
+    $("help-close").focus();
+  }
+
+  function closeHelp() {
+    $("help-modal").hidden = true;
+  }
+
   function bindGlobalUI() {
     $("theme-toggle").addEventListener("click", toggleTheme);
-    $("help-toggle").addEventListener("click", () => { $("help-modal").hidden = false; });
-    $("help-close").addEventListener("click", () => { $("help-modal").hidden = true; });
+    // A click with detail 0 comes from Enter or Space on the focused button.
+    $("help-toggle").addEventListener("click", (e) => openHelp(e.detail === 0));
+    $("help-close").addEventListener("click", closeHelp);
     $("help-modal").addEventListener("click", (e) => {
-      if (e.target === $("help-modal")) $("help-modal").hidden = true;
+      if (e.target === $("help-modal")) closeHelp();
     });
-    $("cancel-btn").addEventListener("click", cancelReview);
+    $("cancel-btn").addEventListener("click", onCancelClick);
+    $("cancel-btn").addEventListener("blur", disarmCancel);
     $("send-btn").addEventListener("click", submitReview);
-
-    $("compass-toggle").addEventListener("click", () => {
-      const drawer = $("compass-drawer");
-      const open = drawer.hidden;
-      drawer.hidden = !open;
-      $("compass-toggle").setAttribute("aria-expanded", String(open));
+    $("compass-toggle").addEventListener("click", (e) => toggleDrawer(e.detail === 0));
+    $("toast-action").addEventListener("click", undoLast);
+    document.addEventListener("keydown", () => { lastInput = "key"; }, true);
+    document.addEventListener("pointerdown", (e) => {
+      lastInput = "pointer";
+      // Safari does not focus buttons on click, so blur alone cannot disarm.
+      if (state.cancelArmed && !$("cancel-btn").contains(e.target)) disarmCancel();
+    }, true);
+    $("note-toggle").addEventListener("click", () => {
+      const footer = $("footer");
+      const open = !footer.classList.contains("note-open");
+      footer.classList.toggle("note-open", open);
+      $("note-toggle").setAttribute("aria-expanded", String(open));
+      if (open) $("overall-note").focus();
     });
 
-    document.querySelectorAll(".route-btn").forEach((b) => {
+    document.querySelectorAll(".route-group > button").forEach((b) => {
       b.addEventListener("click", () => setDirection(b.dataset.direction));
     });
 
-    document.querySelectorAll(".verdict-btn").forEach((b) => {
+    document.querySelectorAll(".verdict-group > button").forEach((b) => {
       b.addEventListener("click", () => {
         state.verdict = b.dataset.verdict;
         state.verdictTouched = true;
@@ -2007,49 +2097,36 @@
     });
 
     document.addEventListener("keydown", (e) => {
-      if (state.done) return;
+      if (state.done || !state.payload) return;
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        // Let inline composer handle its own Ctrl/Cmd+Enter when focused inside it.
         if (e.target && e.target.closest && e.target.closest(".composer-box")) return;
         e.preventDefault();
         submitReview();
         return;
       }
       if (e.key === "Escape") {
-        if (!$("help-modal").hidden) {
-          $("help-modal").hidden = true;
-          return;
-        }
-        if (state.composer) {
-          state.composer = null;
-          renderDiffContent();
-          return;
-        }
-        if (state.docComposer) {
-          state.docComposer = null;
-          renderWorkspace();
-          return;
-        }
-        if (state.pinComposer) {
-          state.pinComposer = null;
-          renderWorkspace();
-          return;
-        }
+        if (state.cancelArmed) { disarmCancel(); return; }
+        if (!$("help-modal").hidden) { closeHelp(); return; }
+        const open = activeComposerKind();
+        if (open) { discardComposer(open); return; }
         hideSelectionPopover();
+        return;
       }
       const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable);
       if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === "?") {
         e.preventDefault();
-        $("help-modal").hidden = !$("help-modal").hidden;
+        if ($("help-modal").hidden) openHelp(true);
+        else closeHelp();
       } else if (e.key === "t") {
         toggleTheme();
       } else if (e.key === "c") {
-        if (!$("compass-toggle").hidden) $("compass-toggle").click();
-      } else if (e.key === "f" && (state.activeTab === "diff" || state.activeTab === "docs" || state.activeTab === "visuals")) {
+        toggleDrawer(true);
+      } else if (e.key === "f") {
         state.sidebarOpen = !state.sidebarOpen;
         renderWorkspace();
+        updateFooter();
       } else if (e.key === " " && state.activeTab === "visuals" && state.visualMode === "toggle") {
         e.preventDefault();
         const n = (state.payload.visuals || []).length;
@@ -2065,6 +2142,8 @@
         if (!state.sidebarOpen) { state.sidebarOpen = true; renderWorkspace(); }
         const inp = $("file-filter-input");
         if (inp) inp.focus();
+      } else if (e.key === "n" && state.activeTab === "diff") {
+        jumpNext((f) => f.critical, true);
       } else if ((e.key === "j" || e.key === "k") && state.activeTab === "diff") {
         const files = filteredFiles();
         if (!files.length) return;
@@ -2073,10 +2152,9 @@
         state.collapsedFiles.delete(files[state.activeFileIdx].path);
         renderFileTree();
         renderDiffContent();
-        scrollToFile(files[state.activeFileIdx].path);
+        scrollToFile(files[state.activeFileIdx].path, true);
       } else if (e.key === "1" || e.key === "2" || e.key === "3") {
-        const tabs = availableTabs();
-        const t = tabs[Number(e.key) - 1];
+        const t = availableTabs()[Number(e.key) - 1];
         if (t) switchTab(t.id);
       }
     });

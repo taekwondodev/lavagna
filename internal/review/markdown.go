@@ -406,7 +406,7 @@ func renderFence(out *strings.Builder, info string, body []string, startLine, en
 	hlLines := highlight.Lines(highlight.LangToFile(lang), code)
 	fmt.Fprintf(out, `<div class="md-block md-code" data-line-start="%d" data-line-end="%d">`, startLine, endLine)
 	if diagErr != "" {
-		fmt.Fprintf(out, `<div class="diagram-error">Diagramma non renderizzato (%s)</div>`, html.EscapeString(diagErr))
+		fmt.Fprintf(out, `<div class="diagram-error">Diagram not rendered (%s)</div>`, html.EscapeString(diagErr))
 	}
 	if lang != "" {
 		fmt.Fprintf(out, `<div class="md-code-lang">%s</div>`, html.EscapeString(lang))
@@ -571,7 +571,7 @@ func parseDecisionOptions(lines []string, start int) ([]DocChoiceOption, int) {
 func renderDecisionBlock(out *strings.Builder, dec DocChoice, startLine, endLine int) {
 	fmt.Fprintf(out, `<div class="md-block md-decision" data-decision-id="%s" data-line-start="%d" data-line-end="%d">`,
 		html.EscapeString(dec.ID), startLine, endLine)
-	out.WriteString(`<div class="md-decision-head">Decisione rapida · clicca per scegliere</div><div class="md-decision-options">`)
+	out.WriteString(`<div class="md-decision-head">Decision · click an option to choose it</div><div class="md-decision-options">`)
 	for _, opt := range dec.Options {
 		cls := "md-opt-btn"
 		if opt.Recommended {
@@ -582,7 +582,7 @@ func renderDecisionBlock(out *strings.Builder, dec DocChoice, startLine, endLine
 		fmt.Fprintf(out, `<span class="md-opt-id">%s</span><span class="md-opt-content"><span class="md-opt-label">%s`,
 			html.EscapeString(opt.ID), renderInline(opt.Label))
 		if opt.Recommended {
-			out.WriteString(` <span class="md-opt-rec">consigliata</span>`)
+			out.WriteString(` <span class="md-opt-rec">recommended</span>`)
 		}
 		out.WriteString("</span>")
 		if opt.Detail != "" {

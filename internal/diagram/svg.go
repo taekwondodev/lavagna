@@ -10,17 +10,19 @@ import (
 
 const (
 	margin      = 12.0
-	badgeRadius = 7.0
+	badgeRadius = 8.5
 	badgeSpace  = 4 + 2*badgeRadius
 )
 
 type style struct{ size, weight, leading float64 }
 
 var (
-	nameStyle   = style{12, 700, 15}
-	textStyle   = style{11, 400, 14}
-	noteStyle   = style{11, 650, 14}
-	legendStyle = style{11, 400, 14}
+	// The workbench never renders text below 12px; diagrams keep their natural
+	// size and scroll horizontally instead of shrinking.
+	nameStyle   = style{13, 700, 16}
+	textStyle   = style{12, 400, 15}
+	noteStyle   = style{12, 650, 15}
+	legendStyle = style{12, 400, 15}
 )
 
 func num(v float64) string {
@@ -84,15 +86,15 @@ func (c *canvas) text(x, y float64, lines []string, s style, anchor, class strin
 }
 
 func (c *canvas) badge(x, y float64, n int) {
-	c.printf(`<circle class="dg-badge" cx="%s" cy="%s" r="%s"/><text class="dg-badge-text" x="%s" y="%s" font-size="10" font-weight="800" text-anchor="middle">%d</text>`,
-		num(x), num(y), num(badgeRadius), num(x), num(y+3.5), n)
+	c.printf(`<circle class="dg-badge" cx="%s" cy="%s" r="%s"/><text class="dg-badge-text" x="%s" y="%s" font-size="12" font-weight="800" text-anchor="middle">%d</text>`,
+		num(x), num(y), num(badgeRadius), num(x), num(y+4.2), n)
 }
 
 func (c *canvas) legend(f *Font, used [4]bool, y, width float64) float64 {
 	if !used[change] && !used[risk] && !used[problem] {
 		return y
 	}
-	labels := [4]string{"standard", "novità", "rischio", "critico"}
+	labels := [4]string{"standard", "new", "risk", "critical"}
 	x := margin
 	y += legendStyle.leading
 	for _, t := range []tone{problem, risk, change, neutral} {

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="it">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,66 +10,63 @@
 <div class="app" id="app" data-state="loading">
   <header class="topbar">
     <div class="brand">
-      <span class="brand-dot" aria-hidden="true"></span>
       <span class="brand-name">lavagna</span>
       <span class="brand-meta" id="brand-meta"></span>
     </div>
-    <nav class="tabs" id="tabs" aria-label="Viste" hidden></nav>
+    <nav class="tabs seg" id="tabs" aria-label="Views" hidden></nav>
     <div class="topbar-actions">
-      <button type="button" class="icon-btn" id="theme-toggle" title="Cambia tema (t)" aria-label="Cambia tema">◐</button>
-      <button type="button" class="icon-btn" id="help-toggle" title="Scorciatoie da tastiera (?)" aria-label="Scorciatoie">?</button>
-      <button type="button" class="ghost-btn" id="cancel-btn" title="Chiudi senza inviare">Annulla</button>
+      <button type="button" class="icon-btn" id="theme-toggle" title="Switch light / dark theme (t)" aria-label="Switch theme">☾</button>
+      <button type="button" class="icon-btn" id="help-toggle" title="How this works and keyboard shortcuts (?)" aria-label="Help and shortcuts">?</button>
+      <button type="button" class="ghost-btn" id="cancel-btn" title="Close without sending anything to the agent">Cancel review</button>
     </div>
   </header>
 
-  <section class="compass" id="compass" hidden>
+  <section class="compass" id="compass" aria-label="Overview" hidden>
     <div class="compass-row">
       <div class="compass-left">
-        <span class="scope-pill" id="scope-pill">Focused</span>
+        <span class="compass-dot" aria-hidden="true"></span>
         <div class="compass-text">
-          <div class="compass-goal" id="compass-goal"></div>
-          <div class="compass-sub" id="compass-sub"></div>
+          <div class="compass-sentence" id="compass-sentence"></div>
+          <div class="compass-goal" id="compass-goal" tabindex="0"></div>
         </div>
-      </div>
-      <div class="compass-center" id="blast-wrap" hidden>
-        <div class="blast-bar" id="blast-bar" aria-label="Blast radius per modulo"></div>
-        <div class="blast-legend" id="blast-legend"></div>
       </div>
       <div class="compass-right">
-        <div class="route-group" role="group" aria-label="Stato direzione e critical path">
-          <button type="button" class="route-btn on" data-direction="on-track" title="In linea con direzione e critical path">In rotta</button>
-          <button type="button" class="route-btn" data-direction="drift" title="Segnala cambio di direzione o scope creep">Drift</button>
-          <button type="button" class="route-btn" data-direction="critical-path" title="Segnala rischio sul critical path">Critical path</button>
+        <span class="direction-label" id="direction-label">Direction</span>
+        <div class="seg route-group" role="group" aria-labelledby="direction-label">
+          <button type="button" class="on" data-direction="on-track" aria-pressed="true" title="The change stays on the stated goal">On track</button>
+          <button type="button" data-direction="drift" aria-pressed="false" title="The change drifts from the goal or grows its scope">Off scope</button>
+          <button type="button" data-direction="critical-path" aria-pressed="false" title="The change puts critical files at risk">Risky</button>
         </div>
-        <button type="button" class="ghost-btn compact" id="compass-toggle" aria-expanded="false" title="Apri/chiudi dettagli bussola, AC e finding (c)">
-          <span id="compass-toggle-label">Dettagli</span>
+        <button type="button" class="ghost-btn compact" id="compass-toggle" aria-expanded="false" aria-controls="compass-drawer" title="Show details: risks, project rules, acceptance criteria, findings (c)">
+          <span id="compass-toggle-label">Details</span>
+          <span class="kbd"><kbd>c</kbd></span>
           <span class="caret" aria-hidden="true">▾</span>
         </button>
       </div>
     </div>
-    <div class="compass-signals" id="compass-signals" hidden></div>
     <div class="compass-drawer" id="compass-drawer" hidden></div>
   </section>
 
   <main class="workspace" id="workspace">
-    <div class="loading-card" id="loading-card">Caricamento artefatti…</div>
+    <div class="loading-card" id="loading-card">Loading review…</div>
   </main>
 
   <footer class="footer" id="footer" hidden>
-    <div class="footer-left">
-      <div class="verdict-group" role="group" aria-label="Verdetto">
-        <button type="button" class="verdict-btn" data-verdict="approve">Approva</button>
-        <button type="button" class="verdict-btn" data-verdict="changes">Modifiche</button>
-        <button type="button" class="verdict-btn" data-verdict="comment">Commenta</button>
+    <div class="next-hint" id="next-hint" role="status" aria-live="polite"></div>
+    <div class="footer-row">
+      <div class="footer-left">
+        <div class="seg verdict-group" role="group" aria-label="Verdict">
+          <button type="button" data-verdict="approve" title="Everything looks good"><span class="long">Approve</span><span class="short">Approve</span></button>
+          <button type="button" data-verdict="changes" title="Ask the agent to change something"><span class="long">Request changes</span><span class="short">Changes</span></button>
+          <button type="button" data-verdict="comment" title="Send notes without approving or blocking"><span class="long">Comment only</span><span class="short">Comment</span></button>
+        </div>
+        <button type="button" class="ghost-btn compact note-toggle" id="note-toggle" aria-expanded="false" aria-controls="overall-note">Overall note</button>
+        <input type="text" class="note-input" id="overall-note" placeholder="Note (optional)" aria-label="Note for the agent (optional)">
       </div>
-      <input type="text" class="note-input" id="overall-note" placeholder="Nota generale opzionale…" aria-label="Nota generale">
-    </div>
-    <div class="footer-right">
-      <div class="staged-summary" id="staged-summary"></div>
-      <span class="kbd-hint" aria-hidden="true"><kbd>⌃</kbd><kbd>↩</kbd></span>
-      <button type="button" class="primary-btn" id="send-btn">
-        Invia all’agente
+      <button type="button" class="primary-btn" id="send-btn" title="Send your review to the agent and close (Ctrl/⌘+Enter)">
+        <span id="send-label">Approve &amp; send</span>
         <span class="send-badge" id="send-badge" hidden>0</span>
+        <span class="kbd" aria-hidden="true"><kbd>⌃</kbd><kbd>↩</kbd></span>
       </button>
     </div>
   </footer>
@@ -78,25 +75,51 @@
 <div class="modal-backdrop" id="help-modal" hidden>
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="help-title">
     <div class="modal-head">
-      <h2 id="help-title">Scorciatoie da tastiera</h2>
-      <button type="button" class="icon-btn" id="help-close" aria-label="Chiudi">✕</button>
+      <h2 id="help-title">How to review</h2>
+      <button type="button" class="icon-btn" id="help-close" aria-label="Close">✕</button>
     </div>
-    <div class="shortcuts-grid">
-      <div><kbd>j</kbd> / <kbd>k</kbd></div><div>File successivo / precedente (Diff)</div>
-      <div><kbd>s</kbd></div><div>Alterna diff Unified / Side-by-side</div>
-      <div><kbd>f</kbd></div><div>Mostra / nascondi albero file o indice</div>
-      <div><kbd>c</kbd></div><div>Apri / chiudi dettagli Bussola, AC e Finding</div>
-      <div><kbd>/</kbd></div><div>Filtra file nel file tree</div>
-      <div><kbd>Click</kbd> / <kbd>⇧ Click</kbd></div><div>Commenta una riga o un range nel diff</div>
-      <div><kbd>t</kbd></div><div>Alterna tema Chiaro / Scuro</div>
-      <div><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></div><div>Cambia tab (Diff / Spec / Visual)</div>
-      <div><kbd>⌃</kbd><kbd>↩</kbd></div><div>Invia review all’agente e chiudi</div>
-      <div><kbd>Esc</kbd></div><div>Chiudi editor o finestra attiva</div>
+    <p class="modal-intro">An agent asked for your review. Read what changed, leave notes where something should change, pick a verdict, and send. The agent receives your notes as soon as you send; nothing is sent before that.</p>
+    <div class="shortcut-group">
+      <h3>Everywhere</h3>
+      <div class="shortcuts-grid">
+        <div><kbd>⌃</kbd> <kbd>↩</kbd></div><div>Send the review and close</div>
+        <div><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></div><div>Switch to Changes / Document / Visuals</div>
+        <div><kbd>c</kbd></div><div>Show or hide details (risks, rules, criteria, findings)</div>
+        <div><kbd>f</kbd></div><div>Show or hide the side list</div>
+        <div><kbd>t</kbd></div><div>Switch light / dark theme</div>
+        <div><kbd>Esc</kbd></div><div>Close the open note or window</div>
+        <div><kbd>?</kbd></div><div>Show this help</div>
+      </div>
+    </div>
+    <div class="shortcut-group">
+      <h3>Changes</h3>
+      <div class="shortcuts-grid">
+        <div>Click a line</div><div>Write a note on that line</div>
+        <div><kbd>⇧</kbd> Click</div><div>Extend the note to a range of lines</div>
+        <div><kbd>j</kbd> / <kbd>k</kbd></div><div>Next / previous file</div>
+        <div><kbd>n</kbd></div><div>Next critical file</div>
+        <div><kbd>s</kbd></div><div>Switch Unified / Side by side</div>
+        <div><kbd>/</kbd></div><div>Filter files</div>
+      </div>
+    </div>
+    <div class="shortcut-group">
+      <h3>Document</h3>
+      <div class="shortcuts-grid">
+        <div>Select text</div><div>Comment on the selection</div>
+        <div>Hover + click <kbd>+</kbd></div><div>Comment on a paragraph</div>
+      </div>
+    </div>
+    <div class="shortcut-group">
+      <h3>Visuals</h3>
+      <div class="shortcuts-grid">
+        <div>Click the image</div><div>Pin a note to that spot</div>
+        <div><kbd>Space</kbd></div><div>Flip between variants (Flip mode)</div>
+      </div>
     </div>
   </div>
 </div>
 
-<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden><span id="toast-text"></span><button type="button" class="toast-action" id="toast-action" hidden>Undo</button></div>
 <script src="assets/workbench.js" defer></script>
 </body>
 </html>

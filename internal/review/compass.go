@@ -95,15 +95,15 @@ func BuildCompass(repoRoot, goal string, files []DiffFile, docPaths []string) Co
 		for _, tag := range tags {
 			switch tag {
 			case "critical-path":
-				addSignal("Tocca file sul critical path configurato")
+				addSignal("Changes files listed as critical in .lavagna.json")
 			case "dependency":
-				addSignal("Modifica dipendenze / manifest")
+				addSignal("Changes dependencies or manifests")
 			case "security":
-				addSignal("Tocca confini di sicurezza / auth")
+				addSignal("Touches security or authentication code")
 			case "persistence":
-				addSignal("Tocca persistenza / schema / stato")
+				addSignal("Touches stored data, schemas, or state")
 			case "contract":
-				addSignal("Tocca entrypoint / contratti pubblici")
+				addSignal("Touches entry points or public contracts")
 			}
 		}
 
@@ -124,11 +124,11 @@ func BuildCompass(repoRoot, goal string, files []DiffFile, docPaths []string) Co
 	for _, dp := range docPaths {
 		tags, critical := classifyPath(dp, cfg.CriticalPaths)
 		if critical {
-			addSignal("Documento su area critica: " + dp)
+			addSignal("Document in a critical area: " + dp)
 		}
 		for _, tag := range tags {
 			if tag == "security" {
-				addSignal("Tocca confini di sicurezza / auth")
+				addSignal("Touches security or authentication code")
 			}
 		}
 	}
@@ -145,7 +145,7 @@ func BuildCompass(repoRoot, goal string, files []DiffFile, docPaths []string) Co
 		return strings.Compare(a.Area, b.Area)
 	})
 	if len(blast) > 8 {
-		rest := ModuleChurn{Area: "altro"}
+		rest := ModuleChurn{Area: "other"}
 		for _, m := range blast[7:] {
 			rest.Files += m.Files
 			rest.Adds += m.Adds
@@ -157,7 +157,7 @@ func BuildCompass(repoRoot, goal string, files []DiffFile, docPaths []string) Co
 	c.BlastRadius = blast
 
 	if len(areaMap) >= 5 || c.TotalFiles >= 12 {
-		addSignal("Blast radius ampio (" + itoa(len(areaMap)) + " aree, " + itoa(c.TotalFiles) + " file)")
+		addSignal("Wide change: " + itoa(len(areaMap)) + " areas, " + itoa(c.TotalFiles) + " files")
 		c.Scope = "wide"
 	}
 	if c.CriticalFiles > 0 {
@@ -191,10 +191,14 @@ func buildCompassMapSVG(c Compass, files []DiffFile) string {
 		}
 	}
 
+	rootLabel := fmt.Sprintf("Changes (%d files)", c.TotalFiles)
+	if c.TotalFiles == 1 {
+		rootLabel = "Changes (1 file)"
+	}
 	spec := diagram.FlowSpec{
-		Title: "Mappa di impatto e Critical Path",
+		Title: "Impact map and critical areas",
 		Nodes: []diagram.FlowNode{
-			{Label: fmt.Sprintf("Diff (%d file)", c.TotalFiles), Tone: diagram.Neutral},
+			{Label: rootLabel, Tone: diagram.Neutral},
 		},
 	}
 	var criticalMembers []int
@@ -225,7 +229,7 @@ func buildCompassMapSVG(c Compass, files []DiffFile) string {
 	}
 	if len(criticalMembers) > 0 {
 		spec.Groups = append(spec.Groups, diagram.FlowGroup{
-			Label:   "Critical Path",
+			Label:   "Critical areas",
 			Tone:    diagram.Problem,
 			Members: criticalMembers,
 		})

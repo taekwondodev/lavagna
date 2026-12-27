@@ -26,7 +26,7 @@ All commands are **one-shot**: open in Rex/browser, inspect and annotate, press 
 
 - `--base REF`: Git base ref or range (`main`, `HEAD~2`, `main..HEAD`).
 - `--diff`: Include the Git diff tab alongside explicit spec or visual targets.
-- `--goal TEXT`: 1-line session goal pinned in the Compass bar.
+- `--goal TEXT`: 1-line session goal pinned in the Overview line (Compass).
 - `--ac TEXT`: Acceptance criterion for the checklist (repeatable).
 - `--findings FILE`: Structured JSON findings file (`{goal, acs, findings, consider, smell, rule_proposals}` or an array of findings).
 - `--title TEXT`: Override the workbench title.

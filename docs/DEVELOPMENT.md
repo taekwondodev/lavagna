@@ -27,7 +27,7 @@ Run `go test ./...` and build to a temporary path so verification does not overw
 | CLI flags, timeout, submit, and Rex panel wrapper | `go test -v .` |
 | Agent-facing token budget | `uv run scripts/measure-context.py` |
 
-Browser tests use [`internal/cdptest`](../internal/cdptest) to drive headless Chrome and skip if Chrome or Chromium is unavailable. Check for skips before claiming browser coverage. CLI tests set `BROWSER=true` and an isolated `HOME` (or stub `rex` / `terminal-browser` binaries) so they never open user tabs or touch a live Rex session.
+Browser tests use [`internal/cdptest`](../internal/cdptest) to drive headless Chrome and skip if Chrome or Chromium is unavailable. Check for skips before claiming browser coverage. The workbench layout suite (`internal/live/ui_test.go`) checks facts rather than pixels (overflow, covered or clipped controls, minimum text size, interaction budgets, motion) in both themes at 480, 720, and 1440px; set `LAVAGNA_UI_SHOTS=<dir>` to also write PNG screenshots for manual review. `internal/page/tokens_test.go` checks theme contrast and copy without a browser. CLI tests set `BROWSER=true` and an isolated `HOME` (or stub `rex` / `terminal-browser` binaries) so they never open user tabs or touch a live Rex session.
 
 ## Documentation ownership
 

@@ -207,18 +207,15 @@ func TestDiffWorkbenchEndToEndInBrowser(t *testing.T) {
 	p := b.Open(srv.pageURL(), 1280, 820)
 	p.WaitFor(`document.querySelector('#app')?.dataset.state === 'ready'`)
 
-	// Verify Compass critical-path pill and Diff card rendered
-	p.WaitFor(`document.querySelector('#scope-pill')?.dataset.scope === 'critical'`)
+	// Verify the Overview warns about critical files and the diff card rendered
+	p.WaitFor(`document.querySelector('#compass')?.dataset.tone === 'warn'`)
 	p.WaitFor(`document.querySelector('.diff-card.is-critical') !== null`)
 
-	// Toggle Side-by-side and sidebar buttons; verify .diff-layout is never duplicated
-	p.MustEval(`(() => {
-		const splitBtn = [...document.querySelectorAll('.seg-toggle button')].find(b => b.textContent === 'Side-by-side');
-		splitBtn.click();
-	})()`, nil)
-	p.WaitFor(`document.querySelector('table.diff-table.split') !== null && document.querySelectorAll('.diff-layout').length === 1`)
+	// Toggle Side by side; verify the diff pane is never duplicated
+	p.MustEval(`document.querySelector('.diff-modes button[data-value="split"]').click()`, nil)
+	p.WaitFor(`document.querySelector('table.diff-table.split') !== null && document.querySelectorAll('.diff-scroll').length === 1`)
 
-	// Click old-side gutter on context line 1 in Side-by-side mode -> composer must open
+	// Click old-side gutter on context line 1 in Side by side mode -> composer must open
 	p.MustEval(`(() => {
 		const ctxLn = document.querySelector('table.diff-table.split td.ln.ctx');
 		if (!ctxLn) throw new Error('context line gutter not found');
@@ -227,11 +224,8 @@ func TestDiffWorkbenchEndToEndInBrowser(t *testing.T) {
 	p.WaitFor(`document.querySelector('.composer-box textarea') !== null`)
 
 	// Switch back to Unified and select a range (line 2 -> Shift+click line 3)
-	p.MustEval(`(() => {
-		const uniBtn = [...document.querySelectorAll('.seg-toggle button')].find(b => b.textContent === 'Unified');
-		uniBtn.click();
-	})()`, nil)
-	p.WaitFor(`document.querySelector('table.diff-table.unified') !== null && document.querySelectorAll('.diff-layout').length === 1`)
+	p.MustEval(`document.querySelector('.diff-modes button[data-value="unified"]').click()`, nil)
+	p.WaitFor(`document.querySelector('table.diff-table.unified') !== null && document.querySelectorAll('.diff-scroll').length === 1`)
 
 	p.MustEval(`(() => {
 		const cells = [...document.querySelectorAll('.dline.add td.ln.clickable')];
@@ -243,31 +237,23 @@ func TestDiffWorkbenchEndToEndInBrowser(t *testing.T) {
 	})()`, nil)
 	p.WaitFor(`document.querySelector('.composer-box textarea') !== null`)
 
-	// Select Critical Path tag, enter comment, and save
+	// Select the Risky tag, enter a comment, and save
 	p.MustEval(`(() => {
 		document.querySelector('.tag-chip[data-tag="critical-path"]').click();
 		const ta = document.querySelector('.composer-box textarea');
-		ta.value = 'Evita side-effect nel main';
+		ta.value = 'Avoid side effects in main';
 		ta.dispatchEvent(new Event('input', {bubbles: true}));
-		document.querySelector('.composer-box .primary-btn').click();
+		document.querySelector('.composer-box .add-note-btn').click();
 	})()`, nil)
 	p.WaitFor(`document.querySelector('.comment-card[data-tag="critical-path"]') !== null`)
 
 	// Triage inline finding F-1 as waive
-	p.MustEval(`(() => {
-		const btn = [...document.querySelectorAll('.finding-card .mini-pill')].find(b => b.textContent === 'Waive');
-		if (!btn) throw new Error('Waive button not found');
-		btn.click();
-	})()`, nil)
+	p.MustEval(`document.querySelector('.finding-card[data-finding="F-1"] .mini-pill[data-value="waive"]').click()`, nil)
 
-	// Open Compass drawer, verify auto-generated SVG impact map, and mark AC-1 pass
+	// Open the Details drawer, verify auto-generated SVG impact map, and mark AC-1 pass
 	p.MustEval(`document.querySelector('#compass-toggle').click()`, nil)
 	p.WaitFor(`!document.querySelector('#compass-drawer').hidden && document.querySelector('.compass-map-card svg') !== null`)
-	p.MustEval(`(() => {
-		const btn = [...document.querySelectorAll('.ac-row .mini-pill')].find(b => b.textContent === 'Pass');
-		if (!btn) throw new Error('Pass button not found');
-		btn.click();
-	})()`, nil)
+	p.MustEval(`document.querySelector('.ac-row[data-ac="AC-1"] .mini-pill[data-value="pass"]').click()`, nil)
 
 	// Submit via primary button
 	p.MustEval(`document.querySelector('#send-btn').click()`, nil)
@@ -314,9 +300,9 @@ func TestSpecAnnotationAndGrillingDecisionsInBrowser(t *testing.T) {
 		"  CLI[lavagna spec] -->|open| UI[Browser +]",
 		"```",
 		"",
-		"## Modello {id=\"model\"}",
+		"## Model {id=\"model\"}",
 		"- [oneshot] One-shot stateless {recommended} — Zero ledger",
-		"- [stateful] Multi-round ledger — Complesso",
+		"- [stateful] Multi-round ledger — Complex",
 	}, "\n")
 	doc := review.RenderMarkdown("doc-1", "docs/spec.md", md)
 	bundle := &review.Bundle{
@@ -346,7 +332,7 @@ func TestSpecAnnotationAndGrillingDecisionsInBrowser(t *testing.T) {
 	p.MustEval(`document.querySelector('.md-opt-btn[data-option="oneshot"]').click()`, nil)
 	p.WaitFor(`document.querySelector('.md-opt-btn[data-option="oneshot"].on') !== null`)
 
-	// Select text inside paragraph on line 3 and trigger mouseup -> floating popover -> Drift comment
+	// Select text inside paragraph on line 3 and trigger mouseup -> floating popover -> Off scope comment
 	p.MustEval(`(() => {
 		const para = document.querySelector('p.md-block[data-line-start="3"]');
 		const textNode = [...para.childNodes].find(n => n.nodeType === 3 && n.textContent.includes('persists state'));
@@ -360,16 +346,13 @@ func TestSpecAnnotationAndGrillingDecisionsInBrowser(t *testing.T) {
 		document.querySelector('#md-body').dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
 	})()`, nil)
 	p.WaitFor(`document.querySelector('#sel-popover') !== null`)
-	p.MustEval(`(() => {
-		const btn = [...document.querySelectorAll('#sel-popover button')].find(b => b.textContent === 'Drift');
-		btn.click();
-	})()`, nil)
+	p.MustEval(`document.querySelector('#sel-popover button[data-tag="drift"]').click()`, nil)
 	p.WaitFor(`document.querySelector('.composer-box textarea') !== null`)
 	p.MustEval(`(() => {
 		const ta = document.querySelector('.composer-box textarea');
-		ta.value = 'Resta stateless one-shot';
+		ta.value = 'Stay stateless and one-shot';
 		ta.dispatchEvent(new Event('input', {bubbles: true}));
-		document.querySelector('.composer-box .primary-btn').click();
+		document.querySelector('.composer-box .add-note-btn').click();
 	})()`, nil)
 	p.WaitFor(`document.querySelector('.comment-card[data-tag="drift"]') !== null`)
 
@@ -449,15 +432,15 @@ func TestVisualCanvasPinCropAndVariantPickInBrowser(t *testing.T) {
 	// Enter comment and save pin (uploads PNG crop to /crop)
 	p.MustEval(`(() => {
 		const ta = document.querySelector('.vis-composer-slot textarea');
-		ta.value = 'Allinea il pulsante';
+		ta.value = 'Align the button';
 		ta.dispatchEvent(new Event('input', {bubbles: true}));
-		document.querySelector('.vis-composer-slot .primary-btn').click();
+		document.querySelector('.vis-composer-slot .add-note-btn').click();
 	})()`, nil)
 	p.WaitFor(`document.querySelector('.pin-dot:not(.draft)') !== null`)
 
 	// Pick variant after.png
 	p.MustEval(`(() => {
-		const btn = document.querySelector('.vis-card[data-visual="after.png"] .filter-pill');
+		const btn = document.querySelector('.vis-card[data-visual="after.png"] .pick-btn');
 		btn.click();
 	})()`, nil)
 	p.WaitFor(`document.querySelector('.vis-card.picked[data-visual="after.png"]') !== null`)
@@ -472,7 +455,7 @@ func TestVisualCanvasPinCropAndVariantPickInBrowser(t *testing.T) {
 		if r.Pick != "after.png" {
 			t.Fatalf("pick=%q, want after.png", r.Pick)
 		}
-		if len(r.Visual) != 1 || r.Visual[0].Target != "before.png" || r.Visual[0].Comment != "Allinea il pulsante" {
+		if len(r.Visual) != 1 || r.Visual[0].Target != "before.png" || r.Visual[0].Comment != "Align the button" {
 			t.Fatalf("unexpected visual pins: %+v", r.Visual)
 		}
 		cropPath := r.Visual[0].Crop
@@ -549,5 +532,3 @@ func TestHTMLVisualFrameIsolationInBrowser(t *testing.T) {
 		t.Fatalf("iframe isolation probe failed: %+v", probe)
 	}
 }
-
-

@@ -4,9 +4,9 @@ Lavagna is an opt-in, one-shot browser workbench that loads real repository arti
 
 | Term | Meaning |
 | --- | --- |
-| **Workbench** | The single-page browser UI (Light/Dark) presenting Diff, Spec, and Visual tabs for one invocation. |
+| **Workbench** | The single-page browser UI (Light/Dark) presenting Changes (Git diff), Document (Markdown spec), and Visuals tabs for one invocation. |
 | **One-shot run** | One `lavagna review`, `lavagna spec`, or `lavagna view` invocation: serves artifacts on loopback, waits for submit, cancel, or `--within` timeout, writes one JSON line to `stdout`, and exits cleanly. |
-| **Compass** | The Direction & Critical-Path Guard bar combining repo-level direction, invariants, blast radius, and touched critical-path signals. |
+| **Compass** | The Direction & Critical-Path Guard combining repo-level direction, invariants, blast radius, and touched critical-path signals. The UI labels it **Overview** (one sentence) with a **Details** drawer. |
 | **Project config** | Optional `.lavagna.json` at repository root declaring `direction`, `invariants`, `critical_paths` globs, and `avoid` guardrails. |
 | **Blast radius** | Churn grouped by top-level module/area showing file counts, `+`/`-` lines, and critical-path touches. |
 | **Finding** | A structured review issue loaded from `--findings` JSON (`{goal, acs, findings, consider, smell, rule_proposals}` or a JSON findings array) and anchored inline to its file and line. |

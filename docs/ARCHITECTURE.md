@@ -19,7 +19,7 @@ Lavagna is a zero-dependency Go CLI that serves an ephemeral, loopback-only revi
 
 1. `review.Load` inspects positional targets, flags, Git state, optional `.lavagna.json`, and optional `--findings` JSON directly from disk without LLM authoring.
 2. `live.Run` binds `127.0.0.1:0` with a random 64-hex capability path (`/s/<cap>/`) and a random per-run `Lavagna-Token`, prints the URL to `stderr`, and opens the page via `$BROWSER`, Rex (`internal/rex`, emitting OSC 7501 `blocked` status on the split block), or macOS `open`.
-3. The workbench fetches `/s/<cap>/data`, renders Diff, Spec, and/or Visual tabs, optionally uploads pin-crop PNGs to `/s/<cap>/crop` (stored in a `0700` temporary directory), and posts the decision batch to `/s/<cap>/submit` (or `/s/<cap>/cancel`).
+3. The workbench fetches `/s/<cap>/data`, renders Changes, Document, and/or Visuals tabs, optionally uploads pin-crop PNGs to `/s/<cap>/crop` (stored in a `0700` temporary directory), and posts the decision batch to `/s/<cap>/submit` (or `/s/<cap>/cancel`).
 4. `live.Run` writes exactly one compact JSON line to `stdout`, closes any Rex split block it opened, shuts down the HTTP server, and exits. Cancelled or timed-out runs delete any temporary crop directory before exiting.
 
 ## Isolation boundaries

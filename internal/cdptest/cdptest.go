@@ -2,6 +2,7 @@ package cdptest
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -380,4 +381,114 @@ func (p *Page) WaitFor(expr string) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+}
+
+// Navigate loads url in the page; pair it with EmulateMedia to start a page
+// under emulated media features.
+func (p *Page) Navigate(url string) {
+	p.t.Helper()
+	p.b.must(nil, p.session, "Page.navigate", map[string]any{"url": url})
+}
+
+// EmulateMedia overrides CSS media features such as prefers-color-scheme or
+// prefers-reduced-motion for this page. It applies to later loads and to the
+// current document.
+func (p *Page) EmulateMedia(features map[string]string) {
+	p.t.Helper()
+	list := make([]map[string]string, 0, len(features))
+	for name, value := range features {
+		list = append(list, map[string]string{"name": name, "value": value})
+	}
+	p.b.must(nil, p.session, "Emulation.setEmulatedMedia", map[string]any{"features": list})
+}
+
+// Screenshot writes a PNG of the current viewport to path.
+func (p *Page) Screenshot(path string) {
+	p.t.Helper()
+	var shot struct {
+		Data string `json:"data"`
+	}
+	p.b.must(&shot, p.session, "Page.captureScreenshot", map[string]any{"format": "png"})
+	raw, err := base64.StdEncoding.DecodeString(shot.Data)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// MouseMove moves the real pointer to (x, y) in CSS pixels, so :hover styles
+// and pointer listeners respond as they would for a user.
+func (p *Page) MouseMove(x, y float64) {
+	p.t.Helper()
+	p.b.must(nil, p.session, "Input.dispatchMouseEvent", map[string]any{"type": "mouseMoved", "x": x, "y": y})
+}
+
+// Click presses and releases the left mouse button at (x, y) in CSS pixels.
+// Modifiers follow CDP: 8 is Shift.
+func (p *Page) Click(x, y float64, modifiers int) {
+	p.t.Helper()
+	p.MouseMove(x, y)
+	for _, kind := range []string{"mousePressed", "mouseReleased"} {
+		p.b.must(nil, p.session, "Input.dispatchMouseEvent", map[string]any{
+			"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1, "modifiers": modifiers,
+		})
+	}
+}
+
+// ClickSelector clicks the centre of the visible part of the first element
+// matching selector with a real mouse event and fails if it is missing or
+// off-screen.
+func (p *Page) ClickSelector(selector string, modifiers int) {
+	p.t.Helper()
+	var box struct {
+		X, Y float64
+		OK   bool
+	}
+	p.MustEval(fmt.Sprintf(`(() => {
+		const el = document.querySelector(%q);
+		if (!el) return {OK: false};
+		el.scrollIntoView({block: "nearest", inline: "nearest"});
+		const r = el.getBoundingClientRect();
+		const left = Math.max(r.left, 0), right = Math.min(r.right, innerWidth);
+		const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, innerHeight);
+		return {X: (left + right) / 2, Y: (top + bottom) / 2, OK: right > left && bottom > top};
+	})()`, selector), &box)
+	if !box.OK {
+		p.t.Fatalf("no visible element for %s", selector)
+	}
+	p.Click(box.X, box.Y, modifiers)
+}
+
+// Press dispatches a real key press. key is a DOM key value such as "Enter",
+// "Escape", or "j"; modifiers follow CDP (2 is Ctrl, 4 is Meta, 8 is Shift).
+func (p *Page) Press(key string, modifiers int) {
+	p.t.Helper()
+	params := map[string]any{"type": "keyDown", "key": key, "modifiers": modifiers}
+	switch key {
+	case "Enter":
+		params["code"] = "Enter"
+		params["windowsVirtualKeyCode"] = 13
+		if modifiers == 0 {
+			params["text"] = "\r" // activates a focused button like a real key press
+		}
+	case "Escape":
+		params["code"] = "Escape"
+		params["windowsVirtualKeyCode"] = 27
+	default:
+		if len(key) == 1 && modifiers&^8 == 0 {
+			params["text"] = key
+		}
+	}
+	p.b.must(nil, p.session, "Input.dispatchKeyEvent", params)
+	params["type"] = "keyUp"
+	delete(params, "text")
+	p.b.must(nil, p.session, "Input.dispatchKeyEvent", params)
+}
+
+// Type inserts text at the focused element as if typed by the user.
+func (p *Page) Type(text string) {
+	p.t.Helper()
+	p.b.must(nil, p.session, "Input.insertText", map[string]any{"text": text})
 }

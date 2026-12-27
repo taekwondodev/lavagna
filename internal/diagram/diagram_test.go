@@ -1,6 +1,8 @@
 package diagram
 
 import (
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -156,6 +158,41 @@ func TestLabelsWrapToMeasuredWidth(t *testing.T) {
 	for _, l := range lines {
 		if w := f.Width(l, nameStyle.size, nameStyle.weight); w > 125 {
 			t.Fatalf("line %q width %.1f exceeds target 120", l, w)
+		}
+	}
+}
+
+// The workbench keeps every label at 12px or larger, including diagram text,
+// legends, group titles, and badges, and the legend is English.
+func TestDiagramTextIsReadableAndEnglish(t *testing.T) {
+	f := testFont(t)
+	sources := []string{
+		"flowchart LR\n  A[Start +] -->|go| B(Risk ?2)\n  subgraph G [Group !1]\n    B --> C[Done]\n  end\n",
+		"sequenceDiagram\n  participant U as User\n  participant S as Server !\n  U->>S: POST /submit ?1\n  Note over S: Validate +1\n  S-->>U: 200 OK\n",
+	}
+	size := regexp.MustCompile(`font-size="([0-9.]+)"`)
+	for _, src := range sources {
+		d, errs := Parse("mermaid", "", 1, body(src))
+		if errs != nil {
+			t.Fatalf("parse %q: %v", src, errs)
+		}
+		svg := d.SVG(f)
+		matches := size.FindAllStringSubmatch(svg, -1)
+		if len(matches) == 0 {
+			t.Fatalf("no text in SVG:\n%s", svg)
+		}
+		for _, m := range matches {
+			if v, _ := strconv.ParseFloat(m[1], 64); v < 12 {
+				t.Errorf("font-size %s below 12px in %q", m[1], src)
+			}
+		}
+		for _, word := range []string{"novità", "rischio", "critico"} {
+			if strings.Contains(svg, word) {
+				t.Errorf("legend still contains %q", word)
+			}
+		}
+		if !strings.Contains(svg, ">critical</text>") {
+			t.Errorf("legend missing English label 'critical':\n%s", svg)
 		}
 	}
 }
