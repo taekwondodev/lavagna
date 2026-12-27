@@ -684,6 +684,7 @@ kbd {
   border-radius: var(--radius);
   overflow: clip;
 }
+.diff-card[hidden] { display: none; }
 .diff-card.is-critical {
   border-color: var(--warn-line);
   box-shadow: inset 3px 0 0 var(--warn-line);
@@ -741,6 +742,20 @@ kbd {
 
 .diff-table-wrap { overflow-x: auto; container-type: inline-size; }
 
+/* Chunked diff tables let the browser skip layout and paint for off-screen rows
+   while keeping native Cmd+F, sticky file headers, and inline scroll widths intact. */
+.diff-chunks {
+  min-width: 100%;
+  width: max-content;
+}
+.diff-chunks.split-chunks { width: 100%; }
+.diff-chunk {
+  width: 100%;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 1680px;
+}
+.diff-chunk.has-inline { content-visibility: visible; }
+
 .diff-table {
   width: 100%;
   border-collapse: collapse;
@@ -768,8 +783,9 @@ kbd {
 .dline.selected td.ln, td.ln.selected { background: var(--accent); color: var(--on-accent); }
 
 .ln {
-  width: 48px;
-  min-width: 48px;
+  width: var(--ln-w, 48px);
+  min-width: var(--ln-w, 48px);
+  max-width: var(--ln-w, 48px);
   padding: 0 8px 0 22px !important;
   text-align: right;
   color: var(--muted);

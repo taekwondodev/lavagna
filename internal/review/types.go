@@ -160,7 +160,7 @@ type DiffLine struct {
 	OldLine int    `json:"oldLine,omitempty"`
 	NewLine int    `json:"newLine,omitempty"`
 	HTML    string `json:"html"`
-	Text    string `json:"text,omitempty"`
+	Text    string `json:"-"`
 }
 
 // DocView represents one rendered Markdown spec, ADR, or document.

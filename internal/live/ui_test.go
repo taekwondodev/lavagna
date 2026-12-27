@@ -474,7 +474,12 @@ func TestFindingsCriteriaAndCriticalFilesStayWithinBudget(t *testing.T) {
 	u.click("#next-critical-btn")
 	p.WaitFor(`document.querySelector('.file-item.active .critical-tag') !== null`)
 
-	// Inline finding: 1 click.
+	// Inline finding: 1 click; untoggling clears any typed note in both diff and drawer.
+	u.click(`.diff-scroll .finding-card[data-finding="F-1"] .mini-pill[data-value="waive"]`)
+	u.click(`.diff-scroll .finding-card[data-finding="F-1"] .finding-note`)
+	p.Type("Temporary note")
+	u.click(`.diff-scroll .finding-card[data-finding="F-1"] .mini-pill[data-value="waive"]`)
+	p.WaitFor(`document.querySelector('.diff-scroll .finding-card[data-finding="F-1"] .finding-note').value === ''`)
 	u.click(`.diff-scroll .finding-card[data-finding="F-1"] .mini-pill[data-value="waive"]`)
 	// Acceptance criterion: Details + Pass = 2 clicks.
 	u.click("#compass-toggle")
@@ -784,5 +789,150 @@ func TestNarrowNoteAndEmptyFilter(t *testing.T) {
 	u.click("#send-btn")
 	if r := u.result().result; r.Note != "Looks fine overall" {
 		t.Fatalf("note = %q", r.Note)
+	}
+}
+
+// largeFileDiffBundle creates a multi-thousand-line file alongside a second
+// file so chunked rendering and surgical DOM updates are exercised at scale.
+func largeFileDiffBundle() *review.Bundle {
+	var b strings.Builder
+	fmt.Fprintf(&b, "diff --git a/big.go b/big.go\n--- a/big.go\n+++ b/big.go\n@@ -1,600 +1,1800 @@\n")
+	for i := 1; i <= 600; i++ {
+		fmt.Fprintf(&b, " func line%d() int { return %d }\n", i, i)
+	}
+	for i := 601; i <= 1800; i++ {
+		if i == 1200 {
+			fmt.Fprintf(&b, "+var wide = %q\n", strings.Repeat("segment_", 30))
+			continue
+		}
+		fmt.Fprintf(&b, "+func added%d() int { return %d }\n", i, i)
+	}
+	fmt.Fprintf(&b, "diff --git a/small.go b/small.go\n--- a/small.go\n+++ b/small.go\n@@ -1,3 +1,4 @@\n package small\n-func old() {}\n+func fresh() {}\n+func extra() {}\n")
+	files := review.ParseUnifiedDiff(b.String())
+	diff := &review.DiffView{Range: "main..large", Files: files}
+	return &review.Bundle{
+		Payload: review.Payload{
+			Title:   "large-diff",
+			Repo:    "demo",
+			Branch:  "feat/perf",
+			Range:   "main..large",
+			Compass: review.BuildCompass("", "Optimize large diffs", files, nil),
+			Diff:    diff,
+		},
+		Frames: map[string]*review.FrameBundle{},
+		Assets: map[string]review.VisualAsset{},
+	}
+}
+
+func TestLargeDiffChunkingAndSurgicalUpdates(t *testing.T) {
+	u := openUI(t, largeFileDiffBundle(), uiOptions{width: 1280, height: 820})
+	p := u.p
+
+	// /data payload omits unused DiffLine.Text.
+	var hasTextField bool
+	p.MustEval(`fetch("data", {credentials: "same-origin"}).then((r) => r.json()).then((d) => "text" in d.payload.diff.files[0].hunks[0].lines[0])`, &hasTextField)
+	if hasTextField {
+		t.Fatal("expected /data diff lines to omit unused text field")
+	}
+
+	// Large file is split into multiple content-visibility:auto chunks.
+	var chunkInfo struct {
+		Count int
+		CV    string
+	}
+	p.MustEval(`(() => {
+		const chunks = document.querySelectorAll('.diff-card[data-file="big.go"] .diff-chunk');
+		return {Count: chunks.length, CV: chunks[0] ? getComputedStyle(chunks[0]).contentVisibility : ''};
+	})()`, &chunkInfo)
+	if chunkInfo.Count < 10 {
+		t.Fatalf("expected large file to be chunked, got %d chunks", chunkInfo.Count)
+	}
+	if chunkInfo.CV != "auto" {
+		t.Fatalf("chunk content-visibility = %q, want auto", chunkInfo.CV)
+	}
+
+	// Record DOM identity of both file tables so any full diff teardown is caught.
+	p.MustEval(`(() => {
+		window.__bigTable = document.querySelector('.diff-card[data-file="big.go"] .diff-table');
+		window.__smallTable = document.querySelector('.diff-card[data-file="small.go"] .diff-table');
+	})()`, nil)
+	assertTablesPreserved := func(step string, checkBig bool) {
+		t.Helper()
+		var ok bool
+		p.MustEval(fmt.Sprintf(`window.__smallTable.isConnected && document.querySelector('.diff-card[data-file="small.go"] .diff-table') === window.__smallTable && (!%v || (window.__bigTable.isConnected && document.querySelector('.diff-card[data-file="big.go"] .diff-table') === window.__bigTable))`, checkBig), &ok)
+		if !ok {
+			t.Fatalf("%s rebuilt existing diff table DOM instead of updating surgically", step)
+		}
+	}
+
+	// Scroll deep into the large file and verify sticky header + layout hold.
+	u.click(`.diff-card[data-file="big.go"] .dline[data-side="new"][data-line="1200"] td.code-cell`)
+	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
+	assertTablesPreserved("open composer deep in large file", true)
+	u.assertLayout("large file scrolled to line 1200 with composer")
+
+	// Shift+click extends range, tag chip switches and keeps textarea focus without rebuilding tables.
+	p.ClickSelector(`.diff-card[data-file="big.go"] .dline[data-side="new"][data-line="1202"] td.code-cell`, 8)
+	p.WaitFor(`document.querySelector('.composer-head strong')?.textContent.startsWith('Note on lines 1200–1202')`)
+	u.click(`.composer-box .tag-chip[data-tag="drift"]`)
+	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
+	assertTablesPreserved("range select and tag switch", true)
+
+	p.Type("Deep chunk note")
+	u.click(".add-note-btn")
+	p.WaitFor(`document.querySelector('.comment-card .comment-body')?.textContent === 'Deep chunk note'`)
+	assertTablesPreserved("save note", true)
+
+	// Removing a note and restoring it with Undo preserves tables.
+	u.click(".comment-card .comment-del")
+	p.WaitFor(`document.querySelector('.comment-card') === null`)
+	assertTablesPreserved("remove note", true)
+	u.click("#toast-action")
+	p.WaitFor(`document.querySelector('.comment-card .comment-body')?.textContent === 'Deep chunk note'`)
+	assertTablesPreserved("undo removed note", true)
+
+	// Esc discarding a draft preserves tables too.
+	u.click(`.diff-card[data-file="big.go"] .dline[data-side="new"][data-line="1205"] td.code-cell`)
+	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
+	p.Type("Temp draft")
+	p.Press("Escape", 0)
+	p.WaitFor(`document.querySelector('.composer-box') === null`)
+	assertTablesPreserved("discard draft with Esc", true)
+
+	// Keyboard nav, sidebar toggle, filter, and single-file collapse preserve untouched tables.
+	p.Press("f", 0)
+	p.Press("f", 0)
+	assertTablesPreserved("toggle sidebar", true)
+
+	p.Press("j", 0)
+	p.Press("k", 0)
+	assertTablesPreserved("j/k navigation", true)
+
+	u.click(`.diff-card[data-file="big.go"] .diff-card-head button`)
+	p.WaitFor(`document.querySelector('.diff-card[data-file="big.go"] .diff-table') === null`)
+	assertTablesPreserved("collapse big.go leaves small.go intact", false)
+	u.click(`.diff-card[data-file="big.go"] .diff-card-head button`)
+	p.WaitFor(`document.querySelector('.diff-card[data-file="big.go"] .diff-table') !== null`)
+	assertTablesPreserved("expand big.go leaves small.go intact", false)
+
+	// Re-anchor big table sentinel and verify filtering preserves tables.
+	p.MustEval(`window.__bigTable = document.querySelector('.diff-card[data-file="big.go"] .diff-table')`, nil)
+	p.Press("/", 0)
+	p.Type("small")
+	p.WaitFor(`document.querySelector('.diff-card[data-file="big.go"]').hidden === true`)
+	assertTablesPreserved("filter files", true)
+	p.MustEval(`(() => { const i = document.querySelector('#file-filter-input'); i.value = ''; i.dispatchEvent(new Event('input', {bubbles: true})); i.blur(); })()`, nil)
+	p.WaitFor(`document.querySelector('.diff-card[data-file="big.go"]').hidden === false`)
+	assertTablesPreserved("clear filter", true)
+
+	// Switch to Split mode and verify deep line still renders and comments cleanly.
+	p.Press("s", 0)
+	p.WaitFor(`document.querySelector('.diff-card[data-file="big.go"] .diff-table.split') !== null`)
+	p.WaitFor(`document.querySelector('.comment-card .comment-body')?.textContent === 'Deep chunk note'`)
+
+	u.click("#send-btn")
+	r := u.result().result
+	if len(r.Diff) != 1 || r.Diff[0].Path != "big.go" || r.Diff[0].Lines != "1200-1202" || r.Diff[0].Tag != "drift" || r.Diff[0].Comment != "Deep chunk note" {
+		t.Fatalf("unexpected submitted diff note: %+v", r.Diff)
 	}
 }

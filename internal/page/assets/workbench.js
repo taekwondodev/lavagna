@@ -140,6 +140,14 @@
     else hideToast();
   }
 
+  function escHTML(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
   function el(tag, attrs = {}, children = []) {
     const node = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
@@ -472,14 +480,14 @@
         title: tip,
         text: lbl,
         onclick: () => {
-          if (dec.decision === val) {
+          const latest = state.findingDecisions[f.id] || { decision: "", note: "" };
+          if (latest.decision === val) {
             delete state.findingDecisions[f.id];
           } else {
-            state.findingDecisions[f.id] = { decision: val, note: dec.note || "" };
+            state.findingDecisions[f.id] = { decision: val, note: latest.note || "" };
             if (val === "fix") autoSuggestChanges();
           }
-          renderCompassDrawer();
-          if (state.activeTab === "diff") renderDiffContent();
+          syncFindingDecisionUI(f.id);
           updateFooter();
         },
       }));
@@ -494,6 +502,7 @@
         const cur = state.findingDecisions[f.id] || { decision: "fix", note: "" };
         cur.note = e.target.value;
         state.findingDecisions[f.id] = cur;
+        syncFindingNoteUI(f.id, cur.note, e.target);
         updateFooter();
       },
     }));
@@ -501,10 +510,31 @@
     return card;
   }
 
+  function syncFindingDecisionUI(id) {
+    const dec = state.findingDecisions[id] || { decision: "", note: "" };
+    document.querySelectorAll('.finding-card[data-finding="' + CSS.escape(id) + '"]').forEach((card) => {
+      card.querySelectorAll(".finding-actions .mini-pill").forEach((btn) => {
+        const on = btn.dataset.value === dec.decision;
+        btn.classList.toggle("on", on);
+        btn.setAttribute("aria-pressed", String(on));
+      });
+    });
+    syncFindingNoteUI(id, dec.note || "", null);
+  }
+
+  function syncFindingNoteUI(id, note, source) {
+    document.querySelectorAll('.finding-card[data-finding="' + CSS.escape(id) + '"] .finding-note').forEach((inp) => {
+      if (inp !== source && inp.value !== note) inp.value = note;
+    });
+  }
+
   // ---------- Workspace ----------
+
+  let diffView = null;
 
   function renderWorkspace() {
     hideSelectionPopover();
+    diffView = null;
     const ws = $("workspace");
     ws.innerHTML = "";
     if (state.activeTab === "diff" && state.payload.diff) {
@@ -522,9 +552,14 @@
 
   // Re-render the current view without losing the reader's scroll position.
   function refreshView() {
-    if (state.activeTab === "diff" && $("diff-scroll")) {
+    if (state.activeTab === "diff" && diffView) {
+      syncDiffAnnotations();
+      if (state.fileFacet === "commented") syncDiffFilter();
       renderFileTree();
-      renderDiffContent();
+      if (state.composer) {
+        const rec = diffView.cards.get(state.composer.path);
+        if (rec) focusComposer(rec.body);
+      }
     } else {
       const scroller = document.querySelector("#doc-scroll, #vis-stage");
       const top = scroller ? scroller.scrollTop : 0;
@@ -537,12 +572,29 @@
     updateFooter();
   }
 
+  function setSidebarOpen(open) {
+    state.sidebarOpen = open;
+    if (state.activeTab === "diff" && diffView) {
+      const sb = $("diff-sidebar");
+      if (sb) sb.classList.toggle("collapsed", !open);
+      const btn = diffView.sideToggleBtn;
+      if (btn) {
+        btn.title = (open ? "Hide " : "Show ") + "files (f)";
+        const label = btn.firstChild;
+        if (label && label.nodeType === 3) label.nodeValue = (open ? "Hide " : "Show ") + "files";
+      }
+      updateHint();
+      return;
+    }
+    renderWorkspace();
+  }
+
   function sideToggle(label) {
     return el("button", {
       type: "button",
       class: "ghost-btn compact",
       title: (state.sidebarOpen ? "Hide " : "Show ") + label + " (f)",
-      onclick: () => { state.sidebarOpen = !state.sidebarOpen; renderWorkspace(); },
+      onclick: () => setSidebarOpen(!state.sidebarOpen),
     }, [(state.sidebarOpen ? "Hide " : "Show ") + label, kbd("f")]);
   }
 
@@ -1350,6 +1402,8 @@
 
   // ---------- Changes (diff) ----------
 
+  const DIFF_CHUNK_ROWS = 80;
+
   function filteredFiles() {
     const files = state.payload.diff?.files || [];
     const q = state.fileFilter.trim().toLowerCase();
@@ -1377,7 +1431,7 @@
       oninput: (e) => {
         state.fileFilter = e.target.value;
         renderFileTree();
-        renderDiffContent();
+        syncDiffFilter();
       },
     });
 
@@ -1395,17 +1449,22 @@
     layout.appendChild(sidebar);
 
     const main = el("div", { class: "main-pane" });
-    const allCollapsed = state.collapsedFiles.size === files.length && files.length > 0;
+    const sideToggleBtn = sideToggle("files");
+    const diffModeSeg = segButtons(state.diffMode, [
+      ["unified", "Unified", "Old and new lines in one column (s)"],
+      ["split", "Side by side", "Old version left, new version right (s)"],
+    ], (id) => setDiffMode(id), "diff-modes");
+    const collapseAllBtn = files.length > 0 ? el("button", {
+      type: "button",
+      class: "ghost-btn compact",
+      text: state.collapsedFiles.size === files.length ? "Expand all" : "Collapse all",
+      onclick: toggleCollapseAll,
+    }) : null;
+
     main.appendChild(el("div", { class: "pane-toolbar" }, [
       el("div", { class: "toolbar-left" }, [
-        sideToggle("files"),
-        el("div", { class: "toolbar-left view-toggle" }, [
-          segButtons(state.diffMode, [
-            ["unified", "Unified", "Old and new lines in one column (s)"],
-            ["split", "Side by side", "Old version left, new version right (s)"],
-          ], (id) => { state.diffMode = id; renderWorkspace(); }, "diff-modes"),
-          kbd("s"),
-        ]),
+        sideToggleBtn,
+        el("div", { class: "toolbar-left view-toggle" }, [diffModeSeg, kbd("s")]),
       ]),
       el("div", { class: "toolbar-right" }, [
         critCount > 0 && el("button", {
@@ -1415,24 +1474,66 @@
           title: "Jump to the next file in a critical area (n)",
           onclick: () => jumpNext((f) => f.critical, false),
         }, ["Next critical file", kbd("n")]),
-        files.length > 0 && el("button", {
-          type: "button",
-          class: "ghost-btn compact",
-          text: allCollapsed ? "Expand all" : "Collapse all",
-          onclick: () => {
-            if (allCollapsed) state.collapsedFiles.clear();
-            else files.forEach((f) => state.collapsedFiles.add(f.path));
-            renderWorkspace();
-          },
-        }),
+        collapseAllBtn,
       ]),
     ]));
-    main.appendChild(el("div", { class: "diff-scroll", id: "diff-scroll" }));
+    const scroll = el("div", { class: "diff-scroll", id: "diff-scroll" });
+    main.appendChild(scroll);
     layout.appendChild(main);
 
     ws.appendChild(layout);
+
+    const findingsByPath = {};
+    for (const f of state.payload.findings || []) {
+      if (!f.path) continue;
+      const clean = f.path.replace(/^\.\//, "");
+      (findingsByPath[clean] ||= []).push(f);
+    }
+
+    diffView = {
+      scroll,
+      cards: new Map(),
+      sidebarItems: new Map(),
+      annotatedPaths: new Set(),
+      findingsByPath,
+      sideToggleBtn,
+      collapseAllBtn,
+      diffModeSeg,
+      pills,
+      emptyNode: null,
+    };
+
+    // One delegated click handler for all diff lines instead of per-cell closures.
+    scroll.addEventListener("click", (e) => {
+      const td = e.target.closest("td.ln.clickable, td.code-cell.clickable");
+      if (!td || !scroll.contains(td)) return;
+      if (td.classList.contains("code-cell")) {
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed) return;
+      }
+      const card = td.closest(".diff-card");
+      if (!card) return;
+      const path = card.dataset.file;
+      const tr = td.parentElement;
+      const side = td.dataset.side || tr?.dataset.side;
+      const lineNum = Number(td.dataset.line || tr?.dataset.line || 0);
+      if (path && side && lineNum) onLineClick(e, path, side, lineNum);
+    });
+
+    const frag = document.createDocumentFragment();
+    files.forEach((file) => {
+      const rec = createDiffCard(file);
+      diffView.cards.set(file.path, rec);
+      frag.appendChild(rec.card);
+    });
+    scroll.appendChild(frag);
+
     renderFileTree();
-    renderDiffContent();
+    syncDiffFilter();
+    if (state.composer) {
+      const rec = diffView.cards.get(state.composer.path);
+      if (rec) focusComposer(rec.body);
+    }
   }
 
   function facetBtn(id, label) {
@@ -1445,37 +1546,266 @@
       onclick: () => {
         state.fileFacet = id;
         state.activeFileIdx = 0;
-        renderWorkspace();
+        if (diffView) {
+          diffView.pills.querySelectorAll(".mini-pill").forEach((b) => {
+            const on = b.dataset.facet === id;
+            b.classList.toggle("on", on);
+            b.setAttribute("aria-pressed", String(on));
+          });
+          renderFileTree();
+          syncDiffFilter();
+        } else {
+          renderWorkspace();
+        }
       },
     });
+  }
+
+  function setDiffMode(mode) {
+    if (state.diffMode === mode) return;
+    state.diffMode = mode;
+    if (!diffView) { renderWorkspace(); return; }
+    diffView.diffModeSeg.querySelectorAll("button").forEach((b) => {
+      const on = b.dataset.value === mode;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    const prevTop = diffView.scroll.scrollTop;
+    diffView.cards.forEach((rec) => {
+      if (rec.rendered) {
+        rec.rendered = false;
+        rec.body.innerHTML = "";
+        if (!rec.card.hidden && !state.collapsedFiles.has(rec.file.path)) {
+          mountCardBody(rec);
+        }
+      }
+    });
+    diffView.scroll.scrollTop = prevTop;
+    if (state.composer) {
+      const rec = diffView.cards.get(state.composer.path);
+      if (rec) focusComposer(rec.body);
+    }
+  }
+
+  function updateCollapseAllBtn() {
+    if (!diffView || !diffView.collapseAllBtn) return;
+    const files = state.payload.diff?.files || [];
+    const allCollapsed = files.length > 0 && state.collapsedFiles.size === files.length;
+    diffView.collapseAllBtn.textContent = allCollapsed ? "Expand all" : "Collapse all";
+  }
+
+  function toggleCollapseAll() {
+    const files = state.payload.diff?.files || [];
+    const allCollapsed = files.length > 0 && state.collapsedFiles.size === files.length;
+    if (allCollapsed) state.collapsedFiles.clear();
+    else files.forEach((f) => state.collapsedFiles.add(f.path));
+    if (!diffView) { renderWorkspace(); return; }
+    diffView.cards.forEach((rec) => {
+      const collapsed = state.collapsedFiles.has(rec.file.path);
+      applyCardCollapsed(rec, collapsed);
+    });
+    updateCollapseAllBtn();
+  }
+
+  function setCardCollapsed(path, collapsed) {
+    if (collapsed) state.collapsedFiles.add(path);
+    else state.collapsedFiles.delete(path);
+    if (!diffView) { renderDiffContent(); return; }
+    const rec = diffView.cards.get(path);
+    if (rec) applyCardCollapsed(rec, collapsed);
+    updateCollapseAllBtn();
+  }
+
+  function applyCardCollapsed(rec, collapsed) {
+    rec.collapseBtn.setAttribute("aria-expanded", String(!collapsed));
+    rec.collapseBtn.textContent = collapsed ? "Expand" : "Collapse";
+    if (collapsed) {
+      if (rec.rendered) {
+        rec.body.innerHTML = "";
+        rec.rendered = false;
+        rec.rowIndex = null;
+      }
+      rec.body.hidden = true;
+    } else {
+      rec.body.hidden = false;
+      if (!rec.card.hidden && (!rec.rendered || rec.renderedMode !== state.diffMode)) {
+        mountCardBody(rec);
+      }
+    }
+  }
+
+  function createDiffCard(file) {
+    const collapsed = state.collapsedFiles.has(file.path);
+    const card = el("article", {
+      class: "diff-card" + (file.critical ? " is-critical" : ""),
+      dataset: { file: file.path },
+    });
+
+    const titleChildren = [
+      el("span", { class: "st-badge st-" + file.status, title: STATUS_LABEL[file.status] || file.status, text: file.status }),
+      el("span", {
+        class: "diff-card-path",
+        text: file.oldPath ? file.oldPath + " → " + file.path : file.path,
+        title: file.path,
+      }),
+    ];
+    (file.riskTags || []).forEach((t) => {
+      titleChildren.push(el("span", { class: "risk-pill", text: RISK_LABEL[t] || t }));
+    });
+
+    const collapseBtn = el("button", {
+      type: "button",
+      class: "ghost-btn compact",
+      "aria-expanded": String(!collapsed),
+      text: collapsed ? "Expand" : "Collapse",
+      onclick: () => setCardCollapsed(file.path, !state.collapsedFiles.has(file.path)),
+    });
+
+    card.appendChild(el("div", { class: "diff-card-head" }, [
+      el("div", { class: "diff-card-title" }, titleChildren),
+      el("div", { class: "diff-stats" }, [
+        file.adds > 0 && el("span", { class: "stat-add", title: plural(file.adds, "line added", "lines added"), text: "+" + file.adds }),
+        file.dels > 0 && el("span", { class: "stat-del", title: plural(file.dels, "line removed", "lines removed"), text: "−" + file.dels }),
+        collapseBtn,
+      ]),
+    ]));
+
+    const body = el("div", { class: "diff-card-body" });
+    body.hidden = collapsed;
+    card.appendChild(body);
+    return { file, card, body, collapseBtn, rendered: false, renderedMode: "", rowIndex: null };
+  }
+
+  function maxFileLine(file) {
+    let max = 0;
+    for (const h of file.hunks || []) {
+      for (const l of h.lines || []) {
+        if (l.oldLine > max) max = l.oldLine;
+        if (l.newLine > max) max = l.newLine;
+      }
+    }
+    return max;
+  }
+
+  function mountCardBody(rec) {
+    const file = rec.file;
+    rec.body.innerHTML = "";
+    rec.rendered = true;
+    rec.renderedMode = state.diffMode;
+    rec.rowIndex = null;
+
+    if (file.binary) {
+      rec.body.appendChild(el("div", { class: "empty-state inline" }, [
+        el("strong", { text: "Binary file" }),
+        el("span", { text: "Its contents can't be shown here. Open it locally to check it." }),
+      ]));
+      return;
+    }
+    if (file.truncated) {
+      rec.body.appendChild(el("div", { class: "empty-state inline" }, [
+        el("strong", { text: "Too large to show here" }),
+        el("span", { text: "Open this file locally to read it. You can still leave notes on the other files." }),
+      ]));
+      return;
+    }
+    if (!file.hunks || file.hunks.length === 0) {
+      rec.body.appendChild(el("div", { class: "empty-state inline" }, [
+        el("strong", { text: "No line changes" }),
+        el("span", { text: "Only the file's name or mode changed, so there are no lines to review." }),
+      ]));
+      return;
+    }
+
+    const fileFindings = diffView.findingsByPath[file.path] || [];
+    const fileTopFindings = fileFindings.filter((f) => !f.line);
+    if (fileTopFindings.length) {
+      rec.body.appendChild(el("div", { class: "doc-inline-slot file-findings" }, fileTopFindings.map((f) => renderFindingCard(f, false))));
+    }
+
+    const wrap = el("div", { class: "diff-table-wrap" });
+    const digits = String(maxFileLine(file) || 1).length;
+    wrap.style.setProperty("--ln-w", Math.max(48, 32 + digits * 8) + "px");
+    wrap.innerHTML = state.diffMode === "split" ? buildSplitChunksHTML(file) : buildUnifiedChunksHTML(file);
+    rec.body.appendChild(wrap);
+    syncCardAnnotations(file.path);
+  }
+
+  function syncDiffFilter() {
+    if (!diffView) return;
+    const files = filteredFiles();
+    const visible = new Set(files.map((f) => f.path));
+
+    if (diffView.emptyNode) {
+      diffView.emptyNode.remove();
+      diffView.emptyNode = null;
+    }
+
+    diffView.cards.forEach((rec, path) => {
+      const show = visible.has(path);
+      rec.card.hidden = !show;
+      if (show && !state.collapsedFiles.has(path) && (!rec.rendered || rec.renderedMode !== state.diffMode)) {
+        mountCardBody(rec);
+      }
+    });
+
+    if (!files.length) {
+      const node = (state.payload.diff.files || []).length === 0
+        ? emptyState("No changes in this range", "There is nothing to read here. You can still approve and send, or cancel the review.")
+        : emptyState("No files match this filter", "Clear the filter to see every changed file.", el("button", {
+            type: "button",
+            class: "ghost-btn compact",
+            text: "Clear filter",
+            onclick: () => {
+              state.fileFilter = "";
+              state.fileFacet = "all";
+              const inp = $("file-filter-input");
+              if (inp) inp.value = "";
+              diffView.pills.querySelectorAll(".mini-pill").forEach((b) => {
+                const on = b.dataset.facet === "all";
+                b.classList.toggle("on", on);
+                b.setAttribute("aria-pressed", String(on));
+              });
+              renderFileTree();
+              syncDiffFilter();
+            },
+          }));
+      diffView.emptyNode = node;
+      diffView.scroll.appendChild(node);
+    }
+    updateHint();
   }
 
   function renderFileTree() {
     const list = $("file-list");
     if (!list) return;
     list.innerHTML = "";
+    if (diffView) diffView.sidebarItems.clear();
     const files = filteredFiles();
     if (!files.length) {
       list.appendChild(el("div", { class: "side-empty", text: "No files match this filter." }));
       return;
     }
+    const commentCounts = new Map();
+    for (const c of state.diffComments) {
+      commentCounts.set(c.path, (commentCounts.get(c.path) || 0) + 1);
+    }
+    const frag = document.createDocumentFragment();
     files.forEach((f, idx) => {
       const slash = f.path.lastIndexOf("/");
       const base = slash >= 0 ? f.path.slice(slash + 1) : f.path;
       const dir = slash >= 0 ? f.path.slice(0, slash) : "";
-      const cCount = state.diffComments.filter((c) => c.path === f.path).length;
+      const cCount = commentCounts.get(f.path) || 0;
 
-      list.appendChild(el("button", {
+      const btn = el("button", {
         type: "button",
         class: "file-item" + (idx === state.activeFileIdx ? " active" : ""),
         title: f.path,
         onclick: () => {
           state.activeFileIdx = idx;
-          state.collapsedFiles.delete(f.path);
-          renderFileTree();
-          renderDiffContent();
+          setActiveSidebarFile(f.path);
+          if (state.collapsedFiles.has(f.path)) setCardCollapsed(f.path, false);
+          if (window.innerWidth <= 820) setSidebarOpen(false);
           scrollToFile(f.path);
-          if (window.innerWidth <= 820) { state.sidebarOpen = false; renderWorkspace(); scrollToFile(f.path); }
         },
       }, [
         el("span", { class: "st-badge st-" + f.status, title: STATUS_LABEL[f.status] || f.status, text: f.status }),
@@ -1488,116 +1818,24 @@
           f.findingCount > 0 && el("span", { class: "find-tag", title: plural(f.findingCount, "finding", "findings"), text: String(f.findingCount) }),
           cCount > 0 && el("span", { class: "cnt-tag", title: plural(cCount, "note", "notes"), text: String(cCount) }),
         ]),
-      ]));
+      ]);
+      if (diffView) diffView.sidebarItems.set(f.path, btn);
+      frag.appendChild(btn);
+    });
+    list.appendChild(frag);
+  }
+
+  function setActiveSidebarFile(path) {
+    if (!diffView) return;
+    diffView.sidebarItems.forEach((btn, p) => {
+      btn.classList.toggle("active", p === path);
     });
   }
 
   function renderDiffContent() {
-    const scroll = $("diff-scroll");
-    if (!scroll) return;
-    const prevTop = scroll.scrollTop;
-    scroll.innerHTML = "";
-
-    const files = filteredFiles();
-    if (!files.length) {
-      if ((state.payload.diff.files || []).length === 0) {
-        scroll.appendChild(emptyState("No changes in this range", "There is nothing to read here. You can still approve and send, or cancel the review."));
-      } else {
-        scroll.appendChild(emptyState("No files match this filter", "Clear the filter to see every changed file.", el("button", {
-          type: "button",
-          class: "ghost-btn compact",
-          text: "Clear filter",
-          onclick: () => { state.fileFilter = ""; state.fileFacet = "all"; renderWorkspace(); },
-        })));
-      }
-      updateHint();
-      return;
-    }
-
-    const findingsByPath = {};
-    for (const f of state.payload.findings || []) {
-      if (!f.path) continue;
-      const clean = f.path.replace(/^\.\//, "");
-      (findingsByPath[clean] ||= []).push(f);
-    }
-
-    files.forEach((file) => {
-      const collapsed = state.collapsedFiles.has(file.path);
-      const card = el("article", {
-        class: "diff-card" + (file.critical ? " is-critical" : ""),
-        dataset: { file: file.path },
-      });
-
-      const titleChildren = [
-        el("span", { class: "st-badge st-" + file.status, title: STATUS_LABEL[file.status] || file.status, text: file.status }),
-        el("span", {
-          class: "diff-card-path",
-          text: file.oldPath ? file.oldPath + " → " + file.path : file.path,
-          title: file.path,
-        }),
-      ];
-      (file.riskTags || []).forEach((t) => {
-        titleChildren.push(el("span", { class: "risk-pill", text: RISK_LABEL[t] || t }));
-      });
-
-      card.appendChild(el("div", { class: "diff-card-head" }, [
-        el("div", { class: "diff-card-title" }, titleChildren),
-        el("div", { class: "diff-stats" }, [
-          file.adds > 0 && el("span", { class: "stat-add", title: plural(file.adds, "line added", "lines added"), text: "+" + file.adds }),
-          file.dels > 0 && el("span", { class: "stat-del", title: plural(file.dels, "line removed", "lines removed"), text: "−" + file.dels }),
-          el("button", {
-            type: "button",
-            class: "ghost-btn compact",
-            "aria-expanded": String(!collapsed),
-            text: collapsed ? "Expand" : "Collapse",
-            onclick: () => {
-              if (state.collapsedFiles.has(file.path)) state.collapsedFiles.delete(file.path);
-              else state.collapsedFiles.add(file.path);
-              renderDiffContent();
-            },
-          }),
-        ]),
-      ]));
-
-      if (!collapsed) {
-        if (file.binary) {
-          card.appendChild(el("div", { class: "empty-state inline" }, [
-            el("strong", { text: "Binary file" }),
-            el("span", { text: "Its contents can't be shown here. Open it locally to check it." }),
-          ]));
-        } else if (file.truncated) {
-          card.appendChild(el("div", { class: "empty-state inline" }, [
-            el("strong", { text: "Too large to show here" }),
-            el("span", { text: "Open this file locally to read it. You can still leave notes on the other files." }),
-          ]));
-        } else if (!file.hunks || file.hunks.length === 0) {
-          card.appendChild(el("div", { class: "empty-state inline" }, [
-            el("strong", { text: "No line changes" }),
-            el("span", { text: "Only the file's name or mode changed, so there are no lines to review." }),
-          ]));
-        } else {
-          const fileFindings = findingsByPath[file.path] || [];
-          const fileTopFindings = fileFindings.filter((f) => !f.line);
-          if (fileTopFindings.length) {
-            card.appendChild(el("div", { class: "doc-inline-slot file-findings" }, fileTopFindings.map((f) => renderFindingCard(f, false))));
-          }
-          const wrap = el("div", { class: "diff-table-wrap" });
-          wrap.appendChild(state.diffMode === "split" ? buildSplitTable(file, fileFindings) : buildUnifiedTable(file, fileFindings));
-          card.appendChild(wrap);
-        }
-      }
-      scroll.appendChild(card);
-    });
-
-    scroll.scrollTop = prevTop;
-    focusComposer(scroll);
-    updateHint();
-  }
-
-  function isLineSelected(path, side, lineNum) {
-    const c = state.composer;
-    if (!c || c.path !== path || c.side !== side || !lineNum) return false;
-    return lineNum >= Math.min(c.startLine, c.endLine) && lineNum <= Math.max(c.startLine, c.endLine);
+    if (!diffView) return;
+    syncDiffFilter();
+    syncDiffAnnotations();
   }
 
   function onLineClick(e, path, side, lineNum) {
@@ -1607,112 +1845,119 @@
     } else {
       openComposer("composer", { path, side, startLine: lineNum, endLine: lineNum, tag: "fix", text: "" });
     }
-    renderDiffContent();
+    syncDiffAnnotations();
+    if (diffView) {
+      const rec = diffView.cards.get(path);
+      if (rec) focusComposer(rec.body);
+    }
     updateFooter();
   }
 
-  // Clicking the code opens a note too, unless the reader is selecting text to copy.
-  function codeClick(path, side, lineNum) {
-    return (e) => {
-      const sel = window.getSelection();
-      if (sel && !sel.isCollapsed) return;
-      onLineClick(e, path, side, lineNum);
+  function buildUnifiedChunksHTML(file) {
+    const chunks = [];
+    let rows = [];
+    let rowCount = 0;
+    let estH = 0;
+
+    const flush = () => {
+      if (!rows.length) return;
+      chunks.push(
+        '<div class="diff-chunk" style="contain-intrinsic-block-size: auto ' + estH + 'px">' +
+        '<table class="diff-table unified"><tbody>' + rows.join("") + "</tbody></table></div>"
+      );
+      rows = [];
+      rowCount = 0;
+      estH = 0;
     };
-  }
 
-  function lnCell(cls, num, onclick) {
-    return el("td", { class: "ln" + (num ? " clickable" : "") + (cls ? " " + cls : ""), onclick: num ? onclick : null }, [
-      num ? el("span", { class: "add-plus", "aria-hidden": "true", text: "+" }) : null,
-      num ? String(num) : "",
-    ]);
-  }
+    for (const hunk of file.hunks) {
+      if (rowCount >= DIFF_CHUNK_ROWS) flush();
+      rows.push('<tr class="hunk-row"><td colspan="3">' + escHTML(hunk.header) + "</td></tr>");
+      rowCount++;
+      estH += 28;
 
-  function buildUnifiedTable(file, fileFindings) {
-    const table = el("table", { class: "diff-table unified" });
-    const tbody = el("tbody");
-    const anchoredFindings = new Map();
-    fileFindings.filter((f) => f.line > 0).forEach((f) => {
-      const arr = anchoredFindings.get(f.line) || [];
-      arr.push(f);
-      anchoredFindings.set(f.line, arr);
-    });
-
-    file.hunks.forEach((hunk) => {
-      tbody.appendChild(el("tr", { class: "hunk-row" }, [el("td", { colspan: 3, text: hunk.header })]));
-
-      hunk.lines.forEach((line) => {
+      for (const line of hunk.lines) {
+        if (rowCount >= DIFF_CHUNK_ROWS) flush();
         const side = line.kind === "del" ? "old" : "new";
         const anchorLine = side === "old" ? line.oldLine : line.newLine;
-        const selected = isLineSelected(file.path, side, anchorLine);
-        const tr = el("tr", { class: "dline " + line.kind + (selected ? " selected" : ""), dataset: { side, line: String(anchorLine || "") } });
-        const click = (e) => onLineClick(e, file.path, side, anchorLine);
         const sigil = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-        tr.append(
-          lnCell("", line.oldLine, click),
-          lnCell("", line.newLine, click),
-          el("td", { class: "code-cell clickable", onclick: codeClick(file.path, side, anchorLine) }, [
-            el("span", { class: "sigil", text: sigil }),
-            el("span", { html: line.html || "" }),
-          ])
+        const oldTd = line.oldLine
+          ? '<td class="ln clickable"><span class="add-plus" aria-hidden="true">+</span>' + line.oldLine + "</td>"
+          : '<td class="ln"></td>';
+        const newTd = line.newLine
+          ? '<td class="ln clickable"><span class="add-plus" aria-hidden="true">+</span>' + line.newLine + "</td>"
+          : '<td class="ln"></td>';
+        rows.push(
+          '<tr class="dline ' + line.kind + '" data-side="' + side + '" data-line="' + (anchorLine || "") + '">' +
+          oldTd + newTd +
+          '<td class="code-cell clickable"><span class="sigil">' + sigil + "</span><span>" + (line.html || "") + "</span></td></tr>"
         );
-        tbody.appendChild(tr);
-        appendLineAttachments(tbody, file.path, side, anchorLine, 3, anchoredFindings);
-      });
-    });
-
-    table.appendChild(tbody);
-    return table;
+        rowCount++;
+        estH += 21;
+      }
+    }
+    flush();
+    return '<div class="diff-chunks">' + chunks.join("") + "</div>";
   }
 
-  function buildSplitTable(file, fileFindings) {
-    const table = el("table", { class: "diff-table split" });
-    const tbody = el("tbody");
-    const anchoredFindings = new Map();
-    fileFindings.filter((f) => f.line > 0).forEach((f) => {
-      const arr = anchoredFindings.get(f.line) || [];
-      arr.push(f);
-      anchoredFindings.set(f.line, arr);
-    });
+  function buildSplitChunksHTML(file) {
+    const chunks = [];
+    let rows = [];
+    let rowCount = 0;
+    let estH = 0;
 
-    file.hunks.forEach((hunk) => {
-      tbody.appendChild(el("tr", { class: "hunk-row" }, [el("td", { colspan: 4, text: hunk.header })]));
+    const flush = () => {
+      if (!rows.length) return;
+      chunks.push(
+        '<div class="diff-chunk" style="contain-intrinsic-block-size: auto ' + estH + 'px">' +
+        '<table class="diff-table split"><tbody>' + rows.join("") + "</tbody></table></div>"
+      );
+      rows = [];
+      rowCount = 0;
+      estH = 0;
+    };
 
-      pairHunkLines(hunk.lines).forEach(([left, right]) => {
-        const tr = el("tr", { class: "dline" });
+    for (const hunk of file.hunks) {
+      if (rowCount >= DIFF_CHUNK_ROWS) flush();
+      rows.push('<tr class="hunk-row"><td colspan="4">' + escHTML(hunk.header) + "</td></tr>");
+      rowCount++;
+      estH += 28;
 
+      for (const [left, right] of pairHunkLines(hunk.lines)) {
+        if (rowCount >= DIFF_CHUNK_ROWS) flush();
+        let lHtml;
         if (left) {
           const lSide = left.kind === "del" ? "old" : "new";
           const lNum = left.kind === "del" ? left.oldLine : left.newLine;
-          const sel = isLineSelected(file.path, lSide, lNum);
-          const cls = (left.kind === "del" ? "del" : "ctx") + (sel ? " selected" : "");
-          const lnTd = lnCell(cls, left.oldLine, (e) => onLineClick(e, file.path, lSide, lNum));
-          tr.append(
-            lnTd,
-            el("td", { class: "code-cell clickable " + cls, onclick: codeClick(file.path, lSide, lNum) }, [el("span", { html: left.html || "" })])
-          );
+          const cls = left.kind === "del" ? "del" : "ctx";
+          const attrs = ' data-side="' + lSide + '" data-line="' + (lNum || "") + '"';
+          const lnTd = left.oldLine
+            ? '<td class="ln clickable ' + cls + '"' + attrs + '><span class="add-plus" aria-hidden="true">+</span>' + left.oldLine + "</td>"
+            : '<td class="ln ' + cls + '"></td>';
+          lHtml = lnTd + '<td class="code-cell clickable ' + cls + '"' + attrs + "><span>" + (left.html || "") + "</span></td>";
         } else {
-          tr.append(el("td", { class: "ln empty-cell" }), el("td", { class: "code-cell empty-cell" }));
+          lHtml = '<td class="ln empty-cell"></td><td class="code-cell empty-cell"></td>';
         }
 
+        let rHtml;
         if (right) {
-          const sel = isLineSelected(file.path, "new", right.newLine);
-          const cls = (right.kind === "add" ? "add" : "ctx") + (sel ? " selected" : "");
-          tr.append(
-            lnCell(cls + " split-sep", right.newLine, (e) => onLineClick(e, file.path, "new", right.newLine)),
-            el("td", { class: "code-cell clickable " + cls, onclick: codeClick(file.path, "new", right.newLine) }, [el("span", { html: right.html || "" })])
-          );
+          const cls = right.kind === "add" ? "add" : "ctx";
+          const attrs = ' data-side="new" data-line="' + (right.newLine || "") + '"';
+          const lnTd = right.newLine
+            ? '<td class="ln clickable ' + cls + ' split-sep"' + attrs + '><span class="add-plus" aria-hidden="true">+</span>' + right.newLine + "</td>"
+            : '<td class="ln ' + cls + ' split-sep"></td>';
+          rHtml = lnTd + '<td class="code-cell clickable ' + cls + '"' + attrs + "><span>" + (right.html || "") + "</span></td>";
         } else {
-          tr.append(el("td", { class: "ln empty-cell split-sep" }), el("td", { class: "code-cell empty-cell" }));
+          rHtml = '<td class="ln empty-cell split-sep"></td><td class="code-cell empty-cell"></td>';
         }
 
-        tbody.appendChild(tr);
-        if (left && left.kind === "del") appendLineAttachments(tbody, file.path, "old", left.oldLine, 4, null);
-        if (right) appendLineAttachments(tbody, file.path, "new", right.newLine, 4, anchoredFindings);
-      });
-    });
-
-    table.appendChild(tbody);
-    return table;
+        rows.push('<tr class="dline">' + lHtml + rHtml + "</tr>");
+        rowCount++;
+        estH += 21;
+      }
+    }
+    flush();
+    return '<div class="diff-chunks split-chunks">' + chunks.join("") + "</div>";
   }
 
   function pairHunkLines(lines) {
@@ -1738,36 +1983,133 @@
     return side === "old" ? "old version" : "new version";
   }
 
-  function appendLineAttachments(tbody, path, side, lineNum, colspan, anchoredFindings) {
-    if (!lineNum) return;
+  function syncDiffAnnotations() {
+    if (!diffView) return;
+    const dirty = new Set(diffView.annotatedPaths);
+    for (const c of state.diffComments) dirty.add(c.path);
+    if (state.composer) {
+      dirty.add(state.composer.path);
+      if (state.collapsedFiles.has(state.composer.path)) {
+        setCardCollapsed(state.composer.path, false);
+      }
+    }
+    for (const path of dirty) syncCardAnnotations(path);
+  }
 
-    if (side === "new" && anchoredFindings && anchoredFindings.has(lineNum)) {
-      anchoredFindings.get(lineNum).forEach((f) => {
-        tbody.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [renderFindingCard(f, false)])]));
+  function ensureRowIndex(rec) {
+    if (rec.rowIndex) return rec.rowIndex;
+    const rows = new Map();
+    const cells = new Map();
+    if (rec.renderedMode === "split") {
+      rec.body.querySelectorAll("td[data-side][data-line]").forEach((td) => {
+        const key = td.dataset.side + ":" + td.dataset.line;
+        let list = cells.get(key);
+        if (!list) { list = []; cells.set(key, list); }
+        list.push(td);
+        if (td.classList.contains("code-cell") && !rows.has(key)) rows.set(key, td.parentElement);
+      });
+    } else {
+      rec.body.querySelectorAll("tr.dline[data-side][data-line]").forEach((tr) => {
+        const key = tr.dataset.side + ":" + tr.dataset.line;
+        if (!rows.has(key)) rows.set(key, tr);
       });
     }
+    rec.rowIndex = { rows, cells };
+    return rec.rowIndex;
+  }
 
-    state.diffComments.filter((c) => c.path === path && c.side === side && c.endLine === lineNum).forEach((c) => {
+  function findDiffAnchorRow(rec, side, lineNum) {
+    return ensureRowIndex(rec).rows.get(side + ":" + lineNum) || null;
+  }
+
+  function syncCardAnnotations(path) {
+    if (!diffView) return;
+    const rec = diffView.cards.get(path);
+    if (!rec || !rec.rendered) return;
+
+    rec.body.querySelectorAll(".selected").forEach((n) => n.classList.remove("selected"));
+    rec.body.querySelectorAll("tr.inline-row").forEach((r) => r.remove());
+    rec.body.querySelectorAll(".diff-chunk.has-inline").forEach((ch) => ch.classList.remove("has-inline"));
+
+    const fileFindings = (diffView.findingsByPath[path] || []).filter((f) => f.line > 0);
+    const fileComments = state.diffComments.filter((c) => c.path === path);
+    const comp = state.composer && state.composer.path === path ? state.composer : null;
+    if (!fileFindings.length && !fileComments.length && !comp) {
+      diffView.annotatedPaths.delete(path);
+      return;
+    }
+
+    const idx = ensureRowIndex(rec);
+    const colspan = rec.renderedMode === "split" ? 4 : 3;
+    const byRow = new Map();
+    const pushItem = (side, lineNum, node) => {
+      if (!lineNum) return;
+      const tr = idx.rows.get(side + ":" + lineNum);
+      if (!tr) return;
+      let list = byRow.get(tr);
+      if (!list) { list = []; byRow.set(tr, list); }
+      list.push(node);
+    };
+
+    fileFindings.forEach((f) => pushItem("new", f.line, renderFindingCard(f, false)));
+
+    let hasUserAnnotation = false;
+    fileComments.forEach((c) => {
+      hasUserAnnotation = true;
       const range = (c.startLine === c.endLine ? "L" + c.startLine : "L" + c.startLine + "–" + c.endLine) + " (" + sideName(c.side) + ")";
-      tbody.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [noteCard(c, range, () => removeWithUndo("diffComments", c))])]));
+      pushItem(c.side, c.endLine, noteCard(c, range, () => removeWithUndo("diffComments", c)));
     });
 
-    const comp = state.composer;
-    if (comp && comp.path === path && comp.side === side && Math.max(comp.startLine, comp.endLine) === lineNum) {
+    if (comp) {
+      hasUserAnnotation = true;
       const s = Math.min(comp.startLine, comp.endLine);
       const e = Math.max(comp.startLine, comp.endLine);
-      tbody.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [composerBox({
-        title: (s === e ? "Note on line " + s : "Note on lines " + s + "–" + e) + " (" + sideName(side) + ")",
+      for (let ln = s; ln <= e; ln++) {
+        const key = comp.side + ":" + ln;
+        if (rec.renderedMode === "split") {
+          const tds = idx.cells.get(key);
+          if (tds) tds.forEach((td) => td.classList.add("selected"));
+        } else {
+          const tr = idx.rows.get(key);
+          if (tr) tr.classList.add("selected");
+        }
+      }
+      pushItem(comp.side, e, composerBox({
+        title: (s === e ? "Note on line " + s : "Note on lines " + s + "–" + e) + " (" + sideName(comp.side) + ")",
         subtitle: "Shift+click another line to cover a range",
         tag: comp.tag,
         text: comp.text,
         placeholder: "What should the agent change or answer here?",
-        onTag: (t) => { comp.tag = t; renderDiffContent(); },
+        onTag: (t) => {
+          comp.tag = t;
+          const box = rec.body.querySelector(".composer-box");
+          if (box) {
+            box.querySelectorAll(".tag-chip").forEach((b) => {
+              const on = b.dataset.tag === t;
+              b.classList.toggle("on", on);
+              b.setAttribute("aria-pressed", String(on));
+            });
+          }
+          focusComposer(rec.body);
+        },
         onInput: (val) => { comp.text = val; },
         onSave: saveComposer,
         onDiscard: () => discardComposer("composer"),
-      })])]));
+      }));
     }
+
+    byRow.forEach((nodes, tr) => {
+      const frag = document.createDocumentFragment();
+      nodes.forEach((node) => {
+        frag.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [node])]));
+      });
+      tr.after(frag);
+      const chunk = tr.closest(".diff-chunk");
+      if (chunk) chunk.classList.add("has-inline");
+    });
+
+    if (hasUserAnnotation) diffView.annotatedPaths.add(path);
+    else diffView.annotatedPaths.delete(path);
   }
 
   function saveComposer() {
@@ -1793,17 +2135,32 @@
   }
 
   function scrollToFile(path, instant) {
-    const card = document.querySelector('.diff-card[data-file="' + CSS.escape(path) + '"]');
+    const card = diffView?.cards.get(path)?.card || document.querySelector('.diff-card[data-file="' + CSS.escape(path) + '"]');
     const still = instant || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (card) card.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "start" });
   }
 
   function jumpToFile(path) {
     const clean = path.replace(/^\.\//, "");
-    state.activeTab = "diff";
     state.fileFacet = "all";
     state.fileFilter = "";
     state.collapsedFiles.delete(clean);
+    if (state.activeTab === "diff" && diffView) {
+      const inp = $("file-filter-input");
+      if (inp) inp.value = "";
+      diffView.pills.querySelectorAll(".mini-pill").forEach((b) => {
+        const on = b.dataset.facet === "all";
+        b.classList.toggle("on", on);
+        b.setAttribute("aria-pressed", String(on));
+      });
+      setCardCollapsed(clean, false);
+      renderFileTree();
+      syncDiffFilter();
+      setActiveSidebarFile(clean);
+      scrollToFile(clean);
+      return;
+    }
+    state.activeTab = "diff";
     renderChrome();
     renderWorkspace();
     updateFooter();
@@ -1818,9 +2175,8 @@
       const idx = (start + step) % files.length;
       if (pred(files[idx])) {
         state.activeFileIdx = idx;
-        state.collapsedFiles.delete(files[idx].path);
-        renderFileTree();
-        renderDiffContent();
+        setActiveSidebarFile(files[idx].path);
+        if (state.collapsedFiles.has(files[idx].path)) setCardCollapsed(files[idx].path, false);
         scrollToFile(files[idx].path, instant);
         return;
       }
@@ -2124,8 +2480,7 @@
       } else if (e.key === "c") {
         toggleDrawer(true);
       } else if (e.key === "f") {
-        state.sidebarOpen = !state.sidebarOpen;
-        renderWorkspace();
+        setSidebarOpen(!state.sidebarOpen);
         updateFooter();
       } else if (e.key === " " && state.activeTab === "visuals" && state.visualMode === "toggle") {
         e.preventDefault();
@@ -2135,11 +2490,10 @@
           renderWorkspace();
         }
       } else if (e.key === "s" && state.activeTab === "diff") {
-        state.diffMode = state.diffMode === "unified" ? "split" : "unified";
-        renderWorkspace();
+        setDiffMode(state.diffMode === "unified" ? "split" : "unified");
       } else if (e.key === "/" && state.activeTab === "diff") {
         e.preventDefault();
-        if (!state.sidebarOpen) { state.sidebarOpen = true; renderWorkspace(); }
+        if (!state.sidebarOpen) setSidebarOpen(true);
         const inp = $("file-filter-input");
         if (inp) inp.focus();
       } else if (e.key === "n" && state.activeTab === "diff") {
@@ -2149,9 +2503,10 @@
         if (!files.length) return;
         const delta = e.key === "j" ? 1 : -1;
         state.activeFileIdx = (state.activeFileIdx + delta + files.length) % files.length;
-        state.collapsedFiles.delete(files[state.activeFileIdx].path);
-        renderFileTree();
-        renderDiffContent();
+        setActiveSidebarFile(files[state.activeFileIdx].path);
+        if (state.collapsedFiles.has(files[state.activeFileIdx].path)) {
+          setCardCollapsed(files[state.activeFileIdx].path, false);
+        }
         scrollToFile(files[state.activeFileIdx].path, true);
       } else if (e.key === "1" || e.key === "2" || e.key === "3") {
         const t = availableTabs()[Number(e.key) - 1];
