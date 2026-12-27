@@ -37,8 +37,9 @@ All commands are **one-shot**: open in Rex/browser, inspect and annotate, press 
 | Need | Start here |
 | --- | --- |
 | Workflows, shortcuts, `.lavagna.json`, diagrams, and JSON output | [Review workbench](docs/review.md) |
+| Use lavagna from a coding agent | [Lavagna skill](skills/lavagna/SKILL.md) |
 | Domain vocabulary | [Domain context](CONTEXT.md) |
-| Component map and boundaries | [Architecture](docs/ARCHITECTURE.md) |
-| Trust model and isolation | [Security](SECURITY.md) |
+| Component map and isolation boundaries | [Architecture](docs/ARCHITECTURE.md) |
+| Security policy and reporting | [Security](SECURITY.md) |
 | Build, tests, and token measurement | [Development](docs/DEVELOPMENT.md) |
-| Agent instructions | [AGENTS.md](AGENTS.md) |
+| Repository agent instructions | [AGENTS.md](AGENTS.md) |

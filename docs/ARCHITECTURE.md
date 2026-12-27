@@ -1,6 +1,6 @@
 # Architecture
 
-Lavagna is a zero-dependency Go CLI that serves an ephemeral, loopback-only review workbench in the browser and returns one compact JSON line to `stdout`. [CONTEXT.md](../CONTEXT.md) defines domain terms, [Review workbench](review.md) describes commands and UI behavior, and [Security](../SECURITY.md) owns trust boundaries.
+Lavagna is a zero-dependency Go CLI that serves an ephemeral, loopback-only review workbench in the browser and returns one compact JSON line to `stdout`. [CONTEXT.md](../CONTEXT.md) defines domain terms, [Review workbench](review.md) describes commands and UI behavior, and [Security](../SECURITY.md) states the security policy and threat-model scope.
 
 ## Components
 
@@ -13,7 +13,7 @@ Lavagna is a zero-dependency Go CLI that serves an ephemeral, loopback-only revi
 | [`internal/live`](../internal/live) | Run the one-shot loopback HTTP server, enforce capability/Origin/token checks, serve sandboxed frames, save pin crops, open Rex/browser, notify macOS, and emit compact JSON | [One-shot flow](#one-shot-flow) |
 | [`internal/page`](../internal/page) | Embed `workbench.html`, `workbench.css`, `workbench.js`, and `AtkinsonHyperlegibleNext.ttf` | [`page.go`](../internal/page/page.go) |
 | [`internal/rex`](../internal/rex) | Capture a local Rex destination; open, reuse, and focus a `terminal-browser` panel | [Rex](review.md#rex-and-macos-notifications) |
-| [`macos/notifier`](../macos/notifier) | macOS helper app: post fixed-text notification and focus Rex or Chrome on click | [Security](../SECURITY.md#macos-notification-helper) |
+| [`macos/notifier`](../macos/notifier) | macOS helper app: post fixed-text notification and focus Rex or Chrome on click | [Notifications](review.md#rex-and-macos-notifications) |
 | [`internal/cdptest`](../internal/cdptest) | Headless Chrome DevTools harness for browser E2E and isolation tests | [Development](DEVELOPMENT.md#verification) |
 
 ## One-shot flow

@@ -7,7 +7,7 @@ Use `dev-cycle` from the shared workflow library. Keep shared procedures there.
 - **Documentation:** follow [documentation ownership](docs/DEVELOPMENT.md#documentation-ownership).
 - **Domain behavior or terminology:** read [CONTEXT.md](CONTEXT.md) and follow [domain guidance](docs/agents/domain.md).
 - **Components or boundaries:** read [Architecture](docs/ARCHITECTURE.md).
-- **Resource loading, browser isolation, authorization, or host data:** read [Security](SECURITY.md).
+- **Resource loading, browser isolation, authorization, or host data:** read [Architecture](docs/ARCHITECTURE.md#isolation-boundaries) and [Security](SECURITY.md).
 - **Commands, Compass guard, Markdown specs, Visual canvas, or JSON output:** read [Review workbench](docs/review.md).
 - **Setup and verification:** read [Development](docs/DEVELOPMENT.md#verification).
 - **Implementation or delivery:** read [delivery policy](docs/agents/delivery.md) before preparing a branch or publishing.
