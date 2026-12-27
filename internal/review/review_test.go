@@ -153,3 +153,70 @@ func TestLoadDiffIncludesWorkingTreeAndUntracked(t *testing.T) {
 		t.Fatalf("unexpected untracked file: %+v", diff.Files[1])
 	}
 }
+
+func TestRenderMarkdownGFMDiagramsDecisionsAndSecurity(t *testing.T) {
+	md := strings.Join([]string{
+		"# Spec v2",
+		"",
+		"Keep it **simple** and safe <script>alert(1)</script> [bad](javascript:alert(1)) [ok](https://example.com).",
+		"",
+		"| Col A | Col B |",
+		"| --- | ---: |",
+		"| one | 42 |",
+		"",
+		"```go",
+		"func run() int { return 0 }",
+		"```",
+		"",
+		"```flow Review pipeline",
+		"CLI -> Server: serve",
+		"Server -> Browser: render",
+		"```",
+		"",
+		"## Storage {id=\"storage\"}",
+		"- [oneshot] Stateless one-shot {recommended} — Zero ledger files",
+		"- [ledger] Persistent ledger — Adds state.json",
+		"",
+		"- [x] Task done",
+		"- [ ] Task pending",
+	}, "\n")
+
+	doc := RenderMarkdown("doc-1", "docs/spec.md", md)
+	if doc.Title != "Spec v2" {
+		t.Fatalf("title=%q", doc.Title)
+	}
+	if len(doc.TOC) != 2 || doc.TOC[1].ID != "storage" {
+		t.Fatalf("unexpected TOC: %+v", doc.TOC)
+	}
+	if strings.Contains(doc.HTML, "<script>") || strings.Contains(doc.HTML, "javascript:") {
+		t.Fatalf("unsafe HTML/link leaked into rendered markdown:\n%s", doc.HTML)
+	}
+	if !strings.Contains(doc.HTML, `&lt;script&gt;`) {
+		t.Fatalf("expected escaped script tag")
+	}
+	if !strings.Contains(doc.HTML, `<a href="https://example.com"`) {
+		t.Fatalf("expected safe external link")
+	}
+	if !strings.Contains(doc.HTML, `<table>`) || !strings.Contains(doc.HTML, `align-right`) {
+		t.Fatalf("expected GFM table")
+	}
+	if !strings.Contains(doc.HTML, `<span class="hl-k">func</span>`) {
+		t.Fatalf("expected syntax-highlighted Go fenced code block")
+	}
+	if !strings.Contains(doc.HTML, `<svg `) {
+		t.Fatalf("expected native SVG diagram for ```flow block")
+	}
+	if len(doc.Decisions) != 1 || doc.Decisions[0].ID != "storage" || len(doc.Decisions[0].Options) != 2 {
+		t.Fatalf("expected 1 grilling decision with 2 options, got %+v", doc.Decisions)
+	}
+	if !doc.Decisions[0].Options[0].Recommended {
+		t.Fatalf("expected oneshot option to be recommended")
+	}
+	if !strings.Contains(doc.HTML, `data-line-start="3"`) {
+		t.Fatalf("expected source-line mapping attributes on rendered blocks")
+	}
+	if !strings.Contains(doc.HTML, `md-chk done`) {
+		t.Fatalf("expected GFM task list not to be confused with decision options")
+	}
+}
+

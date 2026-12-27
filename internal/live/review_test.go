@@ -190,3 +190,93 @@ func TestDiffWorkbenchEndToEndInBrowser(t *testing.T) {
 		t.Fatal("timed out waiting for submit result")
 	}
 }
+
+func TestSpecAnnotationAndGrillingDecisionsInBrowser(t *testing.T) {
+	md := strings.Join([]string{
+		"# Lavagna Spec",
+		"",
+		"Every call persists state to disk forever.",
+		"",
+		"```flow Pipeline",
+		"CLI -> UI: open",
+		"```",
+		"",
+		"## Modello {id=\"model\"}",
+		"- [oneshot] One-shot stateless {recommended} — Zero ledger",
+		"- [stateful] Multi-round ledger — Complesso",
+	}, "\n")
+	doc := review.RenderMarkdown("doc-1", "docs/spec.md", md)
+	bundle := &review.Bundle{
+		Payload: review.Payload{
+			Title:   doc.Title,
+			Compass: review.Compass{Direction: "Keep lavagna lean", Scope: "focused"},
+			Docs:    []review.DocView{doc},
+		},
+		Frames: map[string]*review.FrameBundle{},
+		Assets: map[string]review.VisualAsset{},
+	}
+
+	var srv *reviewServer
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.handler().ServeHTTP(w, r)
+	}))
+	defer httpSrv.Close()
+	srv = newReviewServer(strings.TrimPrefix(httpSrv.URL, "http://"), bundle)
+
+	b := cdptest.Start(t)
+	p := b.Open(srv.pageURL(), 1280, 820)
+	p.WaitFor(`document.querySelector('#app')?.dataset.state === 'ready'`)
+	p.WaitFor(`document.querySelector('.md-body svg') !== null`)
+
+	// Select grilling decision option `oneshot`
+	p.MustEval(`document.querySelector('.md-opt-btn[data-option="oneshot"]').click()`, nil)
+	p.WaitFor(`document.querySelector('.md-opt-btn[data-option="oneshot"].on') !== null`)
+
+	// Select text inside paragraph on line 3 and trigger mouseup -> floating popover -> Drift comment
+	p.MustEval(`(() => {
+		const para = document.querySelector('p.md-block[data-line-start="3"]');
+		const textNode = [...para.childNodes].find(n => n.nodeType === 3 && n.textContent.includes('persists state'));
+		const range = document.createRange();
+		const idx = textNode.textContent.indexOf('persists state');
+		range.setStart(textNode, idx);
+		range.setEnd(textNode, idx + 'persists state'.length);
+		const sel = window.getSelection();
+		sel.removeAllRanges();
+		sel.addRange(range);
+		document.querySelector('#md-body').dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+	})()`, nil)
+	p.WaitFor(`document.querySelector('#sel-popover') !== null`)
+	p.MustEval(`(() => {
+		const btn = [...document.querySelectorAll('#sel-popover button')].find(b => b.textContent === 'Drift');
+		btn.click();
+	})()`, nil)
+	p.WaitFor(`document.querySelector('.composer-box textarea') !== null`)
+	p.MustEval(`(() => {
+		const ta = document.querySelector('.composer-box textarea');
+		ta.value = 'Resta stateless one-shot';
+		ta.dispatchEvent(new Event('input', {bubbles: true}));
+		document.querySelector('.composer-box .primary-btn').click();
+	})()`, nil)
+	p.WaitFor(`document.querySelector('.comment-card[data-tag="drift"]') !== null`)
+
+	// Submit
+	p.MustEval(`document.querySelector('#send-btn').click()`, nil)
+	p.WaitFor(`document.querySelector('.done-card') !== null`)
+
+	select {
+	case out := <-srv.resultCh:
+		r := out.result
+		if r.Verdict != "changes" || r.Direction != "drift" {
+			t.Fatalf("unexpected verdict/direction: %+v", r)
+		}
+		if r.Choices["model"] != "oneshot" {
+			t.Fatalf("expected choice model=oneshot, got %+v", r.Choices)
+		}
+		if len(r.Doc) != 1 || r.Doc[0].File != "docs/spec.md" || r.Doc[0].Lines != "3" || r.Doc[0].Quote != "persists state" || r.Doc[0].Tag != "drift" {
+			t.Fatalf("unexpected doc comment: %+v", r.Doc)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for spec submit")
+	}
+}
+

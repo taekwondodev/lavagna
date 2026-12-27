@@ -18,19 +18,22 @@
     fileFilter: "",
     fileFacet: "all", // all | critical | commented | findings
     activeFileIdx: 0,
+    activeDocIdx: 0,
     collapsedFiles: new Set(),
     verdict: "approve",
     verdictTouched: false,
     direction: "on-track",
     note: "",
     diffComments: [], // {id, path, side, startLine, endLine, tag, comment}
-    docComments: [],
+    docComments: [], // {id, file, startLine, endLine, quote, tag, comment}
     choices: {},
     visualPins: [],
     pick: "",
     findingDecisions: {}, // id -> {decision, note}
     acStatus: {}, // id -> pass|fail|na
     composer: null, // {path, side, startLine, endLine, tag, text}
+    docComposer: null, // {file, startLine, endLine, quote, tag, text}
+    selPopover: null,
     submitting: false,
     done: false,
     nextID: 1,
@@ -369,13 +372,403 @@
   }
 
   function renderWorkspace() {
+    hideSelectionPopover();
     const ws = $("workspace");
     ws.innerHTML = "";
     if (state.activeTab === "diff" && state.payload.diff) {
       renderDiffView(ws);
       return;
     }
+    if (state.activeTab === "docs" && state.payload.docs && state.payload.docs.length) {
+      renderDocsView(ws);
+      return;
+    }
     ws.appendChild(el("div", { class: "empty-state", text: "Nessun contenuto da visualizzare." }));
+  }
+
+  function renderDocsView(ws) {
+    const docs = state.payload.docs || [];
+    const doc = docs[state.activeDocIdx] || docs[0];
+    if (!doc) return;
+
+    const layout = el("div", { class: "doc-layout" });
+
+    // Sidebar: multi-doc switcher, TOC, and staged annotations on this doc
+    const sidebar = el("aside", { class: "doc-sidebar" + (state.sidebarOpen ? "" : " collapsed") });
+
+    if (docs.length > 1) {
+      const sw = el("div", { class: "doc-switcher" });
+      docs.forEach((d, idx) => {
+        const cnt = state.docComments.filter((c) => c.file === d.path).length;
+        sw.appendChild(el("button", {
+          type: "button",
+          class: "file-item" + (idx === state.activeDocIdx ? " active" : ""),
+          onclick: () => {
+            state.activeDocIdx = idx;
+            state.docComposer = null;
+            renderWorkspace();
+          },
+        }, [
+          el("span", { class: "st-badge st-M", text: "MD" }),
+          el("div", { class: "file-path-col" }, [
+            el("div", { class: "file-base", text: d.title }),
+            el("div", { class: "file-dir", text: d.path }),
+          ]),
+          cnt > 0 ? el("span", { class: "cnt-tag", text: String(cnt) }) : null,
+        ]));
+      });
+      sidebar.appendChild(el("div", {}, [
+        el("div", { class: "doc-section-title", text: `Documenti (${docs.length})` }),
+        sw,
+      ]));
+    }
+
+    if (doc.toc && doc.toc.length) {
+      const tocList = el("div", { class: "toc-list" });
+      doc.toc.forEach((entry) => {
+        tocList.appendChild(el("button", {
+          type: "button",
+          class: `toc-item lvl-${entry.level}`,
+          text: entry.text,
+          title: `${entry.text} (L${entry.line})`,
+          onclick: () => {
+            const target = document.getElementById(entry.id);
+            if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+          },
+        }));
+      });
+      sidebar.appendChild(el("div", {}, [
+        el("div", { class: "doc-section-title", text: "Indice" }),
+        tocList,
+      ]));
+    }
+
+    const docAnns = state.docComments.filter((c) => c.file === doc.path);
+    const annList = el("div", { class: "doc-ann-list" });
+    if (docAnns.length === 0) {
+      annList.appendChild(el("div", { style: "font-size:12px; color:var(--muted); padding:2px 6px;", text: "Seleziona un testo o clicca + su un blocco." }));
+    } else {
+      docAnns.forEach((a) => {
+        const tagObj = TAGS.find((t) => t.id === a.tag) || TAGS[0];
+        annList.appendChild(el("button", {
+          type: "button",
+          class: "doc-ann-item",
+          onclick: () => {
+            const blk = document.querySelector(`.md-block[data-line-start="${a.startLine}"]`);
+            if (blk) blk.scrollIntoView({ behavior: "smooth", block: "center" });
+          },
+        }, [
+          el("div", { style: "display:flex; justify-content:space-between; gap:6px; font-weight:700;" }, [
+            el("span", { text: tagObj.label }),
+            el("span", { style: "color:var(--muted);", text: formatLines(a.startLine, a.endLine) }),
+          ]),
+          a.quote && el("div", { class: "doc-ann-quote", text: "“" + a.quote + "”" }),
+          el("div", { text: a.comment }),
+        ]));
+      });
+    }
+    sidebar.appendChild(el("div", {}, [
+      el("div", { class: "doc-section-title", text: `Annotazioni (${docAnns.length})` }),
+      annList,
+    ]));
+
+    layout.appendChild(sidebar);
+
+    // Main document pane
+    const main = el("div", { class: "doc-main" });
+    const toolbar = el("div", { class: "diff-toolbar" }, [
+      el("div", { class: "toolbar-left" }, [
+        el("button", {
+          type: "button",
+          class: "ghost-btn compact",
+          text: state.sidebarOpen ? "Nascondi indice (f)" : "Mostra indice (f)",
+          onclick: () => {
+            state.sidebarOpen = !state.sidebarOpen;
+            renderWorkspace();
+          },
+        }),
+        el("span", { style: "font-size:12px; color:var(--muted);", text: "Seleziona qualsiasi testo o clicca + a lato di un blocco per annotare" }),
+      ]),
+      el("div", { class: "toolbar-right" }, [
+        el("span", { style: "font-size:12px; color:var(--muted);", text: `${doc.lines} righe` }),
+      ]),
+    ]);
+    main.appendChild(toolbar);
+
+    const scroll = el("div", { class: "doc-scroll", id: "doc-scroll" });
+    const sheet = el("article", { class: "doc-sheet" });
+    sheet.appendChild(el("div", { class: "doc-sheet-meta" }, [
+      el("span", { class: "doc-sheet-path", text: doc.path }),
+      el("span", { text: `${doc.lines} righe · ${(doc.decisions || []).length ? doc.decisions.length + " decisioni · " : ""}${docAnns.length} annotazioni` }),
+    ]));
+
+    const body = el("div", { class: "md-body", id: "md-body", html: doc.html });
+    enhanceDocBody(body, doc);
+    sheet.appendChild(body);
+    scroll.appendChild(sheet);
+    main.appendChild(scroll);
+    layout.appendChild(main);
+
+    ws.appendChild(layout);
+
+    const ta = body.querySelector(".composer-box textarea");
+    if (ta) ta.focus();
+  }
+
+  function formatLines(s, e) {
+    if (!s) return "";
+    return s === e || !e ? `L${s}` : `L${s}-${e}`;
+  }
+
+  function enhanceDocBody(body, doc) {
+    // Wire interactive grilling decision option buttons
+    body.querySelectorAll(".md-opt-btn").forEach((btn) => {
+      const decID = btn.dataset.decision;
+      const optID = btn.dataset.option;
+      if (state.choices[decID] === optID) btn.classList.add("on");
+      btn.addEventListener("click", () => {
+        if (state.choices[decID] === optID) delete state.choices[decID];
+        else state.choices[decID] = optID;
+        body.querySelectorAll(`.md-opt-btn[data-decision="${CSS.escape(decID)}"]`).forEach((b) => {
+          b.classList.toggle("on", state.choices[decID] === b.dataset.option);
+        });
+        updateFooter();
+      });
+    });
+
+    // Add margin `+` button and render anchored comments / composer on every block
+    const blocks = [...body.querySelectorAll(".md-block")];
+    blocks.forEach((blk) => {
+      const sLine = Number(blk.dataset.lineStart || 0);
+      const eLine = Number(blk.dataset.lineEnd || sLine);
+      if (!sLine) return;
+
+      const addBtn = el("button", {
+        type: "button",
+        class: "block-add-btn",
+        title: `Annota blocco (${formatLines(sLine, eLine)})`,
+        text: "+",
+        onclick: (ev) => {
+          ev.stopPropagation();
+          const preview = (blk.textContent || "").replace(/^\+/, "").trim().slice(0, 110);
+          openDocComposer(doc.path, sLine, eLine, preview, "fix");
+        },
+      });
+      blk.prepend(addBtn);
+
+      const anns = state.docComments.filter((c) => c.file === doc.path && c.startLine === sLine);
+      const hasComp = state.docComposer && state.docComposer.file === doc.path && state.docComposer.startLine === sLine;
+      if (anns.length > 0) blk.classList.add("has-comment");
+
+      if (anns.length > 0 || hasComp) {
+        const slot = el("div", { class: "doc-inline-slot" });
+        anns.forEach((a) => {
+          const tagObj = TAGS.find((t) => t.id === a.tag) || TAGS[0];
+          slot.appendChild(el("div", { class: "comment-card", dataset: { tag: a.tag } }, [
+            el("div", { class: "comment-meta" }, [
+              el("span", { class: "comment-tag", text: tagObj.label }),
+              el("span", { text: formatLines(a.startLine, a.endLine) }),
+              el("button", {
+                type: "button",
+                class: "comment-del",
+                text: "Rimuovi",
+                onclick: () => {
+                  state.docComments = state.docComments.filter((x) => x.id !== a.id);
+                  renderWorkspace();
+                  updateFooter();
+                },
+              }),
+            ]),
+            a.quote && el("div", { class: "quote-pill", text: "“" + a.quote + "”" }),
+            el("div", { class: "comment-body", text: a.comment }),
+          ]));
+        });
+
+        if (hasComp) {
+          slot.appendChild(buildDocComposer(state.docComposer));
+        }
+        blk.insertAdjacentElement("afterend", slot);
+      }
+    });
+
+    // Mouse text selection → floating 1-click comment popover
+    body.addEventListener("mouseup", () => {
+      setTimeout(() => inspectDocSelection(body, doc), 10);
+    });
+  }
+
+  function inspectDocSelection(body, doc) {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      hideSelectionPopover();
+      return;
+    }
+    const text = sel.toString().trim();
+    if (text.length < 2) {
+      hideSelectionPopover();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const startNode = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+    const endNode = range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement;
+    if (!startNode || !body.contains(startNode)) {
+      hideSelectionPopover();
+      return;
+    }
+    const startBlock = startNode.closest(".md-block");
+    const endBlock = endNode?.closest?.(".md-block") || startBlock;
+    if (!startBlock) {
+      hideSelectionPopover();
+      return;
+    }
+    const sLine = Number(startBlock.dataset.lineStart || 1);
+    const eLine = Number(endBlock?.dataset.lineEnd || startBlock.dataset.lineEnd || sLine);
+    const quote = text.replace(/\s+/g, " ").slice(0, 180);
+    const rect = range.getBoundingClientRect();
+    showSelectionPopover(rect, doc.path, sLine, eLine, quote);
+  }
+
+  function showSelectionPopover(rect, file, startLine, endLine, quote) {
+    hideSelectionPopover();
+    const pop = el("div", { class: "sel-popover", id: "sel-popover" }, [
+      el("button", {
+        type: "button",
+        text: "Commenta",
+        onclick: () => openDocComposer(file, startLine, endLine, quote, "fix"),
+      }),
+      el("button", {
+        type: "button",
+        text: "Drift",
+        onclick: () => openDocComposer(file, startLine, endLine, quote, "drift"),
+      }),
+      el("button", {
+        type: "button",
+        text: "Critical Path",
+        onclick: () => openDocComposer(file, startLine, endLine, quote, "critical-path"),
+      }),
+      el("button", {
+        type: "button",
+        text: "Domanda",
+        onclick: () => openDocComposer(file, startLine, endLine, quote, "question"),
+      }),
+    ]);
+    document.body.appendChild(pop);
+    const top = Math.max(58, rect.top - 42);
+    const left = Math.min(window.innerWidth - pop.offsetWidth - 12, Math.max(12, rect.left + rect.width / 2 - pop.offsetWidth / 2));
+    pop.style.top = top + "px";
+    pop.style.left = left + "px";
+    state.selPopover = pop;
+  }
+
+  function hideSelectionPopover() {
+    if (state.selPopover) {
+      state.selPopover.remove();
+      state.selPopover = null;
+    }
+  }
+
+  function openDocComposer(file, startLine, endLine, quote, tag) {
+    hideSelectionPopover();
+    try { window.getSelection()?.removeAllRanges(); } catch {}
+    state.docComposer = { file, startLine, endLine, quote, tag: tag || "fix", text: "" };
+    const scroll = $("doc-scroll");
+    const top = scroll ? scroll.scrollTop : 0;
+    renderWorkspace();
+    const newScroll = $("doc-scroll");
+    if (newScroll) newScroll.scrollTop = top;
+  }
+
+  function buildDocComposer(comp) {
+    const box = el("div", { class: "composer-box" });
+    box.appendChild(el("div", { class: "composer-head" }, [
+      el("strong", { text: `Annotazione ${formatLines(comp.startLine, comp.endLine)}` }),
+    ]));
+    if (comp.quote) {
+      box.appendChild(el("div", { class: "quote-pill", text: "“" + comp.quote + "”" }));
+    }
+    const tagRow = el("div", { class: "tag-row" });
+    TAGS.forEach((t) => {
+      tagRow.appendChild(el("button", {
+        type: "button",
+        class: "tag-chip" + (comp.tag === t.id ? " on" : ""),
+        dataset: { tag: t.id },
+        text: t.label,
+        onclick: () => {
+          comp.tag = t.id;
+          const scroll = $("doc-scroll");
+          const top = scroll ? scroll.scrollTop : 0;
+          renderWorkspace();
+          if ($("doc-scroll")) $("doc-scroll").scrollTop = top;
+        },
+      }));
+    });
+    box.appendChild(tagRow);
+
+    const ta = el("textarea", {
+      placeholder: "Scrivi il feedback su questo passaggio…",
+      oninput: (ev) => { comp.text = ev.target.value; },
+      onkeydown: (ev) => {
+        if (ev.key === "Escape") {
+          ev.stopPropagation();
+          state.docComposer = null;
+          renderWorkspace();
+        } else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          saveDocComposer();
+        }
+      },
+    });
+    ta.value = comp.text || "";
+    box.appendChild(ta);
+
+    box.appendChild(el("div", { class: "composer-actions" }, [
+      el("span", { class: "composer-tip", text: "⌘/⌃+Enter per salvare · Esc per annullare" }),
+      el("div", { style: "display:flex; gap:6px;" }, [
+        el("button", {
+          type: "button",
+          class: "ghost-btn compact",
+          text: "Annulla",
+          onclick: () => { state.docComposer = null; renderWorkspace(); },
+        }),
+        el("button", {
+          type: "button",
+          class: "primary-btn",
+          style: "padding:5px 12px; font-size:12.5px;",
+          text: "Aggiungi annotazione",
+          onclick: saveDocComposer,
+        }),
+      ]),
+    ]));
+    return box;
+  }
+
+  function saveDocComposer() {
+    const c = state.docComposer;
+    if (!c) return;
+    const text = (c.text || "").trim();
+    if (!text) {
+      showToast("Scrivi un commento prima di salvare");
+      return;
+    }
+    state.docComments.push({
+      id: state.nextID++,
+      file: c.file,
+      startLine: c.startLine,
+      endLine: c.endLine,
+      quote: c.quote || "",
+      tag: c.tag || "fix",
+      comment: text,
+    });
+    if (c.tag === "drift" && state.direction === "on-track") setDirection("drift");
+    if (c.tag === "critical-path" && state.direction === "on-track") setDirection("critical-path");
+    autoSuggestChanges();
+    state.docComposer = null;
+    const scroll = $("doc-scroll");
+    const top = scroll ? scroll.scrollTop : 0;
+    renderWorkspace();
+    if ($("doc-scroll")) $("doc-scroll").scrollTop = top;
+    updateFooter();
   }
 
   function filteredFiles() {
@@ -954,6 +1347,8 @@
     const parts = [];
     const totalComments = state.diffComments.length + state.docComments.length + state.visualPins.length;
     if (totalComments > 0) parts.push(`${totalComments} annotaz.`);
+    const choiceCount = Object.keys(state.choices).length;
+    if (choiceCount > 0) parts.push(`${choiceCount} scelte`);
     const fCount = Object.keys(state.findingDecisions).length;
     if (fCount > 0) parts.push(`${fCount} finding`);
     const acCount = Object.keys(state.acStatus).length;
@@ -962,7 +1357,7 @@
     if (state.direction === "critical-path") parts.push("Critical Path");
 
     $("staged-summary").textContent = parts.length ? parts.join(" · ") : "Pronto all'invio";
-    const total = totalComments + fCount + acCount + (state.direction !== "on-track" ? 1 : 0);
+    const total = totalComments + choiceCount + fCount + acCount + (state.direction !== "on-track" ? 1 : 0);
     const badge = $("send-badge");
     badge.hidden = total === 0;
     badge.textContent = String(total);
@@ -1017,7 +1412,13 @@
         tag: c.tag,
         comment: c.comment,
       })),
-      doc: state.docComments,
+      doc: state.docComments.map((c) => ({
+        file: c.file,
+        lines: c.startLine === c.endLine ? String(c.startLine) : `${c.startLine}-${c.endLine}`,
+        quote: c.quote,
+        tag: c.tag,
+        comment: c.comment,
+      })),
       choices: state.choices,
       visual: state.visualPins,
       pick: state.pick,
@@ -1123,6 +1524,12 @@
           renderDiffContent();
           return;
         }
+        if (state.docComposer) {
+          state.docComposer = null;
+          renderWorkspace();
+          return;
+        }
+        hideSelectionPopover();
       }
       const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable);
       if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1134,7 +1541,7 @@
         toggleTheme();
       } else if (e.key === "c") {
         if (!$("compass-toggle").hidden) $("compass-toggle").click();
-      } else if (e.key === "f" && state.activeTab === "diff") {
+      } else if (e.key === "f" && (state.activeTab === "diff" || state.activeTab === "docs")) {
         state.sidebarOpen = !state.sidebarOpen;
         renderWorkspace();
       } else if (e.key === "s" && state.activeTab === "diff") {
