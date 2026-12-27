@@ -936,3 +936,184 @@ func TestLargeDiffChunkingAndSurgicalUpdates(t *testing.T) {
 		t.Fatalf("unexpected submitted diff note: %+v", r.Diff)
 	}
 }
+
+func TestSurgicalUpdatesAcrossVisualsDocumentDrawerAndTabs(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "card.png"), makeTestPNG(t, 320, 200, color.RGBA{30, 90, 160, 255}), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "proto.html"), []byte(`<!doctype html><html><body><h1 id="p">Proto</h1></body></html>`), 0o644)
+	visBundle, err := review.Load(review.Request{
+		Mode:    review.ModeView,
+		Targets: []string{filepath.Join(dir, "card.png"), filepath.Join(dir, "proto.html")},
+		Cwd:     dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var md strings.Builder
+	md.WriteString("# Long Spec\n\n")
+	for i := 1; i <= 55; i++ {
+		fmt.Fprintf(&md, "## Section %d\n\nParagraph %d with reviewable copy.\n\n", i, i)
+		if i == 10 {
+			md.WriteString("```mermaid\nflowchart LR\n  A[Start] --> B[Finish +]\n```\n\n")
+		}
+	}
+	longDoc := review.RenderMarkdown("doc-long", "docs/long-spec.md", md.String())
+
+	bundle := bigDiffBundle()
+	bundle.Payload.Docs = []review.DocView{longDoc}
+	bundle.Payload.Visuals = visBundle.Payload.Visuals
+	bundle.Frames = visBundle.Frames
+	bundle.Assets = visBundle.Assets
+
+	u := openUI(t, bundle, uiOptions{width: 1280, height: 820})
+	p := u.p
+
+	// AC-3 (Drawer): toggling an AC preserves the Impact map SVG node.
+	u.click("#compass-toggle")
+	p.WaitFor(`document.querySelector('.compass-map-card svg') !== null`)
+	p.MustEval(`window.__mapSvg = document.querySelector('.compass-map-card svg')`, nil)
+	u.click(`.ac-row[data-ac="AC-1"] .mini-pill[data-value="pass"]`)
+	var mapKept bool
+	p.MustEval(`window.__mapSvg.isConnected && document.querySelector('.compass-map-card svg') === window.__mapSvg`, &mapKept)
+	if !mapKept {
+		t.Fatal("toggling an AC rebuilt the Compass Impact map SVG")
+	}
+	u.click("#compass-toggle")
+
+	// Record Changes table sentinel before switching tabs, and filter/collapse main.go so jumpToFile is tested.
+	p.MustEval(`window.__diffTable = document.querySelector('.diff-card[data-file="main.go"] .diff-table')`, nil)
+	// Open a draft on Changes to verify cross-tab composer replacement leaves zero stale hidden composers.
+	u.click(`.diff-card[data-file="main.go"] .dline.add td.code-cell`)
+	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
+
+	// AC-2 (Document): chunked long spec + surgical note/tag/Undo/Esc/sidebar updates.
+	u.click(`#tabs button[data-tab="docs"]`)
+	p.WaitFor(`document.querySelectorAll('#md-body .md-chunk').length >= 4`)
+	var mdCV string
+	p.MustEval(`getComputedStyle(document.querySelector('#md-body .md-chunk')).contentVisibility`, &mdCV)
+	if mdCV != "auto" {
+		t.Fatalf(".md-chunk content-visibility = %q, want auto", mdCV)
+	}
+	p.MustEval(`(() => {
+		window.__mdBody = document.querySelector('#md-body');
+		window.__mdSvg = document.querySelector('#md-body svg');
+	})()`, nil)
+	assertDocPreserved := func(step string) {
+		t.Helper()
+		var ok bool
+		p.MustEval(`window.__mdBody.isConnected && document.querySelector('#md-body') === window.__mdBody && window.__mdSvg.isConnected`, &ok)
+		if !ok {
+			t.Fatalf("Document %s rebuilt #md-body or Mermaid SVG", step)
+		}
+	}
+
+	// Clicking + replaces the hidden diff composer with a single active composer across the whole DOM.
+	u.click(`#md-body .md-block .block-add-btn`)
+	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
+	var composerCount int
+	p.MustEval(`document.querySelectorAll('.composer-box').length`, &composerCount)
+	if composerCount != 1 {
+		t.Fatalf("expected 1 composer across all tabs after cross-tab replacement, got %d", composerCount)
+	}
+	u.click(`.composer-box .tag-chip[data-tag="drift"]`)
+	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
+	assertDocPreserved("open composer and tag switch")
+
+	p.Type("Clarify section 1")
+	u.click(".add-note-btn")
+	p.WaitFor(`document.querySelector('#md-body .comment-card .comment-body')?.textContent === 'Clarify section 1'`)
+	assertDocPreserved("save note")
+
+	u.click(`#md-body .comment-card .comment-del`)
+	p.WaitFor(`document.querySelector('#md-body .comment-card') === null`)
+	u.click("#toast-action")
+	p.WaitFor(`document.querySelector('#md-body .comment-card .comment-body')?.textContent === 'Clarify section 1'`)
+	assertDocPreserved("remove and undo note")
+
+	// Esc dismisses a Document draft without rebuilding #md-body, and TOC jumps cleanly into a deep chunk.
+	u.click(`#md-body .md-block .block-add-btn`)
+	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
+	p.Press("Escape", 0)
+	p.WaitFor(`document.querySelector('.composer-box') === null`)
+	assertDocPreserved("Esc discard draft")
+	u.click(`#doc-sidebar .toc-item:last-child`)
+	p.WaitFor(`document.querySelector('#doc-scroll').scrollTop > 0`)
+	assertDocPreserved("TOC deep jump")
+
+	p.Press("f", 0)
+	p.Press("f", 0)
+	assertDocPreserved("toggle sidebar")
+	u.assertLayout("long chunked document after surgical updates")
+
+	// AC-1 (Visuals): iframe and img survive backdrop, viewport, Pin on page, Choose this, pin CRUD, Esc, and sidebar toggle.
+	u.click(`#tabs button[data-tab="visuals"]`)
+	p.WaitFor(`document.querySelector('.vis-frame') !== null && document.querySelector('.vis-pin-host img')?.complete`)
+	p.MustEval(`(() => {
+		window.__visIframe = document.querySelector('.vis-frame');
+		window.__visImg = document.querySelector('.vis-pin-host img');
+	})()`, nil)
+	assertVisPreserved := func(step string) {
+		t.Helper()
+		var ok bool
+		p.MustEval(`window.__visIframe.isConnected && document.querySelector('.vis-frame') === window.__visIframe && window.__visImg.isConnected && document.querySelector('.vis-pin-host img') === window.__visImg`, &ok)
+		if !ok {
+			t.Fatalf("Visuals %s recreated iframe or img", step)
+		}
+	}
+
+	u.click(`.vis-backdrops button[data-value="dark"]`)
+	u.click(`.vis-widths button[data-value="390"]`)
+	u.click(`.pin-mode`)
+	u.click(`.vis-card[data-visual="proto.html"] .pick-btn`)
+	assertVisPreserved("backdrop, viewport, Pin on page, and Choose this")
+
+	// Pin on HTML shield, switch tag (keeps focus), save, remove + Undo, Esc discard, toggle sidebar.
+	var shieldPt struct{ X, Y float64 }
+	p.MustEval(`(() => { const r = document.querySelector('.vis-pin-shield').getBoundingClientRect(); return {X: r.left + 40, Y: r.top + 40}; })()`, &shieldPt)
+	p.Click(shieldPt.X, shieldPt.Y, 0)
+	p.WaitFor(`document.querySelector('.vis-composer-slot textarea') === document.activeElement`)
+	u.click(`.vis-composer-slot .tag-chip[data-tag="question"]`)
+	p.WaitFor(`document.querySelector('.vis-composer-slot textarea') === document.activeElement`)
+	p.Type("Check responsive header")
+	u.click(`.vis-composer-slot .add-note-btn`)
+	p.WaitFor(`document.querySelector('.vis-frame-wrap .pin-dot:not(.draft)') !== null`)
+	assertVisPreserved("add pin on HTML shield")
+
+	u.click(`#vis-sidebar .ann-item .comment-del`)
+	p.WaitFor(`document.querySelector('.vis-frame-wrap .pin-dot:not(.draft)') === null`)
+	u.click("#toast-action")
+	p.WaitFor(`document.querySelector('.vis-frame-wrap .pin-dot:not(.draft)') !== null`)
+	p.MustEval(`(() => { const r = document.querySelector('.vis-pin-shield').getBoundingClientRect(); return {X: r.left + 90, Y: r.top + 90}; })()`, &shieldPt)
+	p.Click(shieldPt.X, shieldPt.Y, 0)
+	p.WaitFor(`document.querySelector('.vis-composer-slot textarea') === document.activeElement`)
+	p.Press("Escape", 0)
+	p.WaitFor(`document.querySelector('.vis-composer-slot .composer-box') === null`)
+	p.Press("f", 0)
+	p.Press("f", 0)
+	assertVisPreserved("remove, undo pin, Esc discard, and toggle sidebar")
+
+	// AC-3 (Tab preservation + jumpToFile): filter & collapse main.go, go to Visuals, then jumpToFile from Details drawer.
+	u.click(`#tabs button[data-tab="diff"]`)
+	var allTabsPreserved bool
+	p.MustEval(`window.__diffTable.isConnected && window.__mdBody.isConnected && window.__visIframe.isConnected`, &allTabsPreserved)
+	if !allTabsPreserved {
+		t.Fatal("tab switching destroyed preserved pane DOM")
+	}
+	u.click(`.diff-card[data-file="main.go"] .diff-card-head button`)
+	p.Press("/", 0)
+	p.Type("token")
+	p.WaitFor(`document.querySelector('.diff-card[data-file="main.go"]').hidden === true`)
+	p.MustEval(`document.activeElement.blur()`, nil)
+	u.click(`#tabs button[data-tab="visuals"]`)
+	u.click("#compass-toggle")
+	u.click(`#compass-drawer .finding-card[data-finding="F-1"] .finding-head .mini-pill`)
+	p.WaitFor(`document.querySelector('#tabs button[data-tab="diff"]').classList.contains('on') && document.querySelector('.diff-card[data-file="main.go"]').hidden === false && document.querySelector('.diff-card[data-file="main.go"] .diff-table') !== null`)
+	u.click("#compass-toggle")
+
+	u.click("#send-btn")
+	r := u.result().result
+	if r.ACs["AC-1"] != "pass" || len(r.Doc) != 1 || r.Doc[0].Tag != "drift" || r.Pick != "proto.html" || len(r.Visual) != 1 || r.Visual[0].Tag != "question" {
+		t.Fatalf("unexpected combined result: %+v", r)
+	}
+}

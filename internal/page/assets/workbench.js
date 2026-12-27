@@ -258,7 +258,16 @@
   function switchTab(id) {
     if (state.activeTab === id) return;
     state.activeTab = id;
-    renderChrome();
+    const nav = $("tabs");
+    if (nav && nav.children.length) {
+      nav.querySelectorAll("button[data-tab]").forEach((b) => {
+        const on = b.dataset.tab === id;
+        b.classList.toggle("on", on);
+        b.setAttribute("aria-pressed", String(on));
+      });
+    } else {
+      renderChrome();
+    }
     renderWorkspace();
     updateFooter();
   }
@@ -411,24 +420,30 @@
       const acList = el("div", { class: "ac-list" });
       p.acs.forEach((ac) => {
         const cur = state.acStatus[ac.id] || "";
+        const seg = el("div", { class: "mini-seg" }, [["pass", "Pass"], ["fail", "Fail"], ["na", "N/A"]].map(([val, lbl]) =>
+          el("button", {
+            type: "button",
+            class: "mini-pill" + (cur === val ? " on" : ""),
+            "aria-pressed": String(cur === val),
+            dataset: { value: val },
+            text: lbl,
+            onclick: () => {
+              if (state.acStatus[ac.id] === val) delete state.acStatus[ac.id];
+              else state.acStatus[ac.id] = val;
+              const next = state.acStatus[ac.id] || "";
+              if (next === "fail") autoSuggestChanges();
+              seg.querySelectorAll(".mini-pill").forEach((b) => {
+                const on = b.dataset.value === next;
+                b.classList.toggle("on", on);
+                b.setAttribute("aria-pressed", String(on));
+              });
+              updateFooter();
+            },
+          })
+        ));
         acList.appendChild(el("div", { class: "ac-row", dataset: { ac: ac.id } }, [
           el("div", {}, [el("span", { class: "ac-id", text: ac.id }), ac.text]),
-          el("div", { class: "mini-seg" }, [["pass", "Pass"], ["fail", "Fail"], ["na", "N/A"]].map(([val, lbl]) =>
-            el("button", {
-              type: "button",
-              class: "mini-pill" + (cur === val ? " on" : ""),
-              "aria-pressed": String(cur === val),
-              dataset: { value: val },
-              text: lbl,
-              onclick: () => {
-                if (state.acStatus[ac.id] === val) delete state.acStatus[ac.id];
-                else state.acStatus[ac.id] = val;
-                if (val === "fail" && state.acStatus[ac.id] === "fail") autoSuggestChanges();
-                renderCompassDrawer();
-                updateFooter();
-              },
-            })
-          )),
+          seg,
         ]));
       });
       drawer.appendChild(el("div", { class: "drawer-card" }, [
@@ -530,24 +545,83 @@
 
   // ---------- Workspace ----------
 
+  const tabPanes = new Map();
   let diffView = null;
+  let docsView = null;
+  let visualsView = null;
+
+  function activeTabKey() {
+    if (state.activeTab === "diff" && state.payload.diff) return "diff";
+    if (state.activeTab === "docs" && state.payload.docs && state.payload.docs.length) return "docs";
+    if (state.activeTab === "visuals" && state.payload.visuals && state.payload.visuals.length) return "visuals";
+    return "empty";
+  }
+
+  function syncSidebarDOM(sidebar, btn, label) {
+    if (sidebar) sidebar.classList.toggle("collapsed", !state.sidebarOpen);
+    if (btn) {
+      btn.title = (state.sidebarOpen ? "Hide " : "Show ") + label + " (f)";
+      const textNode = btn.firstChild;
+      if (textNode && textNode.nodeType === 3) textNode.nodeValue = (state.sidebarOpen ? "Hide " : "Show ") + label;
+    }
+  }
 
   function renderWorkspace() {
     hideSelectionPopover();
-    diffView = null;
     const ws = $("workspace");
-    ws.innerHTML = "";
-    if (state.activeTab === "diff" && state.payload.diff) {
-      renderDiffView(ws);
-    } else if (state.activeTab === "docs" && state.payload.docs && state.payload.docs.length) {
-      renderDocsView(ws);
-    } else if (state.activeTab === "visuals" && state.payload.visuals && state.payload.visuals.length) {
-      renderVisualsView(ws);
+    const loading = $("loading-card");
+    if (loading) loading.remove();
+
+    const key = activeTabKey();
+    tabPanes.forEach((pane, k) => { pane.hidden = k !== key; });
+
+    let pane = tabPanes.get(key);
+    if (!pane) {
+      pane = el("div", { class: "tab-pane", dataset: { tabPane: key } });
+      tabPanes.set(key, pane);
+      ws.appendChild(pane);
+      if (key === "diff") renderDiffView(pane);
+      else if (key === "docs") renderDocsView(pane);
+      else if (key === "visuals") renderVisualsView(pane);
+      else pane.appendChild(emptyState("Nothing to show here", "This review has no content in this view. You can still send or cancel it."));
     } else {
-      ws.appendChild(emptyState("Nothing to show here", "This review has no content in this view. You can still send or cancel it."));
+      pane.hidden = false;
+      if (key === "diff" && diffView) {
+        syncSidebarDOM($("diff-sidebar"), diffView.sideToggleBtn, "files");
+        syncDiffAnnotations();
+        if (state.composer) {
+          const rec = diffView.cards.get(state.composer.path);
+          if (rec) focusComposer(rec.body);
+        }
+      } else if (key === "docs") {
+        if (!docsView || docsView.docIdx !== state.activeDocIdx) {
+          renderDocsView(pane);
+        } else {
+          syncSidebarDOM(docsView.sidebar, docsView.sideToggleBtn, "contents");
+          syncDocAnnotations();
+          if (state.docComposer) focusComposer(docsView.body);
+        }
+      } else if (key === "visuals" && visualsView) {
+        syncSidebarDOM(visualsView.sidebar, visualsView.sideToggleBtn, "list");
+        syncVisualsStageIfNeeded();
+        syncVisualsAnnotations();
+        if (state.pinComposer) focusComposer(visualsView.stage);
+      }
     }
     // Any view change (mode, document, sidebar) can change the next step.
     updateHint();
+  }
+
+  function syncTabByKind(kind) {
+    if (kind === "composer" && diffView) {
+      syncDiffAnnotations();
+      if (state.fileFacet === "commented") syncDiffFilter();
+      renderFileTree();
+    } else if (kind === "docComposer" && docsView) {
+      syncDocAnnotations();
+    } else if (kind === "pinComposer" && visualsView) {
+      syncVisualsAnnotations();
+    }
   }
 
   // Re-render the current view without losing the reader's scroll position.
@@ -560,14 +634,20 @@
         const rec = diffView.cards.get(state.composer.path);
         if (rec) focusComposer(rec.body);
       }
+    } else if (state.activeTab === "docs" && docsView) {
+      if (docsView.docIdx !== state.activeDocIdx) {
+        const pane = tabPanes.get("docs");
+        if (pane) renderDocsView(pane);
+      } else {
+        syncDocAnnotations();
+        if (state.docComposer) focusComposer(docsView.body);
+      }
+    } else if (state.activeTab === "visuals" && visualsView) {
+      syncVisualsStageIfNeeded();
+      syncVisualsAnnotations();
+      if (state.pinComposer) focusComposer(visualsView.stage);
     } else {
-      const scroller = document.querySelector("#doc-scroll, #vis-stage");
-      const top = scroller ? scroller.scrollTop : 0;
       renderWorkspace();
-      const next = document.querySelector("#doc-scroll, #vis-stage");
-      if (next) next.scrollTop = top;
-      // Restoring the scroll position must not hide a draft that just opened.
-      if (next && activeComposerKind()) focusComposer(next);
     }
     updateFooter();
   }
@@ -575,14 +655,18 @@
   function setSidebarOpen(open) {
     state.sidebarOpen = open;
     if (state.activeTab === "diff" && diffView) {
-      const sb = $("diff-sidebar");
-      if (sb) sb.classList.toggle("collapsed", !open);
-      const btn = diffView.sideToggleBtn;
-      if (btn) {
-        btn.title = (open ? "Hide " : "Show ") + "files (f)";
-        const label = btn.firstChild;
-        if (label && label.nodeType === 3) label.nodeValue = (open ? "Hide " : "Show ") + "files";
-      }
+      syncSidebarDOM($("diff-sidebar"), diffView.sideToggleBtn, "files");
+      updateHint();
+      return;
+    }
+    if (state.activeTab === "docs" && docsView) {
+      syncSidebarDOM(docsView.sidebar, docsView.sideToggleBtn, "contents");
+      updateHint();
+      return;
+    }
+    if (state.activeTab === "visuals" && visualsView) {
+      syncSidebarDOM(visualsView.sidebar, visualsView.sideToggleBtn, "list");
+      visualsView.hintGen++;
       updateHint();
       return;
     }
@@ -676,15 +760,20 @@
     ]);
   }
 
+  const LIST_TO_COMPOSER = { diffComments: "composer", docComments: "docComposer", visualPins: "pinComposer" };
+
   // Remove a staged note and offer Undo that restores it at the same position.
   function removeWithUndo(listName, item) {
     const list = state[listName];
     const idx = list.indexOf(item);
     if (idx < 0) return;
     list.splice(idx, 1);
+    const ownerKind = LIST_TO_COMPOSER[listName];
+    if (ownerKind) syncTabByKind(ownerKind);
     refreshView();
     showToast("Note removed", () => {
       state[listName].splice(Math.min(idx, state[listName].length), 0, item);
+      if (ownerKind) syncTabByKind(ownerKind);
       refreshView();
     });
   }
@@ -700,11 +789,16 @@
   // one, wherever it is; if it held text, a toast offers Undo.
   function openComposer(kind, draft) {
     let replaced = null;
+    const cleared = [];
     for (const k of Object.keys(COMPOSER_TAB)) {
-      if (state[k] && (state[k].text || "").trim()) replaced = { kind: k, draft: state[k] };
+      if (state[k]) {
+        if ((state[k].text || "").trim()) replaced = { kind: k, draft: state[k] };
+        if (k !== kind) cleared.push(k);
+      }
       state[k] = null;
     }
     state[kind] = draft;
+    cleared.forEach(syncTabByKind);
     if (replaced) offerDraftUndo(replaced);
   }
 
@@ -752,22 +846,228 @@
 
   // ---------- Visuals ----------
 
-  function renderVisualsView(ws) {
+  function renderVisualsView(pane) {
+    pane.innerHTML = "";
     const visuals = state.payload.visuals || [];
     const layout = el("div", { class: "split-layout" });
 
-    const sidebar = el("aside", { class: "side-panel padded" + (state.sidebarOpen ? "" : " collapsed") });
+    const sidebar = el("aside", { class: "side-panel padded" + (state.sidebarOpen ? "" : " collapsed"), id: "vis-sidebar" });
     const vList = el("div", { class: "stack" });
+    const pinList = el("div", { class: "stack" });
+    const pinCountTitle = el("div", { class: "doc-section-title", text: "Pinned notes (" + state.visualPins.length + ")" });
+
+    sidebar.appendChild(el("div", {}, [
+      el("div", { class: "doc-section-title", text: "Visuals (" + visuals.length + ")" }),
+      vList,
+    ]));
+    sidebar.appendChild(el("div", {}, [pinCountTitle, pinList]));
+    layout.appendChild(sidebar);
+
+    const main = el("div", { class: "main-pane" });
+    const hasImagesForSlider = visuals.length >= 2 && visuals[0].kind !== "html" && visuals[1].kind !== "html";
+    const hasHTML = visuals.some((v) => v.kind === "html");
+    const sideToggleBtn = sideToggle("list");
+
+    const modeSeg = visuals.length >= 2 ? segButtons(state.visualMode, [
+      ["side-by-side", "Side by side", "Show all variants next to each other"],
+      ["single", "Single", "Show one variant at a time"],
+      hasImagesForSlider && ["slider", "Slider", "Wipe between the first two images"],
+      ["toggle", "Flip", "Flip between variants with Space"],
+    ], (id) => setVisualMode(id), "vis-modes") : null;
+
+    const viewportSeg = hasHTML ? segButtons(state.visualViewport, [
+      ["auto", "Auto", "Fit the page to the available width"],
+      ["390", "390px", "Phone width"],
+      ["768", "768px", "Tablet width"],
+      ["1280", "1280px", "Desktop width"],
+    ], (id) => setVisualViewport(id), "vis-widths") : null;
+
+    const pinModeBtn = hasHTML ? el("button", {
+      type: "button",
+      class: "mini-pill pin-mode" + (state.htmlPinMode ? " on" : ""),
+      "aria-pressed": String(state.htmlPinMode),
+      title: "When on, clicking the page pins a note instead of using the page",
+      text: "Pin on page",
+      onclick: () => setHtmlPinMode(!state.htmlPinMode),
+    }) : null;
+
+    const bgSeg = segButtons(state.visualBg, [
+      ["checker", "Checkerboard", "Checkerboard backdrop (shows transparency)"],
+      ["light", "Light", "Light backdrop"],
+      ["dark", "Dark", "Dark backdrop"],
+    ], (id) => setVisualBg(id), "vis-backdrops");
+
+    const toolbar = el("div", { class: "pane-toolbar" }, [
+      el("div", { class: "toolbar-left" }, [sideToggleBtn, modeSeg, viewportSeg, pinModeBtn]),
+      el("div", { class: "toolbar-right" }, [bgSeg]),
+    ]);
+    main.appendChild(toolbar);
+
+    const stage = el("div", { class: "vis-stage-scroll bg-" + state.visualBg, id: "vis-stage" });
+    main.appendChild(stage);
+    layout.appendChild(main);
+    pane.appendChild(layout);
+
+    visualsView = {
+      sidebar,
+      sideToggleBtn,
+      vList,
+      pinList,
+      pinCountTitle,
+      modeSeg,
+      viewportSeg,
+      pinModeBtn,
+      bgSeg,
+      stage,
+      hasImagesForSlider,
+      stageMode: "",
+      stageIdx: -1,
+      hintGen: 0,
+      cards: new Map(),
+    };
+    stage.addEventListener("scroll", () => { if (visualsView) visualsView.hintGen++; }, { passive: true });
+
+    renderVisualSidebarList();
+    renderVisualPinSidebar();
+    mountVisualsStage();
+    if (state.pinComposer) focusComposer(stage);
+  }
+
+  function updateSegActive(seg, activeVal) {
+    if (!seg) return;
+    seg.querySelectorAll("button").forEach((b) => {
+      const on = b.dataset.value === activeVal;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+  }
+
+  function setVisualMode(mode) {
+    if (state.visualMode === mode) return;
+    state.visualMode = mode;
+    if (!visualsView) { renderWorkspace(); return; }
+    updateSegActive(visualsView.modeSeg, mode);
+    mountVisualsStage();
+    updateHint();
+  }
+
+  function setVisualViewport(vp) {
+    if (state.visualViewport === vp) return;
+    state.visualViewport = vp;
+    if (!visualsView) { renderWorkspace(); return; }
+    updateSegActive(visualsView.viewportSeg, vp);
+    visualsView.cards.forEach((rec) => {
+      if (rec.frameWrap) rec.frameWrap.style.width = vp === "auto" ? "" : vp + "px";
+    });
+    visualsView.hintGen++;
+  }
+
+  function setVisualBg(bg) {
+    if (state.visualBg === bg) return;
+    state.visualBg = bg;
+    if (!visualsView) { renderWorkspace(); return; }
+    updateSegActive(visualsView.bgSeg, bg);
+    visualsView.stage.classList.remove("bg-checker", "bg-light", "bg-dark");
+    visualsView.stage.classList.add("bg-" + bg);
+  }
+
+  function setHtmlPinMode(on) {
+    if (state.htmlPinMode === on) return;
+    state.htmlPinMode = on;
+    if (!visualsView) { renderWorkspace(); updateFooter(); return; }
+    if (visualsView.pinModeBtn) {
+      visualsView.pinModeBtn.classList.toggle("on", on);
+      visualsView.pinModeBtn.setAttribute("aria-pressed", String(on));
+    }
+    visualsView.cards.forEach((rec) => {
+      if (!rec.frameWrap) return;
+      if (on && !rec.shield) {
+        const shield = el("div", { class: "vis-pin-shield" });
+        shield.addEventListener("click", (ev) => startPin(rec.visual, shield, ev, null));
+        pinHints(shield);
+        // Keep shield behind pin-dots so existing pins stay clickable.
+        const firstDot = rec.frameWrap.querySelector(".pin-dot");
+        if (firstDot) rec.frameWrap.insertBefore(shield, firstDot);
+        else rec.frameWrap.appendChild(shield);
+        rec.shield = shield;
+      } else if (!on && rec.shield) {
+        rec.shield.remove();
+        rec.shield = null;
+      }
+    });
+    updateFooter();
+  }
+
+  function toggleVisualPick(path) {
+    state.pick = state.pick === path ? "" : path;
+    if (visualsView) {
+      visualsView.cards.forEach((rec, p) => {
+        const picked = state.pick === p;
+        rec.card.classList.toggle("picked", picked);
+        if (rec.pickBtn) {
+          rec.pickBtn.classList.toggle("on", picked);
+          rec.pickBtn.setAttribute("aria-pressed", String(picked));
+          rec.pickBtn.title = picked ? "Click to unchoose" : "Tell the agent this variant is the one to keep";
+          rec.pickBtn.textContent = picked ? "★ Chosen" : "Choose this";
+        }
+      });
+      renderVisualSidebarList();
+    }
+    updateFooter();
+  }
+
+  function syncVisualsStageIfNeeded() {
+    if (!visualsView) return;
+    const needIdx = state.visualMode === "single" || state.visualMode === "toggle";
+    if (visualsView.stageMode !== state.visualMode || (needIdx && visualsView.stageIdx !== state.activeVisualIdx)) {
+      updateSegActive(visualsView.modeSeg, state.visualMode);
+      renderVisualSidebarList();
+      mountVisualsStage();
+    }
+  }
+
+  function mountVisualsStage() {
+    if (!visualsView) return;
+    const visuals = state.payload.visuals || [];
+    const stage = visualsView.stage;
+    stage.innerHTML = "";
+    visualsView.cards.clear();
+    visualsView.stageMode = state.visualMode;
+    visualsView.stageIdx = state.activeVisualIdx;
+
+    if (state.visualMode === "slider" && visualsView.hasImagesForSlider) {
+      stage.appendChild(renderSliderCard(visuals[0], visuals[1]));
+    } else if (state.visualMode === "toggle" && visuals.length >= 2) {
+      const cur = visuals[state.activeVisualIdx % visuals.length];
+      stage.appendChild(el("div", { class: "vis-grid single" }, [renderVisualCard(cur, true)]));
+    } else if (state.visualMode === "side-by-side" && visuals.length >= 2) {
+      stage.appendChild(el("div", { class: "vis-grid" }, visuals.map((v) => renderVisualCard(v, false))));
+    } else if (visuals.length) {
+      stage.appendChild(el("div", { class: "vis-grid single" }, [renderVisualCard(visuals[state.activeVisualIdx] || visuals[0], false)]));
+    }
+    syncVisualsAnnotations();
+  }
+
+  function renderVisualSidebarList() {
+    if (!visualsView) return;
+    const visuals = state.payload.visuals || [];
+    const pinCounts = new Map();
+    for (const p of state.visualPins) pinCounts.set(p.target, (pinCounts.get(p.target) || 0) + 1);
+    visualsView.vList.innerHTML = "";
+    const frag = document.createDocumentFragment();
     visuals.forEach((v, idx) => {
-      const pins = state.visualPins.filter((p) => p.target === v.path).length;
+      const pins = pinCounts.get(v.path) || 0;
       const isPicked = state.pick === v.path;
-      vList.appendChild(el("button", {
+      frag.appendChild(el("button", {
         type: "button",
         class: "file-item" + (idx === state.activeVisualIdx ? " active" : ""),
         onclick: () => {
           state.activeVisualIdx = idx;
           if (state.visualMode === "side-by-side") state.visualMode = "single";
-          renderWorkspace();
+          updateSegActive(visualsView.modeSeg, state.visualMode);
+          renderVisualSidebarList();
+          mountVisualsStage();
+          updateHint();
         },
       }, [
         el("span", { class: "st-badge", text: v.kind === "html" ? "UI" : "IMG" }),
@@ -778,87 +1078,76 @@
         pins > 0 ? el("span", { class: "cnt-tag", title: plural(pins, "pinned note", "pinned notes"), text: String(pins) }) : null,
       ]));
     });
-    sidebar.appendChild(el("div", {}, [
-      el("div", { class: "doc-section-title", text: "Visuals (" + visuals.length + ")" }),
-      vList,
-    ]));
+    visualsView.vList.appendChild(frag);
+  }
 
-    const pinList = el("div", { class: "stack" });
+  function renderVisualPinSidebar() {
+    if (!visualsView) return;
+    visualsView.pinCountTitle.textContent = "Pinned notes (" + state.visualPins.length + ")";
+    visualsView.pinList.innerHTML = "";
     if (state.visualPins.length === 0) {
-      pinList.appendChild(el("div", { class: "side-empty", text: "Click an image to pin a note to a spot. A cropped screenshot is attached automatically." }));
-    } else {
-      state.visualPins.forEach((pin, idx) => {
-        const tagObj = TAGS.find((t) => t.id === pin.tag) || TAGS[0];
-        pinList.appendChild(el("div", { class: "ann-item" }, [
-          el("div", { class: "ann-item-head" }, [
-            el("span", { text: "#" + (idx + 1) + " · " + tagObj.label }),
-            el("button", { type: "button", class: "comment-del", text: "Remove", onclick: () => removeWithUndo("visualPins", pin) }),
-          ]),
-          el("div", { class: "ann-quote", text: pin.target + " (" + Math.round(pin.x * 100) + "%, " + Math.round(pin.y * 100) + "%)" }),
-          el("div", { text: pin.comment }),
-        ]));
-      });
+      visualsView.pinList.appendChild(el("div", { class: "side-empty", text: "Click an image to pin a note to a spot. A cropped screenshot is attached automatically." }));
+      return;
     }
-    sidebar.appendChild(el("div", {}, [
-      el("div", { class: "doc-section-title", text: "Pinned notes (" + state.visualPins.length + ")" }),
-      pinList,
-    ]));
-    layout.appendChild(sidebar);
+    const frag = document.createDocumentFragment();
+    state.visualPins.forEach((pin, idx) => {
+      const tagObj = TAGS.find((t) => t.id === pin.tag) || TAGS[0];
+      frag.appendChild(el("div", { class: "ann-item" }, [
+        el("div", { class: "ann-item-head" }, [
+          el("span", { text: "#" + (idx + 1) + " · " + tagObj.label }),
+          el("button", { type: "button", class: "comment-del", text: "Remove", onclick: () => removeWithUndo("visualPins", pin) }),
+        ]),
+        el("div", { class: "ann-quote", text: pin.target + " (" + Math.round(pin.x * 100) + "%, " + Math.round(pin.y * 100) + "%)" }),
+        el("div", { text: pin.comment }),
+      ]));
+    });
+    visualsView.pinList.appendChild(frag);
+  }
 
-    const main = el("div", { class: "main-pane" });
-    const hasImagesForSlider = visuals.length >= 2 && visuals[0].kind !== "html" && visuals[1].kind !== "html";
-    const hasHTML = visuals.some((v) => v.kind === "html");
+  function syncVisualsAnnotations() {
+    if (!visualsView) return;
+    renderVisualSidebarList();
+    renderVisualPinSidebar();
 
-    const toolbar = el("div", { class: "pane-toolbar" }, [
-      el("div", { class: "toolbar-left" }, [
-        sideToggle("list"),
-        visuals.length >= 2 && segButtons(state.visualMode, [
-          ["side-by-side", "Side by side", "Show all variants next to each other"],
-          ["single", "Single", "Show one variant at a time"],
-          hasImagesForSlider && ["slider", "Slider", "Wipe between the first two images"],
-          ["toggle", "Flip", "Flip between variants with Space"],
-        ], (id) => { state.visualMode = id; renderWorkspace(); }, "vis-modes"),
-        hasHTML && segButtons(state.visualViewport, [
-          ["auto", "Auto", "Fit the page to the available width"],
-          ["390", "390px", "Phone width"],
-          ["768", "768px", "Tablet width"],
-          ["1280", "1280px", "Desktop width"],
-        ], (id) => { state.visualViewport = id; renderWorkspace(); }, "vis-widths"),
-        hasHTML && el("button", {
-          type: "button",
-          class: "mini-pill pin-mode" + (state.htmlPinMode ? " on" : ""),
-          "aria-pressed": String(state.htmlPinMode),
-          title: "When on, clicking the page pins a note instead of using the page",
-          text: "Pin on page",
-          onclick: () => { state.htmlPinMode = !state.htmlPinMode; renderWorkspace(); updateFooter(); },
-        }),
-      ]),
-      el("div", { class: "toolbar-right" }, [
-        segButtons(state.visualBg, [
-          ["checker", "Checkerboard", "Checkerboard backdrop (shows transparency)"],
-          ["light", "Light", "Light backdrop"],
-          ["dark", "Dark", "Dark backdrop"],
-        ], (id) => { state.visualBg = id; renderWorkspace(); }, "vis-backdrops"),
-      ]),
-    ]);
-    main.appendChild(toolbar);
+    visualsView.cards.forEach((rec, path) => {
+      const v = rec.visual;
+      const pinsForCard = state.visualPins
+        .map((p, globalIdx) => ({ ...p, num: globalIdx + 1 }))
+        .filter((p) => p.target === path);
 
-    const stage = el("div", { class: "vis-stage-scroll bg-" + state.visualBg, id: "vis-stage" });
-    if (state.visualMode === "slider" && hasImagesForSlider) {
-      stage.appendChild(renderSliderCard(visuals[0], visuals[1]));
-    } else if (state.visualMode === "toggle" && visuals.length >= 2) {
-      const cur = visuals[state.activeVisualIdx % visuals.length];
-      stage.appendChild(el("div", { class: "vis-grid single" }, [renderVisualCard(cur, true)]));
-    } else if (state.visualMode === "side-by-side" && visuals.length >= 2) {
-      stage.appendChild(el("div", { class: "vis-grid" }, visuals.map((v) => renderVisualCard(v, false))));
-    } else {
-      stage.appendChild(el("div", { class: "vis-grid single" }, [renderVisualCard(visuals[state.activeVisualIdx] || visuals[0], false)]));
-    }
+      rec.pinHost.querySelectorAll(".pin-dot").forEach((d) => d.remove());
+      appendPinDots(rec.pinHost, pinsForCard, path);
 
-    main.appendChild(stage);
-    layout.appendChild(main);
-    ws.appendChild(layout);
-    focusComposer(stage);
+      rec.composerSlot.innerHTML = "";
+      if (state.pinComposer && state.pinComposer.target === path) {
+        const pc = state.pinComposer;
+        rec.composerSlot.hidden = false;
+        rec.composerSlot.appendChild(composerBox({
+          title: "Pin on " + v.name + " (" + Math.round(pc.x * 100) + "%, " + Math.round(pc.y * 100) + "%)",
+          subtitle: v.kind !== "html" ? "A cropped screenshot of this spot is attached" : "",
+          tag: pc.tag,
+          text: pc.text,
+          placeholder: "What should change at this spot?",
+          onTag: (t) => {
+            pc.tag = t;
+            const box = rec.composerSlot.querySelector(".composer-box");
+            if (box) {
+              box.querySelectorAll(".tag-chip").forEach((b) => {
+                const on = b.dataset.tag === t;
+                b.classList.toggle("on", on);
+                b.setAttribute("aria-pressed", String(on));
+              });
+            }
+            focusComposer(rec.composerSlot);
+          },
+          onInput: (val) => { pc.text = val; },
+          onSave: savePinComposer,
+          onDiscard: () => discardComposer("pinComposer"),
+        }));
+      } else {
+        rec.composerSlot.hidden = true;
+      }
+    });
   }
 
   function renderSliderCard(a, b) {
@@ -900,20 +1189,33 @@
   function pinHints(host) {
     const follow = el("span", { class: "pin-hint", "aria-hidden": "true", text: "Click to pin a comment" });
     const fixed = el("span", { class: "pin-hint static", "aria-hidden": "true", text: "Tap to pin a comment" });
+    let cachedRect = null;
+    let cachedGen = -1;
+    let followW = 0;
+    let followH = 0;
+    const measure = () => {
+      cachedRect = host.getBoundingClientRect();
+      cachedGen = visualsView ? visualsView.hintGen : 0;
+      followW = follow.offsetWidth;
+      followH = follow.offsetHeight;
+    };
+    host.addEventListener("pointerenter", measure);
+    host.addEventListener("pointerleave", () => { cachedRect = null; });
     host.addEventListener("pointermove", (ev) => {
-      const r = host.getBoundingClientRect();
-      const x = ev.clientX - r.left + 14;
-      const y = ev.clientY - r.top + 14;
-      follow.style.transform = "translate(" + Math.min(x, Math.max(0, r.width - follow.offsetWidth - 4)) + "px, " + Math.min(y, Math.max(0, r.height - follow.offsetHeight - 4)) + "px)";
+      const gen = visualsView ? visualsView.hintGen : 0;
+      if (!cachedRect || cachedGen !== gen) measure();
+      const x = ev.clientX - cachedRect.left + 14;
+      const y = ev.clientY - cachedRect.top + 14;
+      follow.style.transform = "translate(" + Math.min(x, Math.max(0, cachedRect.width - followW - 4)) + "px, " + Math.min(y, Math.max(0, cachedRect.height - followH - 4)) + "px)";
     });
     host.append(follow, fixed);
   }
 
-  function startPin(v, host, ev) {
+  function startPin(v, host, ev, imgEl) {
     const rect = host.getBoundingClientRect();
     const x = round3((ev.clientX - rect.left) / Math.max(1, rect.width));
     const y = round3((ev.clientY - rect.top) / Math.max(1, rect.height));
-    openComposer("pinComposer", { target: v.path, visualID: v.id, x, y, tag: "fix", text: "", imgSrc: v.kind === "html" ? "" : v.url });
+    openComposer("pinComposer", { target: v.path, visualID: v.id, x, y, tag: "fix", text: "", imgSrc: v.kind === "html" ? "" : v.url, imgEl: imgEl || null });
     refreshView();
   }
 
@@ -930,22 +1232,22 @@
         title: "Show the next variant (Space)",
         onclick: () => {
           state.activeVisualIdx = (state.activeVisualIdx + 1) % visuals.length;
-          renderWorkspace();
+          renderVisualSidebarList();
+          mountVisualsStage();
         },
       }, ["Next variant", kbd("Space")]));
     }
+    let pickBtn = null;
     if (visuals.length >= 2) {
-      actions.appendChild(el("button", {
+      pickBtn = el("button", {
         type: "button",
         class: "mini-pill pick-btn" + (picked ? " on" : ""),
         "aria-pressed": String(picked),
         title: picked ? "Click to unchoose" : "Tell the agent this variant is the one to keep",
         text: picked ? "★ Chosen" : "Choose this",
-        onclick: () => {
-          state.pick = picked ? "" : v.path;
-          refreshView();
-        },
-      }));
+        onclick: () => toggleVisualPick(v.path),
+      });
+      actions.appendChild(pickBtn);
     }
 
     card.appendChild(el("div", { class: "vis-card-head" }, [
@@ -954,12 +1256,12 @@
     ]));
 
     const surface = el("div", { class: "vis-surface" });
-    const pinsForCard = state.visualPins
-      .map((p, globalIdx) => ({ ...p, num: globalIdx + 1 }))
-      .filter((p) => p.target === v.path);
+    let frameWrap = null;
+    let shield = null;
+    let pinHost = null;
 
     if (v.kind === "html") {
-      const frameWrap = el("div", { class: "vis-frame-wrap" });
+      frameWrap = el("div", { class: "vis-frame-wrap" });
       if (state.visualViewport !== "auto") frameWrap.style.width = state.visualViewport + "px";
       frameWrap.appendChild(el("iframe", {
         class: "vis-frame",
@@ -968,12 +1270,12 @@
         title: v.name,
       }));
       if (state.htmlPinMode) {
-        const shield = el("div", { class: "vis-pin-shield" });
-        shield.addEventListener("click", (ev) => startPin(v, shield, ev));
+        shield = el("div", { class: "vis-pin-shield" });
+        shield.addEventListener("click", (ev) => startPin(v, shield, ev, null));
         pinHints(shield);
         frameWrap.appendChild(shield);
       }
-      appendPinDots(frameWrap, pinsForCard, v.path);
+      pinHost = frameWrap;
       surface.appendChild(frameWrap);
     } else {
       const host = el("div", { class: "vis-pin-host" });
@@ -981,30 +1283,21 @@
         src: v.url,
         alt: v.name,
         draggable: "false",
-        onclick: (ev) => startPin(v, img, ev),
+        onclick: (ev) => startPin(v, img, ev, img),
       });
       host.appendChild(img);
       pinHints(host);
-      appendPinDots(host, pinsForCard, v.path);
+      pinHost = host;
       surface.appendChild(host);
     }
     card.appendChild(surface);
 
-    if (state.pinComposer && state.pinComposer.target === v.path) {
-      const pc = state.pinComposer;
-      card.appendChild(el("div", { class: "vis-composer-slot" }, [
-        composerBox({
-          title: "Pin on " + v.name + " (" + Math.round(pc.x * 100) + "%, " + Math.round(pc.y * 100) + "%)",
-          subtitle: v.kind !== "html" ? "A cropped screenshot of this spot is attached" : "",
-          tag: pc.tag,
-          text: pc.text,
-          placeholder: "What should change at this spot?",
-          onTag: (t) => { pc.tag = t; refreshView(); },
-          onInput: (val) => { pc.text = val; },
-          onSave: savePinComposer,
-          onDiscard: () => discardComposer("pinComposer"),
-        }),
-      ]));
+    const composerSlot = el("div", { class: "vis-composer-slot" });
+    composerSlot.hidden = true;
+    card.appendChild(composerSlot);
+
+    if (visualsView) {
+      visualsView.cards.set(v.path, { visual: v, card, frameWrap, shield, pinHost, pickBtn, composerSlot });
     }
     return card;
   }
@@ -1039,16 +1332,19 @@
     return Math.round(Math.max(0, Math.min(1, n)) * 1000) / 1000;
   }
 
-  async function capturePinCrop(imgSrc, x, y) {
+  async function capturePinCrop(imgSrc, x, y, imgEl) {
     if (!imgSrc) return "";
     try {
-      const img = new Image();
-      img.crossOrigin = "anonymous";
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = imgSrc;
-      });
+      let img = imgEl && imgEl.complete && imgEl.naturalWidth > 0 ? imgEl : null;
+      if (!img) {
+        img = new Image();
+        img.crossOrigin = "anonymous";
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = reject;
+          img.src = imgSrc;
+        });
+      }
       const w = img.naturalWidth || img.width;
       const h = img.naturalHeight || img.height;
       if (!w || !h) return "";
@@ -1112,47 +1408,29 @@
     noteAdded(pin.tag);
     refreshView();
     // The note shows at once; its crop uploads in the background and submit waits for it.
-    state.pendingCrops.push(capturePinCrop(pc.imgSrc, pc.x, pc.y).then((id) => { pin.crop = id; }));
+    state.pendingCrops.push(capturePinCrop(pc.imgSrc, pc.x, pc.y, pc.imgEl).then((id) => { pin.crop = id; }));
   }
 
   // ---------- Document ----------
 
-  function renderDocsView(ws) {
+  const DOC_CHUNK_BLOCKS = 25;
+
+  function renderDocsView(pane) {
+    hideSelectionPopover();
+    pane.innerHTML = "";
     const docs = state.payload.docs || [];
     const doc = docs[state.activeDocIdx] || docs[0];
-    if (!doc) return;
+    if (!doc) { docsView = null; return; }
 
     const layout = el("div", { class: "split-layout" });
-    const sidebar = el("aside", { class: "side-panel padded" + (state.sidebarOpen ? "" : " collapsed") });
+    const sidebar = el("aside", { class: "side-panel padded" + (state.sidebarOpen ? "" : " collapsed"), id: "doc-sidebar" });
+    let docSwitcher = null;
 
     if (docs.length > 1) {
-      const sw = el("div", { class: "stack" });
-      docs.forEach((d, idx) => {
-        const cnt = state.docComments.filter((c) => c.file === d.path).length;
-        sw.appendChild(el("button", {
-          type: "button",
-          class: "file-item" + (idx === state.activeDocIdx ? " active" : ""),
-          onclick: () => {
-            if (idx === state.activeDocIdx) return;
-            const draft = state.docComposer;
-            state.docComposer = null;
-            state.activeDocIdx = idx;
-            renderWorkspace();
-            updateFooter();
-            if (draft && (draft.text || "").trim()) offerDraftUndo({ kind: "docComposer", draft });
-          },
-        }, [
-          el("span", { class: "st-badge", text: "MD" }),
-          el("div", { class: "file-path-col" }, [
-            el("div", { class: "file-base", text: d.title }),
-            el("div", { class: "file-dir", text: d.path }),
-          ]),
-          cnt > 0 ? el("span", { class: "cnt-tag", title: plural(cnt, "note", "notes"), text: String(cnt) }) : null,
-        ]));
-      });
+      docSwitcher = el("div", { class: "stack" });
       sidebar.appendChild(el("div", {}, [
         el("div", { class: "doc-section-title", text: "Documents (" + docs.length + ")" }),
-        sw,
+        docSwitcher,
       ]));
     }
 
@@ -1176,40 +1454,16 @@
       ]));
     }
 
-    const docAnns = state.docComments.filter((c) => c.file === doc.path);
+    const annTitle = el("div", { class: "doc-section-title" });
     const annList = el("div", { class: "stack" });
-    if (docAnns.length === 0) {
-      annList.appendChild(el("div", { class: "side-empty", text: "Select text, or hover a paragraph and click +, to add a note." }));
-    } else {
-      docAnns.forEach((a) => {
-        const tagObj = TAGS.find((t) => t.id === a.tag) || TAGS[0];
-        annList.appendChild(el("button", {
-          type: "button",
-          class: "ann-item",
-          onclick: () => {
-            const blk = document.querySelector('.md-block[data-line-start="' + a.startLine + '"]');
-            if (blk) blk.scrollIntoView({ block: "center" });
-          },
-        }, [
-          el("div", { class: "ann-item-head" }, [
-            el("span", { text: tagObj.label }),
-            el("span", { class: "muted", text: formatLines(a.startLine, a.endLine) }),
-          ]),
-          a.quote && el("div", { class: "ann-quote", text: "“" + a.quote + "”" }),
-          el("div", { text: a.comment }),
-        ]));
-      });
-    }
-    sidebar.appendChild(el("div", {}, [
-      el("div", { class: "doc-section-title", text: "Your notes (" + docAnns.length + ")" }),
-      annList,
-    ]));
+    sidebar.appendChild(el("div", {}, [annTitle, annList]));
     layout.appendChild(sidebar);
 
     const main = el("div", { class: "main-pane" });
+    const sideToggleBtn = sideToggle("contents");
     main.appendChild(el("div", { class: "pane-toolbar" }, [
       el("div", { class: "toolbar-left" }, [
-        sideToggle("contents"),
+        sideToggleBtn,
         el("span", { class: "side-hint", text: "Select text to comment on it" }),
       ]),
       el("div", { class: "toolbar-right" }, [
@@ -1219,27 +1473,114 @@
 
     const scroll = el("div", { class: "doc-scroll", id: "doc-scroll" });
     const sheet = el("article", { class: "doc-sheet" });
-    const metaParts = [plural(doc.lines, "line", "lines")];
-    if ((doc.decisions || []).length) metaParts.push(plural(doc.decisions.length, "decision", "decisions"));
-    metaParts.push(plural(docAnns.length, "note", "notes"));
+    const metaCounts = el("span");
     sheet.appendChild(el("div", { class: "doc-sheet-meta" }, [
       el("span", { class: "doc-sheet-path", text: doc.path }),
-      el("span", { text: metaParts.join(" · ") }),
+      metaCounts,
     ]));
 
     const body = el("div", { class: "md-body", id: "md-body", html: doc.html });
-    enhanceDocBody(body, doc);
     sheet.appendChild(body);
     scroll.appendChild(sheet);
     main.appendChild(scroll);
     layout.appendChild(main);
-    ws.appendChild(layout);
-    focusComposer(body);
+    pane.appendChild(layout);
+
+    docsView = {
+      pane,
+      doc,
+      docIdx: state.activeDocIdx,
+      sidebar,
+      sideToggleBtn,
+      docSwitcher,
+      annTitle,
+      annList,
+      metaCounts,
+      scroll,
+      body,
+      blocksByStart: new Map(),
+      annotatedLines: new Set(),
+    };
+
+    enhanceDocBody(body, doc);
+    syncDocAnnotations();
+    if (state.docComposer) focusComposer(body);
   }
 
   function formatLines(s, e) {
     if (!s) return "";
     return s === e || !e ? "L" + s : "L" + s + "–" + e;
+  }
+
+  function renderDocSwitcher() {
+    if (!docsView || !docsView.docSwitcher) return;
+    const docs = state.payload.docs || [];
+    const counts = new Map();
+    for (const c of state.docComments) counts.set(c.file, (counts.get(c.file) || 0) + 1);
+    docsView.docSwitcher.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    docs.forEach((d, idx) => {
+      const cnt = counts.get(d.path) || 0;
+      frag.appendChild(el("button", {
+        type: "button",
+        class: "file-item" + (idx === state.activeDocIdx ? " active" : ""),
+        onclick: () => {
+          if (idx === state.activeDocIdx) return;
+          const draft = state.docComposer;
+          state.docComposer = null;
+          state.activeDocIdx = idx;
+          renderDocsView(docsView.pane);
+          updateFooter();
+          if (draft && (draft.text || "").trim()) offerDraftUndo({ kind: "docComposer", draft });
+        },
+      }, [
+        el("span", { class: "st-badge", text: "MD" }),
+        el("div", { class: "file-path-col" }, [
+          el("div", { class: "file-base", text: d.title }),
+          el("div", { class: "file-dir", text: d.path }),
+        ]),
+        cnt > 0 ? el("span", { class: "cnt-tag", title: plural(cnt, "note", "notes"), text: String(cnt) }) : null,
+      ]));
+    });
+    docsView.docSwitcher.appendChild(frag);
+  }
+
+  function renderDocSidebarMeta() {
+    if (!docsView) return;
+    const doc = docsView.doc;
+    const docAnns = state.docComments.filter((c) => c.file === doc.path);
+    const metaParts = [plural(doc.lines, "line", "lines")];
+    if ((doc.decisions || []).length) metaParts.push(plural(doc.decisions.length, "decision", "decisions"));
+    metaParts.push(plural(docAnns.length, "note", "notes"));
+    docsView.metaCounts.textContent = metaParts.join(" · ");
+
+    docsView.annTitle.textContent = "Your notes (" + docAnns.length + ")";
+    docsView.annList.innerHTML = "";
+    if (docAnns.length === 0) {
+      docsView.annList.appendChild(el("div", { class: "side-empty", text: "Select text, or hover a paragraph and click +, to add a note." }));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    docAnns.forEach((a) => {
+      const tagObj = TAGS.find((t) => t.id === a.tag) || TAGS[0];
+      frag.appendChild(el("button", {
+        type: "button",
+        class: "ann-item",
+        onclick: () => {
+          const blks = docsView.blocksByStart.get(a.startLine);
+          const blk = blks && blks[0];
+          if (blk) blk.scrollIntoView({ block: "center" });
+        },
+      }, [
+        el("div", { class: "ann-item-head" }, [
+          el("span", { text: tagObj.label }),
+          el("span", { class: "muted", text: formatLines(a.startLine, a.endLine) }),
+        ]),
+        a.quote && el("div", { class: "ann-quote", text: "“" + a.quote + "”" }),
+        el("div", { text: a.comment }),
+      ]));
+    });
+    docsView.annList.appendChild(frag);
   }
 
   function enhanceDocBody(body, doc) {
@@ -1265,6 +1606,9 @@
       const sLine = Number(blk.dataset.lineStart || 0);
       const eLine = Number(blk.dataset.lineEnd || sLine);
       if (!sLine) return;
+      let list = docsView.blocksByStart.get(sLine);
+      if (!list) { list = []; docsView.blocksByStart.set(sLine, list); }
+      list.push(blk);
 
       blk.prepend(el("button", {
         type: "button",
@@ -1278,34 +1622,95 @@
           openDocComposer(doc.path, sLine, eLine, preview, "fix");
         },
       }));
-
-      const anns = state.docComments.filter((c) => c.file === doc.path && c.startLine === sLine);
-      const hasComp = state.docComposer && state.docComposer.file === doc.path && state.docComposer.startLine === sLine;
-      if (anns.length > 0) blk.classList.add("has-comment");
-
-      if (anns.length > 0 || hasComp) {
-        const slot = el("div", { class: "doc-inline-slot" });
-        anns.forEach((a) => slot.appendChild(noteCard(a, formatLines(a.startLine, a.endLine), () => removeWithUndo("docComments", a))));
-        if (hasComp) {
-          const comp = state.docComposer;
-          slot.appendChild(composerBox({
-            title: "Note on " + formatLines(comp.startLine, comp.endLine),
-            quote: comp.quote,
-            tag: comp.tag,
-            text: comp.text,
-            placeholder: "What should change in this passage?",
-            onTag: (t) => { comp.tag = t; refreshView(); },
-            onInput: (val) => { comp.text = val; },
-            onSave: saveDocComposer,
-            onDiscard: () => discardComposer("docComposer"),
-          }));
-        }
-        blk.insertAdjacentElement("afterend", slot);
-      }
     });
+
+    // Chunk long specs so off-screen sections skip layout and paint during scroll.
+    const children = [...body.children];
+    if (children.length > 40) {
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < children.length; i += DOC_CHUNK_BLOCKS) {
+        const slice = children.slice(i, i + DOC_CHUNK_BLOCKS);
+        const chunk = el("div", { class: "md-chunk" });
+        chunk.style.containIntrinsicBlockSize = "auto " + (slice.length * 48) + "px";
+        slice.forEach((node) => chunk.appendChild(node));
+        frag.appendChild(chunk);
+      }
+      body.appendChild(frag);
+    }
 
     body.addEventListener("mouseup", () => {
       setTimeout(() => inspectDocSelection(body, doc), 10);
+    });
+  }
+
+  function syncDocAnnotations() {
+    if (!docsView) return;
+    const doc = docsView.doc;
+    renderDocSwitcher();
+    renderDocSidebarMeta();
+
+    const dirty = new Set(docsView.annotatedLines);
+    const commentsByLine = new Map();
+    for (const c of state.docComments) {
+      if (c.file !== doc.path) continue;
+      dirty.add(c.startLine);
+      let arr = commentsByLine.get(c.startLine);
+      if (!arr) { arr = []; commentsByLine.set(c.startLine, arr); }
+      arr.push(c);
+    }
+    const comp = state.docComposer && state.docComposer.file === doc.path ? state.docComposer : null;
+    if (comp) dirty.add(comp.startLine);
+
+    const touchedChunks = new Set();
+    for (const sLine of dirty) {
+      const blks = docsView.blocksByStart.get(sLine) || [];
+      const anns = commentsByLine.get(sLine) || [];
+      const hasComp = Boolean(comp && comp.startLine === sLine);
+
+      blks.forEach((blk) => {
+        const next = blk.nextElementSibling;
+        if (next && next.classList.contains("doc-inline-slot")) next.remove();
+        blk.classList.toggle("has-comment", anns.length > 0);
+        const chunk = blk.closest(".md-chunk");
+        if (chunk) touchedChunks.add(chunk);
+
+        if (anns.length > 0 || hasComp) {
+          const slot = el("div", { class: "doc-inline-slot" });
+          anns.forEach((a) => slot.appendChild(noteCard(a, formatLines(a.startLine, a.endLine), () => removeWithUndo("docComments", a))));
+          if (hasComp) {
+            slot.appendChild(composerBox({
+              title: "Note on " + formatLines(comp.startLine, comp.endLine),
+              quote: comp.quote,
+              tag: comp.tag,
+              text: comp.text,
+              placeholder: "What should change in this passage?",
+              onTag: (t) => {
+                comp.tag = t;
+                const box = slot.querySelector(".composer-box");
+                if (box) {
+                  box.querySelectorAll(".tag-chip").forEach((b) => {
+                    const on = b.dataset.tag === t;
+                    b.classList.toggle("on", on);
+                    b.setAttribute("aria-pressed", String(on));
+                  });
+                }
+                focusComposer(slot);
+              },
+              onInput: (val) => { comp.text = val; },
+              onSave: saveDocComposer,
+              onDiscard: () => discardComposer("docComposer"),
+            }));
+          }
+          blk.insertAdjacentElement("afterend", slot);
+        }
+      });
+
+      if (anns.length > 0 || hasComp) docsView.annotatedLines.add(sLine);
+      else docsView.annotatedLines.delete(sLine);
+    }
+
+    touchedChunks.forEach((ch) => {
+      ch.classList.toggle("has-inline", ch.querySelector(".doc-inline-slot") !== null);
     });
   }
 
@@ -2142,10 +2547,12 @@
 
   function jumpToFile(path) {
     const clean = path.replace(/^\.\//, "");
+    const switched = state.activeTab !== "diff";
     state.fileFacet = "all";
     state.fileFilter = "";
     state.collapsedFiles.delete(clean);
-    if (state.activeTab === "diff" && diffView) {
+    if (switched) switchTab("diff");
+    if (diffView) {
       const inp = $("file-filter-input");
       if (inp) inp.value = "";
       diffView.pills.querySelectorAll(".mini-pill").forEach((b) => {
@@ -2157,14 +2564,9 @@
       renderFileTree();
       syncDiffFilter();
       setActiveSidebarFile(clean);
-      scrollToFile(clean);
-      return;
     }
-    state.activeTab = "diff";
-    renderChrome();
-    renderWorkspace();
-    updateFooter();
-    requestAnimationFrame(() => scrollToFile(clean));
+    if (switched) requestAnimationFrame(() => scrollToFile(clean));
+    else scrollToFile(clean);
   }
 
   function jumpNext(pred, instant) {
@@ -2391,6 +2793,10 @@
     $("footer").hidden = true;
     $("tabs").hidden = true;
     $("cancel-btn").hidden = true;
+    tabPanes.clear();
+    diffView = null;
+    docsView = null;
+    visualsView = null;
     const ws = $("workspace");
     ws.innerHTML = "";
     ws.appendChild(el("div", { class: "done-card" + (cancelled ? " cancelled" : "") }, [
@@ -2414,6 +2820,7 @@
   }
 
   function bindGlobalUI() {
+    window.addEventListener("resize", () => { if (visualsView) visualsView.hintGen++; }, { passive: true });
     $("theme-toggle").addEventListener("click", toggleTheme);
     // A click with detail 0 comes from Enter or Space on the focused button.
     $("help-toggle").addEventListener("click", (e) => openHelp(e.detail === 0));
@@ -2487,7 +2894,12 @@
         const n = (state.payload.visuals || []).length;
         if (n >= 2) {
           state.activeVisualIdx = (state.activeVisualIdx + 1) % n;
-          renderWorkspace();
+          if (visualsView) {
+            renderVisualSidebarList();
+            mountVisualsStage();
+          } else {
+            renderWorkspace();
+          }
         }
       } else if (e.key === "s" && state.activeTab === "diff") {
         setDiffMode(state.diffMode === "unified" ? "split" : "unified");
