@@ -1,0 +1,24 @@
+{
+  "direction": "Opt-in, artifact-native, one-shot browser workbench for diffs, specs, and visual review with minimal token cost",
+  "invariants": [
+    "Zero external Go dependencies (stdlib only)",
+    "One-shot stateless lifecycle (no persistent ledger, relay daemon, or close command)",
+    "Loopback-only trust boundary with capability path, Origin/token checks, and sandboxed HTML frames",
+    "Compact agent-facing CLI and stdout JSON within scripts/measure-context.py budgets"
+  ],
+  "critical_paths": [
+    "main.go",
+    "internal/live/**",
+    "internal/review/git.go",
+    "internal/review/visual.go",
+    "internal/review/markdown.go",
+    "internal/rex/**",
+    "macos/notifier/**",
+    "SECURITY.md",
+    "scripts/measure-context.py"
+  ],
+  "avoid": [
+    "Do not re-introduce multi-round question ledgers, custom authoring DSLs, or mandatory dev-cycle hooks",
+    "Do not add external Go module dependencies or network calls from the browser shell"
+  ]
+}
