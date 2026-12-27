@@ -1,10 +1,10 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/taekwondodev/lavagna/internal/live"
@@ -29,21 +29,8 @@ func runCommand(args []string) int {
 	}
 
 	switch args[0] {
-	case "rex-click":
-		if len(args) == 3 {
-			target, err := rex.Decode(args[2])
-			if err == nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-				defer cancel()
-				err = target.Open(ctx, args[1], true)
-			}
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "lavagna: cannot show the Rex panel (%v)\n", err)
-				return 1
-			}
-			return 0
-		}
-		return live.Usage(os.Stdout, "usage: lavagna rex-click URL TARGET")
+	case "rex-panel":
+		return runRexPanel(args[1:])
 
 	case "review", "spec", "view":
 		mode := review.Mode(args[0])
@@ -51,6 +38,38 @@ func runCommand(args []string) int {
 	}
 
 	return live.Usage(os.Stdout, "unknown command; use: lavagna review | spec | view (or lavagna --help)")
+}
+
+func runRexPanel(args []string) int {
+	var mode, browser, pageURL string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if val, ok := takeFlag(args, &i, "--mode"); ok {
+			mode = val
+			continue
+		}
+		if val, ok := takeFlag(args, &i, "--browser"); ok {
+			browser = val
+			continue
+		}
+		if strings.HasPrefix(arg, "-") || pageURL != "" {
+			return live.Usage(os.Stdout, "usage: lavagna rex-panel --mode MODE --browser PATH URL")
+		}
+		pageURL = arg
+	}
+	if err := rex.ValidateBrowser(browser); err != nil {
+		return live.Usage(os.Stdout, err.Error())
+	}
+	if err := rex.ValidateLoopback(pageURL); err != nil {
+		return live.Usage(os.Stdout, err.Error())
+	}
+	_, _ = os.Stdout.WriteString(rex.StatusSequence(mode))
+	if err := syscall.Exec(browser, []string{browser, "open", pageURL}, os.Environ()); err != nil {
+		_, _ = os.Stdout.WriteString(rex.ClearStatusSequence)
+		fmt.Fprintf(os.Stderr, "lavagna: cannot launch terminal-browser (%v)\n", err)
+		return 1
+	}
+	return 0
 }
 
 func runReview(mode review.Mode, args []string) int {

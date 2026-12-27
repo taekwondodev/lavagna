@@ -10,7 +10,7 @@ Zero custom LLM authoring. Zero external Go dependencies. Works in any terminal 
 make install
 ```
 
-Building requires the Go version in [`go.mod`](go.mod). On macOS `make install` also builds `~/Applications/Lavagna.app` for native notifications (requires Xcode Command Line Tools / `swiftc`). `make uninstall` removes what `make install` installed. Run `make install-skill` to symlink the opt-in user-invoked agent skill ([`skills/lavagna/SKILL.md`](skills/lavagna/SKILL.md)) into `~/.agents/skills/lavagna`. The binary embeds its browser UI and [Atkinson Hyperlegible Next fonts](internal/page/assets/fonts) (SIL OFL 1.1).
+Building requires the Go version in [`go.mod`](go.mod). `make uninstall` removes what `make install` installed. Run `make install-skill` to symlink the opt-in user-invoked agent skill ([`skills/lavagna/SKILL.md`](skills/lavagna/SKILL.md)) into `~/.agents/skills/lavagna`. The binary embeds its browser UI and [Atkinson Hyperlegible Next fonts](internal/page/assets/fonts) (SIL OFL 1.1).
 
 ## Commands
 

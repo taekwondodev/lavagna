@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/taekwondodev/lavagna/internal/rex"
 )
 
 var testBinary string
@@ -58,6 +61,42 @@ func makeTempGitRepo(t *testing.T) string {
 	return repo
 }
 
+func makeFakeRexTools(t *testing.T) (tools, rexLog, panelFile string) {
+	t.Helper()
+	tools = t.TempDir()
+	rexLog = filepath.Join(tools, "rex-calls")
+	panelFile = filepath.Join(tools, "panel")
+	rexScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case " $* " in
+  *" block ls "*)
+    printf '{"blocks":[{"block_id":"block:22222222-2222-4222-8222-222222222222","placement":"placed","creator_name":"com.superlogical.terminal"}'
+    if [ -f %q ]; then printf ','; cat %q; fi
+    printf ']}'; exit 0 ;;
+  *" block close "*)
+    rm -f %q
+    printf '{}'; exit 0 ;;
+  *" split "*)
+    label=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--label" ]; then label=$arg; break; fi
+      prev=$arg
+    done
+    printf '{"block_id":"block:11111111-1111-4111-8111-111111111111","label":"%%s","placement":"placed","creator_name":"com.superlogical.terminal","owner":"client:33333333-3333-4333-8333-333333333333","window_id":"window:44444444-4444-4444-8444-444444444444"}' "$label" > %q
+    printf '{"block_ids":["block:11111111-1111-4111-8111-111111111111"]}'; exit 0 ;;
+esac
+exit 1
+`, rexLog, panelFile, panelFile, panelFile, panelFile)
+	if err := os.WriteFile(filepath.Join(tools, "rex"), []byte(rexScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tools, "terminal-browser"), []byte("#!/bin/sh\nprintf 'TB:%s\\n' \"$*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return tools, rexLog, panelFile
+}
+
 func TestHelpIsCompactAndZeroCeremony(t *testing.T) {
 	out, err := exec.Command(testBinary, "--help").CombinedOutput()
 	if err != nil {
@@ -98,53 +137,20 @@ func TestReviewTimeoutExitsCleanly(t *testing.T) {
 	}
 }
 
-func TestReviewSubmitAndNotificationRouting(t *testing.T) {
+func TestRexSplitLifecycleClosesOnSubmitAndDoesNotDuplicateNotifier(t *testing.T) {
 	repo := makeTempGitRepo(t)
 	home := t.TempDir()
+	// Even if a legacy Lavagna.app helper exists on disk, lavagna must never invoke it.
 	notifyLog := filepath.Join(home, "notified")
-	helper := filepath.Join(home, "Applications", "Lavagna.app", "Contents", "MacOS", "lavagna-notifier")
-	if err := os.MkdirAll(filepath.Dir(helper), 0o755); err != nil {
+	legacyHelper := filepath.Join(home, "Applications", "Lavagna.app", "Contents", "MacOS", "lavagna-notifier")
+	if err := os.MkdirAll(filepath.Dir(legacyHelper), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(helper, []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n", notifyLog)), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	tools := t.TempDir()
-	rexLog := filepath.Join(tools, "rex-calls")
-	panelFile := filepath.Join(tools, "panel")
-	rexScript := fmt.Sprintf(`#!/bin/sh
-printf '%%s\n' "$*" >> %q
-case " $* " in
-  *" block ls "*)
-    printf '{"blocks":[{"block_id":"block:22222222-2222-4222-8222-222222222222","placement":"placed","creator_name":"com.superlogical.terminal"}'
-    if [ -f %q ]; then printf ','; cat %q; fi
-    printf ']}'; exit 0 ;;
-  *" block focus "*|*" do session.select "*)
-    printf '{}'; exit 0 ;;
-  *" session inspect "*)
-    printf '{"session_id":"session:11111111-1111-4111-8111-111111111111"}'; exit 0 ;;
-  *" client ls "*)
-    printf '{"clients":[{"client_id":"client:33333333-3333-4333-8333-333333333333","info":{"kind":"app","platform":"macos"},"session_ids":["session:11111111-1111-4111-8111-111111111111"]}]}'; exit 0 ;;
-  *" split "*)
-    label=""
-    prev=""
-    for arg in "$@"; do
-      if [ "$prev" = "--label" ]; then label=$arg; break; fi
-      prev=$arg
-    done
-    printf '{"block_id":"block:11111111-1111-4111-8111-111111111111","label":"%%s","placement":"placed","creator_name":"com.superlogical.terminal","owner":"client:33333333-3333-4333-8333-333333333333","window_id":"window:44444444-4444-4444-8444-444444444444"}' "$label" > %q
-    printf '{"block_ids":["block:11111111-1111-4111-8111-111111111111"]}'; exit 0 ;;
-esac
-exit 1
-`, rexLog, panelFile, panelFile, panelFile)
-	if err := os.WriteFile(filepath.Join(tools, "rex"), []byte(rexScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tools, "terminal-browser"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := os.WriteFile(legacyHelper, []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n", notifyLog)), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
+	tools, rexLog, _ := makeFakeRexTools(t)
 	env := []string{
 		"PATH=" + tools + ":" + os.Getenv("PATH"),
 		"HOME=" + home,
@@ -172,7 +178,6 @@ exit 1
 	stderrW.Close()
 	defer func() { _ = cmd.Process.Kill() }()
 
-	// Read first line from stderr with bounded timeout
 	urlCh := make(chan string, 1)
 	go func() {
 		sc := bufio.NewScanner(stderrR)
@@ -196,27 +201,19 @@ exit 1
 		t.Fatalf("no URL in stderr: %q", firstLine)
 	}
 
-	// Wait for notification helper to record the Rex destination before submitting
+	// Wait for Rex split creation before submitting.
 	deadline := time.Now().Add(5 * time.Second)
-	var notified string
+	var calls string
 	for time.Now().Before(deadline) {
-		if b, err := os.ReadFile(notifyLog); err == nil && len(bytes.TrimSpace(b)) > 0 {
-			notified = strings.TrimSpace(string(b))
+		if b, err := os.ReadFile(rexLog); err == nil && strings.Contains(string(b), " split ") {
+			calls = string(b)
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	prefix := "ready " + pageURL + " --rex "
-	payload, ok := strings.CutPrefix(notified, prefix)
-	if !ok || !json.Valid([]byte(payload)) || strings.Contains(payload, pageURL) {
-		t.Fatalf("notification missing opaque Rex destination: %q", notified)
-	}
-
-	// Verify rex-click callback focuses the Rex panel
-	click := exec.Command(testBinary, "rex-click", pageURL, payload)
-	click.Env = env
-	if out, err := click.CombinedOutput(); err != nil {
-		t.Fatalf("rex-click failed: %v\n%s", err, out)
+	wantSplit := fmt.Sprintf("rex-panel --mode review --browser %s %s", filepath.Join(tools, "terminal-browser"), pageURL)
+	if !strings.Contains(calls, wantSplit) {
+		t.Fatalf("rex split did not launch rex-panel wrapper:\nwant substr: %s\ngot:\n%s", wantSplit, calls)
 	}
 
 	resp, err := http.Get(pageURL + "data")
@@ -251,5 +248,135 @@ exit 1
 	}
 	if strings.TrimSpace(stdout.String()) != `{"lavagna":"review","verdict":"approve"}` {
 		t.Fatalf("unexpected stdout: %q", stdout.String())
+	}
+
+	// Verify Rex split was closed on exit and legacy notifier was never invoked.
+	finalCalls, err := os.ReadFile(rexLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(finalCalls), "block close -s block:22222222-2222-4222-8222-222222222222 block:11111111-1111-4111-8111-111111111111") {
+		t.Fatalf("Rex split was not closed on submit:\n%s", string(finalCalls))
+	}
+	if _, err := os.Stat(notifyLog); !os.IsNotExist(err) {
+		t.Fatalf("legacy Lavagna.app notifier should not be invoked")
+	}
+}
+
+func TestRexSplitClosesOnTimeout(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	tools, rexLog, _ := makeFakeRexTools(t)
+
+	cmd := exec.Command(testBinary, "review", "--within", "1s")
+	cmd.Dir = repo
+	cmd.Env = []string{
+		"PATH=" + tools + ":" + os.Getenv("PATH"),
+		"HOME=" + t.TempDir(),
+		"BROWSER=rex-open",
+		"REX_BIN_DIR=" + tools,
+		"REX_SERVER=unix:///tmp/lavagna-rex-test.sock",
+		"REX_BLOCK=block:22222222-2222-4222-8222-222222222222",
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("review --within failed: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != `{"lavagna":"timeout"}` {
+		t.Fatalf("stdout=%q, want timeout", stdout.String())
+	}
+	calls, err := os.ReadFile(rexLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "block close -s block:22222222-2222-4222-8222-222222222222 block:11111111-1111-4111-8111-111111111111") {
+		t.Fatalf("Rex split was not closed on timeout:\n%s", string(calls))
+	}
+}
+
+func TestRexSplitClosesOnInterrupt(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	tools, rexLog, _ := makeFakeRexTools(t)
+
+	cmd := exec.Command(testBinary, "review")
+	cmd.Dir = repo
+	cmd.Env = []string{
+		"PATH=" + tools + ":" + os.Getenv("PATH"),
+		"HOME=" + t.TempDir(),
+		"BROWSER=rex-open",
+		"REX_BIN_DIR=" + tools,
+		"REX_SERVER=unix:///tmp/lavagna-rex-test.sock",
+		"REX_BLOCK=block:22222222-2222-4222-8222-222222222222",
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(rexLog); err == nil && strings.Contains(string(b), " split ") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("signal interrupt failed: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait after interrupt failed: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != `{"lavagna":"cancelled"}` {
+		t.Fatalf("stdout=%q, want cancelled", stdout.String())
+	}
+	calls, err := os.ReadFile(rexLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "block close -s block:22222222-2222-4222-8222-222222222222 block:11111111-1111-4111-8111-111111111111") {
+		t.Fatalf("Rex split was not closed on interrupt:\n%s", string(calls))
+	}
+}
+
+func TestRexPanelEmitsOSC7501AndValidatesInputs(t *testing.T) {
+	tools, _, _ := makeFakeRexTools(t)
+	tb := filepath.Join(tools, "terminal-browser")
+	otherExec := filepath.Join(tools, "not-browser")
+	if err := os.WriteFile(otherExec, []byte("#!/bin/sh\nprintf 'RAN\\n'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	page := "http://127.0.0.1:41234/s/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/"
+
+	out, err := exec.Command(testBinary, "rex-panel", "--mode", "spec", "--browser", tb, page).Output()
+	if err != nil {
+		t.Fatalf("rex-panel failed: %v", err)
+	}
+	want := rex.StatusSequence("spec") + "TB:open " + page + "\n"
+	if string(out) != want {
+		t.Fatalf("rex-panel stdout:\ngot:  %q\nwant: %q", string(out), want)
+	}
+
+	// Reject non-terminal-browser executables and non-loopback URLs with exit code 2 and no OSC/exec.
+	for name, args := range map[string][]string{
+		"non-browser":  {"rex-panel", "--mode", "review", "--browser", otherExec, page},
+		"remote url":   {"rex-panel", "--mode", "review", "--browser", tb, "https://example.com/"},
+		"url query":    {"rex-panel", "--mode", "review", "--browser", tb, page + "?x=1"},
+		"missing args": {"rex-panel", "--mode", "review"},
+	} {
+		cmd := exec.Command(testBinary, args...)
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Errorf("%s: want exit code 2, got err=%v out=%q", name, err, string(out))
+			continue
+		}
+		s := string(out)
+		if !strings.Contains(s, `"lavagna":"invalid"`) || strings.Contains(s, "\x1b]7501") || strings.Contains(s, "RAN") {
+			t.Errorf("%s: unexpected output %q", name, s)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -44,7 +45,6 @@ type fakeState struct {
 	Blocks               []fakeBlock `json:"blocks"`
 	Next                 int         `json:"next"`
 	FailSplitAfterCreate bool        `json:"fail_split_after_create"`
-	RefuseActions        bool        `json:"refuse_actions"`
 }
 
 type call struct {
@@ -103,10 +103,17 @@ func fakeTool(tool string, args []string) int {
 				}
 			}
 			json.NewEncoder(os.Stdout).Encode(map[string]any{"blocks": out})
-		case "focus":
-			if !slices.Contains(rest, anchorID) {
+		case "close":
+			if !slices.Contains(rest, anchorID) || len(rest) < 3 {
 				return deny()
 			}
+			targetID := rest[len(rest)-1]
+			idx := slices.IndexFunc(st.Blocks, func(b fakeBlock) bool { return b.ID == targetID && b.Session == sessionID })
+			if idx < 0 {
+				return deny()
+			}
+			st.Blocks = append(st.Blocks[:idx], st.Blocks[idx+1:]...)
+			save()
 		default:
 			return deny()
 		}
@@ -147,23 +154,6 @@ func fakeTool(tool string, args []string) int {
 			"anchor_block_id": blockArg,
 			"block_ids":       []string{made},
 		})
-	case "session":
-		if len(rest) >= 3 && rest[1] == "inspect" && rest[2] == anchorID {
-			json.NewEncoder(os.Stdout).Encode(map[string]any{"session_id": sessionID})
-			return 0
-		}
-		return deny()
-	case "client":
-		if len(rest) >= 2 && rest[1] == "ls" && slices.Contains(rest, anchorID) {
-			fmt.Printf(`{"clients":[{"client_id":"client:cli00001","info":{"kind":"cli","platform":"macos"}},`+
-				`{"client_id":%q,"info":{"kind":"app","platform":"macos"},"session_ids":[%q]}]}`+"\n", appID, sessionID)
-			return 0
-		}
-		return deny()
-	case "do":
-		if st.RefuseActions {
-			return deny()
-		}
 	default:
 		return deny()
 	}
@@ -253,10 +243,16 @@ func (e *env) calls(tool string, substr ...string) []call {
 	return out
 }
 
-func (e *env) open(page string, focus bool) error {
+func (e *env) open(page, mode string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	return e.target.Open(ctx, page, focus)
+	return e.target.Open(ctx, page, mode)
+}
+
+func (e *env) close(page, blockID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return e.target.Close(ctx, page, blockID)
 }
 
 func TestCaptureOnlyForCompleteLocalRexContext(t *testing.T) {
@@ -268,7 +264,6 @@ func TestCaptureOnlyForCompleteLocalRexContext(t *testing.T) {
 		"missing block":    {"REX_BLOCK": ""},
 		"malformed block":  {"REX_BLOCK": "block:../../x"},
 		"missing server":   {"REX_SERVER": ""},
-		"relative home":    {"HOME": "home"},
 	} {
 		if Capture(e.getenv(extra)) != nil {
 			t.Errorf("%s: captured a target", name)
@@ -287,39 +282,62 @@ func TestCaptureOnlyForCompleteLocalRexContext(t *testing.T) {
 	}
 }
 
-func TestTargetTransportRoundTripsAndRejectsUnsafePayloads(t *testing.T) {
-	e := newEnv(t)
-	raw := e.target.Encode()
-	if strings.Contains(raw, capA) || strings.Contains(raw, "\n") {
-		t.Fatalf("payload carries a page or spans lines: %s", raw)
+func TestStatusSequenceEncodesOSC7501Fields(t *testing.T) {
+	cases := []struct {
+		mode  string
+		title string
+		msg   string
+	}{
+		{"review", "Review", "Review pronta"},
+		{"spec", "Spec", "Spec pronta"},
+		{"view", "Visual", "Visual pronta"},
+		{"other", "Review", "Review pronta"},
 	}
-	got, err := Decode(raw)
-	if err != nil || *got != *e.target {
-		t.Fatalf("round trip: %v %+v", err, got)
-	}
-	for name, mutate := range map[string]func(map[string]any){
-		"remote server":  func(m map[string]any) { m["server"] = "tcp://example.com:9000" },
-		"malformed id":   func(m map[string]any) { m["anchor"] = "block:a b" },
-		"relative tool":  func(m map[string]any) { m["rex"] = "rex" },
-		"relative home":  func(m map[string]any) { m["home"] = "~/x" },
-		"unknown field":  func(m map[string]any) { m["cmd"] = "x" },
-		"old version":    func(m map[string]any) { m["v"] = 1 },
-		"relative brows": func(m map[string]any) { m["browser"] = "./terminal-browser" },
-	} {
-		var m map[string]any
-		json.Unmarshal([]byte(raw), &m)
-		mutate(m)
-		b, _ := json.Marshal(m)
-		if _, err := Decode(string(b)); err == nil {
-			t.Errorf("%s: accepted", name)
+	for _, tc := range cases {
+		seq := StatusSequence(tc.mode)
+		want := fmt.Sprintf("\x1b]7501;state=blocked:kind=question:app=lavagna:title=%s:msg=%s\x1b\\",
+			base64.StdEncoding.EncodeToString([]byte(tc.title)),
+			base64.StdEncoding.EncodeToString([]byte(tc.msg)),
+		)
+		if seq != want {
+			t.Errorf("mode %q: got %q, want %q", tc.mode, seq, want)
 		}
 	}
-	if _, err := Decode(raw[:len(raw)-1] + strings.Repeat(" ", maxPayload) + "}"); err == nil {
-		t.Error("oversized payload accepted")
+	if ClearStatusSequence != "\x1b]7501;state=clear\x1b\\" {
+		t.Errorf("unexpected ClearStatusSequence: %q", ClearStatusSequence)
 	}
-	for _, invalid := range []string{"not json", raw + "}", raw + " {}"} {
-		if _, err := Decode(invalid); err == nil {
-			t.Errorf("malformed or trailing JSON accepted: %q", invalid)
+}
+
+func TestValidateBrowserRejectsNonTerminalBrowser(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "terminal-browser")
+	if err := os.WriteFile(good, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonExec := filepath.Join(dir, "sub", "terminal-browser")
+	if err := os.MkdirAll(filepath.Dir(nonExec), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nonExec, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "sh")
+	if err := os.WriteFile(other, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateBrowser(good); err != nil {
+		t.Fatalf("valid terminal-browser rejected: %v", err)
+	}
+	for name, path := range map[string]string{
+		"empty":        "",
+		"relative":     "terminal-browser",
+		"non-exec":     nonExec,
+		"other binary": other,
+		"directory":    dir,
+		"nul byte":     good + "\x00",
+	} {
+		if err := ValidateBrowser(path); err == nil {
+			t.Errorf("%s (%q): accepted", name, path)
 		}
 	}
 }
@@ -334,7 +352,7 @@ func TestMissingToolsGiveSafeActionableErrors(t *testing.T) {
 		target *Target
 		want   string
 	}{"rex": {&noRex, "Rex CLI not found"}, "browser": {&noBrowser, "terminal-browser not found"}} {
-		err := tc.target.Open(context.Background(), pageA, false)
+		_, err := tc.target.Open(context.Background(), pageA, "review")
 		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "SECRETCAP") {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -347,23 +365,27 @@ func TestMissingToolsGiveSafeActionableErrors(t *testing.T) {
 	}
 }
 
-func TestOpenCreatesSplitUsingLatestCLIWithoutWorkarounds(t *testing.T) {
+func TestOpenCreatesSplitWithRexPanelStatusWrapper(t *testing.T) {
 	e := newEnv(t)
-	if err := e.open(pageA, false); err != nil {
+	blockID, err := e.open(pageA, "spec")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if blockID != "block:made0001" {
+		t.Fatalf("blockID = %q, want block:made0001", blockID)
 	}
 	splits := e.calls("rex", "split")
 	if len(splits) != 1 {
 		t.Fatalf("splits: %d", len(splits))
 	}
-	args := splits[0].Args
-	joined := strings.Join(args, " ")
+	joined := strings.Join(splits[0].Args, " ")
+	self, _ := os.Executable()
 	for _, want := range []string{
 		"--server unix:///tmp/rex%20test/server.sock --autostart=false --timeout 3s",
 		"split -s " + anchorID + " -b " + anchorID,
 		"--split=right --ratio 50",
 		"--focus=false --shell=none --json",
-		"-- " + filepath.Join(e.bin, "terminal-browser") + " open " + pageA,
+		"-- " + self + " rex-panel --mode spec --browser " + filepath.Join(e.bin, "terminal-browser") + " " + pageA,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("split args missing %q in %q", want, joined)
@@ -377,15 +399,6 @@ func TestOpenCreatesSplitUsingLatestCLIWithoutWorkarounds(t *testing.T) {
 	if got := len(e.calls("rex", "block ls")); got != 1 {
 		t.Errorf("expected exactly 1 block ls call, got %d", got)
 	}
-	if len(e.calls("terminal-browser")) != 0 {
-		t.Errorf("expected no terminal-browser config calls, got %+v", e.calls("terminal-browser"))
-	}
-	if _, err := os.Stat(filepath.Join(e.home, ".local", "share", "lavagna", "rex-browser")); !os.IsNotExist(err) {
-		t.Errorf("should not create per-conversation rex-browser profiles")
-	}
-	if len(e.calls("rex", "block focus")) != 0 {
-		t.Error("an unfocused open focused")
-	}
 }
 
 func TestOpenSamePageOnceAndDifferentPagesApart(t *testing.T) {
@@ -394,7 +407,7 @@ func TestOpenSamePageOnceAndDifferentPagesApart(t *testing.T) {
 	failures := make(chan error, 6)
 	for range 6 {
 		wg.Add(1)
-		go func() { defer wg.Done(); failures <- e.open(pageA, false) }()
+		go func() { defer wg.Done(); _, err := e.open(pageA, "review"); failures <- err }()
 	}
 	wg.Wait()
 	close(failures)
@@ -403,13 +416,13 @@ func TestOpenSamePageOnceAndDifferentPagesApart(t *testing.T) {
 			t.Errorf("concurrent open failed: %v", err)
 		}
 	}
-	if err := e.open(pageA, false); err != nil {
+	if _, err := e.open(pageA, "review"); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(e.calls("rex", "split")); n != 1 {
 		t.Fatalf("one page created %d panels", n)
 	}
-	if err := e.open(pageB, false); err != nil {
+	if _, err := e.open(pageB, "view"); err != nil {
 		t.Fatal(err)
 	}
 	labels := map[string]bool{}
@@ -421,44 +434,36 @@ func TestOpenSamePageOnceAndDifferentPagesApart(t *testing.T) {
 	}
 }
 
-func TestFocusReusesPanelSelectsAppAndRecreatesAfterClose(t *testing.T) {
+func TestCloseRemovesSplitByIDOrByLabelLookup(t *testing.T) {
 	e := newEnv(t)
-	if err := e.open(pageA, false); err != nil {
+	idA, err := e.open(pageA, "review")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.open(pageA, true); err != nil {
-		t.Fatal(err)
+	// Closing with known block ID must not require an extra block ls.
+	if err := e.close(pageA, idA); err != nil {
+		t.Fatalf("close by ID failed: %v", err)
 	}
-	if n := len(e.calls("rex", "split")); n != 1 {
-		t.Fatalf("focus created a panel: %d runs", n)
+	if got := len(e.calls("rex", "block ls")); got != 1 {
+		t.Errorf("block ls calls: %d, want 1", got)
 	}
-	// Open(false) did 1 block ls; Open(true) on existing panel must do only 1 block ls (2 total).
-	if got := len(e.calls("rex", "block ls")); got != 2 {
-		t.Errorf("block ls calls: %d, want 2", got)
-	}
-	made := e.read().Blocks[1].ID
-	if got := e.calls("rex", "block focus"); len(got) != 1 || !slices.Contains(got[0].Args, made) {
-		t.Errorf("block focus: %+v", got)
-	}
-	doCalls := e.calls("rex", "do session.select")
-	if len(doCalls) != 1 || !slices.Contains(doCalls[0].Args, "session_id="+sessionID) || !slices.Contains(doCalls[0].Args, "window_id="+windowID) || !slices.Contains(doCalls[0].Args, appID) {
-		t.Errorf("do session.select: %+v", doCalls)
+	if got := len(e.read().Blocks); got != 1 {
+		t.Fatalf("blocks remaining: %d, want 1", got)
 	}
 
-	st := e.read()
-	st.RefuseActions = true
-	e.write(st)
-	if err := e.open(pageA, true); err == nil || !strings.Contains(err.Error(), "Remote Control") || strings.Contains(err.Error(), "SECRETCAP") {
-		t.Fatalf("refused app selection needs a safe, actionable diagnostic: %v", err)
-	}
-	st.RefuseActions = false
-	st.Blocks = st.Blocks[:1]
-	e.write(st)
-	if err := e.open(pageA, true); err != nil {
+	// Open second panel and close with empty blockID (lookup by label fallback).
+	if _, err := e.open(pageB, "spec"); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(e.calls("rex", "split")); n != 2 {
-		t.Fatalf("closed panel was not recreated: %d runs", n)
+	if err := e.close(pageB, ""); err != nil {
+		t.Fatalf("close by label failed: %v", err)
+	}
+	if got := len(e.read().Blocks); got != 1 {
+		t.Fatalf("blocks remaining after label close: %d, want 1", got)
+	}
+	// Closing an already-gone panel via label lookup is a clean no-op.
+	if err := e.close(pageB, ""); err != nil {
+		t.Fatalf("close absent panel failed: %v", err)
 	}
 }
 
@@ -480,7 +485,7 @@ func TestFailuresAreSafeAndCreateNothingUnrelated(t *testing.T) {
 	st := e.read()
 	st.Blocks = nil
 	e.write(st)
-	err := e.open(pageA, true)
+	_, err := e.open(pageA, "review")
 	check("gone anchor", err)
 	if err != nil && !strings.Contains(err.Error(), "pane is gone") {
 		t.Errorf("gone anchor not actionable: %v", err)
@@ -488,7 +493,8 @@ func TestFailuresAreSafeAndCreateNothingUnrelated(t *testing.T) {
 
 	gone := *e.target
 	gone.anchor = "block:other001"
-	check("unknown anchor", gone.Open(context.Background(), pageA, false))
+	_, err = gone.Open(context.Background(), pageA, "review")
+	check("unknown anchor", err)
 	for name, page := range map[string]string{
 		"remote page":             "https://example.com/SECRETCAP",
 		"arbitrary loopback path": "http://127.0.0.1:41000/not-lavagna",
@@ -496,9 +502,20 @@ func TestFailuresAreSafeAndCreateNothingUnrelated(t *testing.T) {
 		"empty query":             pageA + "?",
 		"encoded path":            "http://127.0.0.1:41000/s/%30" + capA[1:] + "/",
 		"page fragment":           pageA + "#SECRETCAP",
+		"empty fragment":          pageA + "#",
+		"uppercase scheme":        strings.Replace(pageA, "http://", "HTTP://", 1),
 		"invalid port":            "http://127.0.0.1:0/s/" + capA + "/",
 	} {
-		check(name, e.target.Open(context.Background(), page, false))
+		_, err := e.target.Open(context.Background(), page, "review")
+		check(name, err)
+	}
+	closeErr := e.target.Close(context.Background(), pageA, "block:../../bad")
+	check("malformed close block id", closeErr)
+	if closeErr != nil && !strings.Contains(closeErr.Error(), "malformed") {
+		t.Errorf("malformed close block ID error not descriptive: %v", closeErr)
+	}
+	if n := len(e.calls("rex", "block close")); n != 0 {
+		t.Errorf("malformed close block ID still called rex block close %d times", n)
 	}
 	if n := len(e.calls("rex", "split")); n != 0 {
 		t.Errorf("a failed open still created %d panels", n)
@@ -510,13 +527,14 @@ func TestRetryAdoptsPanelCreatedBeforeFailedResponse(t *testing.T) {
 	st := e.read()
 	st.FailSplitAfterCreate = true
 	e.write(st)
-	if err := e.open(pageA, false); err != nil {
-		t.Fatalf("created panel was not adopted: %v", err)
+	id, err := e.open(pageA, "review")
+	if err != nil || id != "block:made0001" {
+		t.Fatalf("created panel was not adopted: id=%q err=%v", id, err)
 	}
 	st = e.read()
 	st.FailSplitAfterCreate = false
 	e.write(st)
-	if err := e.open(pageA, false); err != nil || len(e.read().Blocks) != 2 {
+	if _, err := e.open(pageA, "review"); err != nil || len(e.read().Blocks) != 2 {
 		t.Fatalf("retry duplicated the panel: %v %d", err, len(e.read().Blocks))
 	}
 }

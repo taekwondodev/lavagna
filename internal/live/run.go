@@ -109,25 +109,28 @@ func Run(req review.Request, opts Options) int {
 	pageURL := srv.pageURL()
 	fmt.Fprintf(errw, "lavagna: %s\n", pageURL)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
+	target := rex.Capture(opts.Getenv)
+	var panelID string
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	var bgWG sync.WaitGroup
 	defer func() {
+		stop()
 		bgCancel()
 		bgWG.Wait()
+		if target != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer closeCancel()
+			_ = target.Close(closeCtx, pageURL, panelID)
+		}
 	}()
 
-	target := rex.Capture(opts.Getenv)
-	bgWG.Add(2)
+	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		reveal(bgCtx, opts.Getenv, errw, pageURL, target)
-	}()
-	go func() {
-		defer bgWG.Done()
-		announce(bgCtx, opts.Getenv, errw, pageURL, target)
+		panelID = reveal(bgCtx, opts.Getenv, errw, pageURL, string(req.Mode), target)
 	}()
 
 	var timeoutCh <-chan time.Time

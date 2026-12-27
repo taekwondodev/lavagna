@@ -91,6 +91,6 @@ With annotations, findings, ACs, grilling choices, or visual pins:
 }
 ```
 
-## Rex and macOS notifications
+## Rex notifications
 
-When invoked inside [Rex](https://www.superlogical.com/rex/docs/) (`REX_SERVER` and `REX_BLOCK` present, without an explicit non-Rex `BROWSER` override), `lavagna` opens a right-hand `terminal-browser` split without stealing focus. On macOS, `~/Applications/Lavagna.app` posts a fixed-text notification ("Lavagna pronta") whose click focuses the Rex panel or Chrome tab.
+When invoked inside [Rex](https://www.superlogical.com/rex/docs/) (`REX_SERVER` and `REX_BLOCK` present, without an explicit non-Rex `BROWSER` override), `lavagna` opens a right-hand `terminal-browser` split without stealing focus and reports `OSC 7501` program status (`state=blocked`, `kind=question`, `app=lavagna`) on that split block. Rex handles background notifications, Dock badges, tab indicators, sounds, per-tab mute, and click-to-focus natively with no duplicate notifier app. On submit, cancel, or `--within` timeout, `lavagna` closes the split automatically so the layout stays clean and the `blocked` status clears immediately. Outside Rex, `lavagna` opens the workbench directly via `$BROWSER` or macOS `open`.

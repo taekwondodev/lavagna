@@ -12,17 +12,18 @@ import (
 	"github.com/taekwondodev/lavagna/internal/rex"
 )
 
-func reveal(ctx context.Context, getenv func(string) string, errw io.Writer, url string, target *rex.Target) {
+func reveal(ctx context.Context, getenv func(string) string, errw io.Writer, url, mode string, target *rex.Target) string {
 	if ctx.Err() != nil {
-		return
+		return ""
 	}
 	if target != nil {
 		openCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		if err := target.Open(openCtx, url, false); err != nil && ctx.Err() == nil {
+		blockID, err := target.Open(openCtx, url, mode)
+		if err != nil && ctx.Err() == nil {
 			fmt.Fprintf(errw, "lavagna: cannot open the Rex panel (%v); fix Rex or terminal-browser, or set BROWSER\n", err)
 		}
-		return
+		return blockID
 	}
 	cmd := exec.Command("open", url)
 	if raw := strings.TrimSpace(getenv("BROWSER")); raw != "" {
@@ -34,7 +35,8 @@ func reveal(ctx context.Context, getenv func(string) string, errw io.Writer, url
 	}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(errw, "lavagna: cannot open the page (%v); open %s\n", err, url)
-		return
+		return ""
 	}
 	go cmd.Wait()
+	return ""
 }

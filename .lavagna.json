@@ -13,7 +13,6 @@
     "internal/review/visual.go",
     "internal/review/markdown.go",
     "internal/rex/**",
-    "macos/notifier/**",
     "SECURITY.md",
     "scripts/measure-context.py"
   ],

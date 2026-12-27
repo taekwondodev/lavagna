@@ -4,7 +4,7 @@ Daily use starts in [Review workbench](review.md). The [component map](ARCHITECT
 
 ## Setup
 
-Use the Go version in [`go.mod`](../go.mod). The binary uses only the Go standard library and embeds the browser UI and font assets. [`Makefile`](../Makefile) owns installation; on macOS it compiles `macos/notifier` with `swiftc` and ad-hoc signs `~/Applications/Lavagna.app`.
+Use the Go version in [`go.mod`](../go.mod). The binary uses only the Go standard library and embeds the browser UI and font assets. [`Makefile`](../Makefile) owns installation.
 
 ```sh
 go test ./...
@@ -23,11 +23,11 @@ Run `go test ./...` and build to a temporary path so verification does not overw
 | Lexical syntax highlighting | `go test -v ./internal/highlight` |
 | Diagram grammar, font metrics, and layout | `go test -v ./internal/diagram`; `BenchmarkFlowAtTheLimit` |
 | One-shot server, security, browser E2E, and frame isolation | `go test -v ./internal/live` |
-| Rex panel reconciliation and routing | `go test -v ./internal/rex` |
-| CLI flags, timeout, submit, and notifier routing | `go test -v .` |
+| Rex split lifecycle and OSC 7501 status | `go test -v ./internal/rex` |
+| CLI flags, timeout, submit, and Rex panel wrapper | `go test -v .` |
 | Agent-facing token budget | `uv run scripts/measure-context.py` |
 
-Browser tests use [`internal/cdptest`](../internal/cdptest) to drive headless Chrome and skip if Chrome or Chromium is unavailable. Check for skips before claiming browser coverage. CLI tests set `BROWSER=true` and an isolated `HOME` so they never open user tabs or invoke the installed notification helper. After changing `macos/notifier`, compile it and verify notification text and click routing on macOS by hand.
+Browser tests use [`internal/cdptest`](../internal/cdptest) to drive headless Chrome and skip if Chrome or Chromium is unavailable. Check for skips before claiming browser coverage. CLI tests set `BROWSER=true` and an isolated `HOME` (or stub `rex` / `terminal-browser` binaries) so they never open user tabs or touch a live Rex session.
 
 ## Documentation ownership
 
