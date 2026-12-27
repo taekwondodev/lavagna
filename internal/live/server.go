@@ -1,7 +1,9 @@
 package live
 
 import (
-	"bytes"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,396 +11,77 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 
-	"github.com/taekwondodev/lavagna/internal/conversation"
 	"github.com/taekwondodev/lavagna/internal/page"
-	"github.com/taekwondodev/lavagna/internal/round"
+	"github.com/taekwondodev/lavagna/internal/review"
 )
 
 const (
-	maxCommentBytes = 32 << 10
-	maxResultBytes  = 48 << 10
-	maxBody         = 256 << 10
-	maxImages       = 8
-	maxImageBytes   = 10 << 20
-	retryMillis     = 250
-	inactive        = "Questo round non è più attivo."
-	resuming        = "L’agente sta riprendendo l’attesa: riprova tra poco."
+	maxSubmitBytes = 256 << 10
+	maxCropBytes   = 10 << 20
+	maxCropFiles   = 16
+	shellCSP       = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	frameCSP       = "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
 )
 
-const (
-	shellCSP = "default-src 'none'; script-src 'self' data:; style-src 'self' data:; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; frame-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-	frameCSP = "sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
-)
-
-var submissionPattern = regexp.MustCompile(`^s-[0-9a-f]{8,64}$`)
-
-var imageExtensions = map[string]string{
-	"image/png":  ".png",
-	"image/jpeg": ".jpg",
-	"image/webp": ".webp",
-	"image/gif":  ".gif",
+type outcome struct {
+	cancelled bool
+	result    review.Result
 }
 
-type stage int
-
-const (
-	pending stage = iota
-	accepted
-	returned
-	received
-	unread
-	ended
-	aborted
-	unreadAborted
-)
-
-func (s stage) MarshalText() ([]byte, error) {
-	return []byte([...]string{"", "accepted", "returned", "received", "unread", "ended", "aborted", "unread-aborted"}[s]), nil
+type reviewServer struct {
+	host      string
+	cap       string
+	token     string
+	bundle    *review.Bundle
+	mu        sync.Mutex
+	done      bool
+	cropDir   string
+	cropCount int
+	crops     map[string]string // crop id -> absolute file path
+	resultCh  chan outcome
+	seen      chan struct{}
+	seenOnce  sync.Once
 }
 
-type view struct {
-	ID         string                `json:"round"`
-	Call       string                `json:"call"`
-	Build      string                `json:"build"`
-	Token      string                `json:"token"`
-	Limit      int                   `json:"limit"`
-	ImageLimit int                   `json:"imageLimit"`
-	ImageBytes int                   `json:"imageBytes"`
-	Previous   *conversation.Outcome `json:"previous"`
-
-	Paused bool      `json:"paused,omitempty"`
-	Phase  phaseView `json:"phase"`
-}
-
-type phaseView struct {
-	Title     string                  `json:"title,omitempty"`
-	Round     int                     `json:"round"`
-	Questions []questionView          `json:"questions"`
-	Overview  []messageView           `json:"overview"`
-	Decisions []conversation.Decision `json:"decisions"`
-}
-
-type questionView struct {
-	ID        string                `json:"id"`
-	Title     string                `json:"title"`
-	After     []string              `json:"after,omitempty"`
-	Status    conversation.Status   `json:"status"`
-	Round     int                   `json:"round,omitempty"`
-	Marks     []conversation.Marked `json:"marks,omitempty"`
-	Version   int                   `json:"version,omitempty"`
-	Lead      string                `json:"lead,omitempty"`
-	Options   []round.PhaseOption   `json:"options,omitempty"`
-	Reason    string                `json:"reason,omitempty"`
-	Answer    *conversation.Answer  `json:"answer,omitempty"`
-	Thread    []messageView         `json:"thread"`
-	Frame     string                `json:"frame,omitempty"`
-	Resources []string              `json:"resources,omitempty"`
-}
-
-type messageView struct {
-	Author     string   `json:"author"`
-	Round      int      `json:"round"`
-	Submission string   `json:"submission,omitempty"`
-	Text       string   `json:"text,omitempty"`
-	Images     []string `json:"images,omitempty"`
-}
-
-type frame struct {
-	key   string
-	doc   []byte
-	files map[string]round.File
-}
-
-type receipt struct {
-	Submission  string `json:"submission"`
-	Stage       stage  `json:"stage"`
-	Unwitnessed bool   `json:"unwitnessed,omitempty"`
-}
-
-type phaseFeedback struct {
-	Choice   string
-	Answer   string
-	Messages []string
-	Images   []string
-}
-
-type batch struct {
-	round      string
-	submission string
-	questions  map[string]phaseFeedback
-	overview   phaseFeedback
-}
-
-type phaseQuestionLine struct {
-	Choice   string `json:"choice,omitempty"`
-	Answer   any    `json:"answer,omitempty"`
-	Messages any    `json:"messages,omitempty"`
-	Images   any    `json:"images,omitempty"`
-}
-
-type phaseOutcomeLine struct {
-	Lavagna    string                       `json:"lavagna"`
-	Round      string                       `json:"round"`
-	Submission string                       `json:"submission"`
-	Deferred   bool                         `json:"deferred,omitempty"`
-	Questions  map[string]phaseQuestionLine `json:"questions"`
-	Overview   *phaseQuestionLine           `json:"overview,omitempty"`
-}
-
-func (b batch) phaseLine() phaseOutcomeLine {
-	questions := map[string]phaseQuestionLine{}
-	for id, f := range b.questions {
-		line := phaseQuestionLine{Choice: f.Choice}
-		if f.Answer != "" {
-			line.Answer = f.Answer
-		}
-		if len(f.Messages) > 0 {
-			line.Messages = f.Messages
-		}
-		if len(f.Images) > 0 {
-			line.Images = f.Images
-		}
-		questions[id] = line
-	}
-	var overview *phaseQuestionLine
-	if len(b.overview.Messages) > 0 || len(b.overview.Images) > 0 {
-		overview = &phaseQuestionLine{}
-		if len(b.overview.Messages) > 0 {
-			overview.Messages = b.overview.Messages
-		}
-		if len(b.overview.Images) > 0 {
-			overview.Images = b.overview.Images
-		}
-	}
-	return phaseOutcomeLine{Lavagna: "feedback", Round: b.round, Submission: b.submission, Questions: questions, Overview: overview}
-}
-
-func (b batch) ledgerBatch() conversation.Batch {
-	out := conversation.Batch{Submission: b.submission, Questions: map[string]conversation.Feedback{}, Overview: conversation.Feedback{Messages: b.overview.Messages, Images: b.overview.Images}}
-	for id, f := range b.questions {
-		out.Questions[id] = conversation.Feedback{Choice: f.Choice, Answer: f.Answer, Messages: f.Messages, Images: f.Images}
-	}
-	return out
-}
-
-type upload struct {
-	path        string
-	contentType string
-}
-
-type server struct {
-	origin      conversation.Origin
-	mu          sync.Mutex
-	gate        gate
-	view        *view
-	frames      map[string]*frame
-	options     map[string]map[string]bool
-	answerable  map[string]bool
-	imageDir    string
-	uploads     map[string]upload
-	stage       stage
-	unwitnessed bool
-	streams     map[chan event]struct{}
-	accepted    chan batch
-	seen        chan struct{}
-	seenOnce    sync.Once
-	done        chan struct{}
-	stopOnce    sync.Once
-	closeToken  string
-	cleaned     chan struct{}
-	cleanOnce   sync.Once
-}
-
-type event struct {
-	name string
-	data any
-}
-
-type roundSpec struct {
-	Origin   conversation.Origin
-	ID       string
-	Call     string
-	Token    string
-	FrameKey string
-	Previous *conversation.Outcome
-	Images   string
-	Ledger   conversation.Ledger
-
-	Questions []round.PhaseQuestion
-}
-
-func newRound(spec roundSpec) *server {
-	l := spec.Ledger
-	s := newServer(spec.Origin)
-	s.imageDir = spec.Images
-	s.loadUploads()
-	s.gate = gate{cap: spec.Origin.Cap, round: spec.ID, token: spec.Token}
-	s.frames = map[string]*frame{}
-	s.view = &view{ID: spec.ID, Call: spec.Call, Build: page.Build, Token: spec.Token, Limit: maxCommentBytes, ImageLimit: maxImages, ImageBytes: maxImageBytes, Previous: spec.Previous,
-		Phase: phaseView{Title: l.Title, Round: l.Round, Questions: []questionView{}, Overview: messages(l.Overview), Decisions: append([]conversation.Decision{}, l.Decisions...)}}
-	for _, q := range spec.Questions {
-		entry := l.Questions[q.ID]
-		v := questionView{ID: q.ID, Title: entry.Title, After: entry.After, Status: entry.Status, Round: entry.Round, Marks: entry.Marks, Version: entry.Version,
-			Lead: q.Lead, Options: q.Options, Reason: q.Reason, Answer: entry.Answer, Thread: messages(entry.Thread)}
-
-		s.answerable[q.ID] = entry.Status == conversation.Open && entry.Round == l.Round
-		s.options[q.ID] = map[string]bool{}
-		for _, o := range q.Options {
-			s.options[q.ID][o.ID] = true
-		}
-		if entry.Status != conversation.Planned && q.HTML != "" {
-			files := map[string]round.File{}
-			var names []string
-			for _, file := range q.Resources {
-				files[file.Name] = file
-				names = append(names, "../"+q.ID+"/"+file.Name)
-			}
-			f := &frame{key: spec.FrameKey + q.ID, files: files, doc: page.Frame(q.HTML, names)}
-			s.frames[q.ID] = f
-			v.Frame = "/f/" + f.key + "/" + q.ID + "/"
-			for _, name := range []string{"", page.FrameAsset + "lavagna.css", page.FrameAsset + "frame.js", page.FrameAsset + page.Font} {
-				v.Resources = append(v.Resources, v.Frame+name)
-			}
-			for _, file := range q.Resources {
-				v.Resources = append(v.Resources, v.Frame+(&url.URL{Path: file.Name}).EscapedPath())
-			}
-		}
-		s.view.Phase.Questions = append(s.view.Phase.Questions, v)
-	}
-	return s
-}
-
-func messages(thread []conversation.Message) []messageView {
-	out := []messageView{}
-	for _, m := range thread {
-		v := messageView{Author: m.Author, Round: m.Round, Submission: m.Submission, Text: m.Text}
-		for _, path := range m.Images {
-			v.Images = append(v.Images, strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-		}
-		out = append(out, v)
-	}
-	return out
-}
-
-func (s *server) loadUploads() {
-	entries, err := os.ReadDir(s.imageDir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !submissionPattern.MatchString("s-"+strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))) {
-			continue
-		}
-		ext := filepath.Ext(entry.Name())
-		contentType := map[string]string{".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}[ext]
-		if contentType == "" {
-			continue
-		}
-		id := strings.TrimSuffix(entry.Name(), ext)
-		s.uploads[id] = upload{path: filepath.Join(s.imageDir, entry.Name()), contentType: contentType}
+func newReviewServer(host string, bundle *review.Bundle) *reviewServer {
+	return &reviewServer{
+		host:     host,
+		cap:      secret(32),
+		token:    secret(16),
+		bundle:   bundle,
+		crops:    map[string]string{},
+		resultCh: make(chan outcome, 1),
+		seen:     make(chan struct{}),
 	}
 }
 
-func newClose(o conversation.Origin) *server {
-	s := newServer(o)
-	s.closeToken = conversation.Secret(32)
-	s.cleaned = make(chan struct{})
-	return s
+func (s *reviewServer) pageURL() string {
+	return "http://" + s.host + "/s/" + s.cap + "/"
 }
 
-func newServer(o conversation.Origin) *server {
-	return &server{
-		origin:     o,
-		options:    map[string]map[string]bool{},
-		answerable: map[string]bool{},
-		uploads:    map[string]upload{},
-		streams:    map[chan event]struct{}{},
-		accepted:   make(chan batch, 1),
-		seen:       make(chan struct{}),
-		done:       make(chan struct{}),
-	}
-}
-
-func (s *server) returned(witnessed bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.stage = returned
-	s.unwitnessed = !witnessed
-	s.broadcast(event{"receipt", s.receipt()})
-}
-
-func (s *server) pause() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.gate.admitted != "" {
-		return false
-	}
-	s.gate.paused = true
-	paused := *s.view
-	paused.Paused = true
-	s.view = &paused
-	s.broadcast(event{"paused", struct{}{}})
-	return true
-}
-
-func (s *server) advance(st stage) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.stage = max(s.stage, st)
-	s.broadcast(event{"receipt", s.receipt()})
-}
-
-func (s *server) unwitness() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.unwitnessed = true
-	s.broadcast(event{"receipt", s.receipt()})
-}
-
-func (s *server) watched() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.streams) > 0
-}
-
-func (s *server) stop() { s.stopOnce.Do(func() { close(s.done) }) }
-
-func (s *server) receipt() receipt { return receipt{s.gate.admitted, s.stage, s.unwitnessed} }
-
-func (s *server) broadcast(e event) {
-	for ch := range s.streams {
-		select {
-		case ch <- e:
-		default:
-		}
-	}
-}
-
-func (s *server) handler() http.Handler {
+func (s *reviewServer) handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /s/{cap}/{$}", s.capable(s.shell))
-	mux.HandleFunc("GET /s/{cap}/sw.js", s.capable(s.worker))
-	mux.HandleFunc("GET /s/{cap}/assets/{file...}", s.capable(s.asset))
-	mux.HandleFunc("GET /s/{cap}/events", s.capable(s.events))
-	mux.HandleFunc("POST /s/{cap}/close-ack", s.capable(s.closeAck))
-	mux.HandleFunc("POST /s/{cap}/send", s.capable(s.send))
-	mux.HandleFunc("GET /f/{key}/{file...}", s.framed)
-	mux.HandleFunc("POST /s/{cap}/images", s.capable(s.attachImage))
-	mux.HandleFunc("GET /s/{cap}/images/{id}", s.capable(s.image))
+	mux.HandleFunc("GET /s/{cap}/{$}", s.capable(s.handleShell))
+	mux.HandleFunc("GET /s/{cap}/assets/{file...}", s.capable(s.handleAsset))
+	mux.HandleFunc("GET /s/{cap}/data", s.capable(s.handleData))
+	mux.HandleFunc("GET /s/{cap}/visual/{id}", s.capable(s.handleVisual))
+	mux.HandleFunc("POST /s/{cap}/crop", s.capable(s.handleCrop))
+	mux.HandleFunc("POST /s/{cap}/submit", s.capable(s.handleSubmit))
+	mux.HandleFunc("POST /s/{cap}/cancel", s.capable(s.handleCancel))
+	mux.HandleFunc("GET /f/{key}/{file...}", s.handleFrame)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Cache-Control", "no-store")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		if r.Host != s.origin.Host() {
+		if r.Host != s.host {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -406,9 +89,9 @@ func (s *server) handler() http.Handler {
 	})
 }
 
-func (s *server) capable(next http.HandlerFunc) http.HandlerFunc {
+func (s *reviewServer) capable(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !same(r.PathValue("cap"), s.origin.Cap) {
+		if !same(r.PathValue("cap"), s.cap) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -416,54 +99,32 @@ func (s *server) capable(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *server) shell(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Security-Policy", shellCSP)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write(page.Shell)
-}
-
-func (s *server) worker(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", page.ContentType("sw.js"))
-	w.Write(page.Worker)
-}
-
-func (s *server) asset(w http.ResponseWriter, r *http.Request) {
-	serveAsset(w, r, r.PathValue("file"))
-}
-
-func (s *server) framed(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimSuffix(r.PathValue("file"), "/")
-	question, name, _ := strings.Cut(name, "/")
-	f := s.frames[question]
-	if f == nil || !same(r.PathValue("key"), f.key) {
-		http.NotFound(w, r)
-		return
+func (s *reviewServer) fromPage(w http.ResponseWriter, r *http.Request, mediaType string) bool {
+	if r.Header.Get("Origin") != "http://"+s.host {
+		refuse(w, http.StatusForbidden, "origin")
+		return false
 	}
-	w.Header().Set("Content-Security-Policy", frameCSP)
-	if asset, ok := strings.CutPrefix(name, page.FrameAsset); ok {
-		serveAsset(w, r, asset)
-		return
+	if !same(r.Header.Get("Lavagna-Token"), s.token) {
+		refuse(w, http.StatusForbidden, "token")
+		return false
 	}
-	if name == "" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(f.doc)
-		return
-	}
-	file, ok := f.files[name]
-	if !ok {
-		if trimmed, had := strings.CutPrefix(name, question+"/"); had {
-			file, ok = f.files[trimmed]
+	if mediaType != "" {
+		if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != mediaType {
+			refuse(w, http.StatusUnsupportedMediaType, "content type")
+			return false
 		}
 	}
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", round.Types[strings.ToLower(path.Ext(name))])
-	w.Write(file.Body)
+	return true
 }
 
-func serveAsset(w http.ResponseWriter, r *http.Request, name string) {
+func (s *reviewServer) handleShell(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", shellCSP)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write(page.Workbench)
+}
+
+func (s *reviewServer) handleAsset(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("file")
 	b, err := fs.ReadFile(page.Assets, name)
 	if err != nil {
 		http.NotFound(w, r)
@@ -476,107 +137,293 @@ func serveAsset(w http.ResponseWriter, r *http.Request, name string) {
 	w.Write(b)
 }
 
-func (s *server) events(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	ch := make(chan event, 8)
-	s.mu.Lock()
-	s.streams[ch] = struct{}{}
-	first := []event{{"closed", map[string]string{"token": s.closeToken}}}
-	if s.view != nil {
-		first = []event{{"round", s.view}}
-		if s.stage != pending {
-			first = append(first, event{"receipt", s.receipt()})
-		}
-	}
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.streams, ch)
-		s.mu.Unlock()
-	}()
-
-	fmt.Fprintf(w, "retry: %d\n\n", retryMillis)
-	for _, e := range first {
-		if writeEvent(w, e) != nil {
-			return
-		}
-	}
-	flusher.Flush()
+func (s *reviewServer) handleData(w http.ResponseWriter, r *http.Request) {
 	s.seenOnce.Do(func() { close(s.seen) })
-	for {
-		select {
-		case e := <-ch:
-			if writeEvent(w, e) != nil {
-				return
-			}
-			flusher.Flush()
-		case <-r.Context().Done():
-			return
-		case <-s.done:
-			for {
-				select {
-				case e := <-ch:
-					if writeEvent(w, e) != nil {
-						return
-					}
-				default:
-					flusher.Flush()
-					return
-				}
-			}
+	reply(w, http.StatusOK, struct {
+		Token   string         `json:"token"`
+		Payload review.Payload `json:"payload"`
+	}{
+		Token:   s.token,
+		Payload: s.bundle.Payload,
+	})
+}
+
+func (s *reviewServer) handleVisual(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	asset, ok := s.bundle.Assets[id]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'")
+	w.Header().Set("Content-Type", asset.ContentType)
+	w.Write(asset.Data)
+}
+
+func (s *reviewServer) handleFrame(w http.ResponseWriter, r *http.Request) {
+	key := r.PathValue("key")
+	name := strings.TrimPrefix(path.Clean("/"+r.PathValue("file")), "/")
+	var fb *review.FrameBundle
+	for _, candidate := range s.bundle.Frames {
+		if same(candidate.Key, key) {
+			fb = candidate
+			break
 		}
 	}
-}
-
-func (s *server) closeAck(w http.ResponseWriter, r *http.Request) {
-	if s.closeToken == "" || r.Header.Get("Origin") != "http://"+s.origin.Host() {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	if fb == nil {
+		http.NotFound(w, r)
 		return
 	}
-	var body struct {
-		Token string `json:"token"`
+	if name == "" || name == "." {
+		name = fb.Entry
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil || !same(body.Token, s.closeToken) {
-		http.Error(w, "forbidden", http.StatusForbidden)
+	asset, ok := fb.Files[name]
+	if !ok {
+		http.NotFound(w, r)
 		return
 	}
-	s.cleanOnce.Do(func() { close(s.cleaned) })
-	w.WriteHeader(http.StatusNoContent)
+	w.Header().Set("Content-Security-Policy", frameCSP)
+	w.Header().Set("Content-Type", asset.ContentType)
+	w.Write(asset.Data)
 }
 
-func writeEvent(w io.Writer, e event) error {
-	b, err := json.Marshal(e.data)
-	if err != nil {
-		return err
+func (s *reviewServer) handleCrop(w http.ResponseWriter, r *http.Request) {
+	if !s.fromPage(w, r, "image/png") {
+		return
 	}
-	_, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.name, b)
-	return err
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCropBytes))
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		refuse(w, http.StatusRequestEntityTooLarge, "crop exceeds limit")
+		return
+	case err != nil:
+		refuse(w, http.StatusBadRequest, "malformed crop")
+		return
+	}
+	if http.DetectContentType(b) != "image/png" {
+		refuse(w, http.StatusUnsupportedMediaType, "crop must be PNG")
+		return
+	}
+
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		refuse(w, http.StatusConflict, "review already submitted")
+		return
+	}
+	if s.cropCount >= maxCropFiles {
+		s.mu.Unlock()
+		refuse(w, http.StatusRequestEntityTooLarge, "too many crop images")
+		return
+	}
+	if s.cropDir == "" {
+		dir, err := os.MkdirTemp("", "lavagna-crops-")
+		if err != nil {
+			s.mu.Unlock()
+			refuse(w, http.StatusInternalServerError, "cannot create crop directory")
+			return
+		}
+		_ = os.Chmod(dir, 0o700)
+		s.cropDir = dir
+	}
+	s.cropCount++
+	id := fmt.Sprintf("pin-%d", s.cropCount)
+	outPath := filepath.Join(s.cropDir, id+".png")
+	if err := os.WriteFile(outPath, b, 0o600); err != nil {
+		s.mu.Unlock()
+		refuse(w, http.StatusInternalServerError, "cannot save crop")
+		return
+	}
+	s.crops[id] = outPath
+	s.mu.Unlock()
+
+	reply(w, http.StatusCreated, struct {
+		ID string `json:"id"`
+	}{ID: id})
 }
 
-type sendQuestion struct {
-	Choice   string   `json:"choice"`
-	Answer   string   `json:"answer"`
-	Messages []string `json:"messages"`
-	Images   []string `json:"images"`
+type submitBody struct {
+	Verdict   string                            `json:"verdict"`
+	Direction string                            `json:"direction"`
+	Note      string                            `json:"note"`
+	Diff      []review.DiffComment              `json:"diff"`
+	Doc       []review.DocComment               `json:"doc"`
+	Choices   map[string]string                 `json:"choices"`
+	Visual    []review.VisualPin                `json:"visual"`
+	Pick      string                            `json:"pick"`
+	Findings  map[string]review.FindingDecision `json:"findings"`
+	ACs       map[string]string                 `json:"acs"`
 }
 
-type sendBody struct {
-	Round      string                  `json:"round"`
-	Token      string                  `json:"token"`
-	Submission string                  `json:"submission"`
-	Questions  map[string]sendQuestion `json:"questions"`
-	Overview   sendQuestion            `json:"overview"`
+func (s *reviewServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	if !s.fromPage(w, r, "application/json") {
+		return
+	}
+	var in submitBody
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSubmitBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		refuse(w, http.StatusBadRequest, "malformed review payload")
+		return
+	}
+	if dec.Decode(&json.RawMessage{}) != io.EOF {
+		refuse(w, http.StatusBadRequest, "trailing data")
+		return
+	}
+
+	switch in.Verdict {
+	case "approve", "changes", "comment":
+	default:
+		refuse(w, http.StatusBadRequest, "invalid verdict")
+		return
+	}
+	switch in.Direction {
+	case "", "on-track", "drift", "critical-path":
+	default:
+		refuse(w, http.StatusBadRequest, "invalid direction")
+		return
+	}
+
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		refuse(w, http.StatusConflict, "already submitted")
+		return
+	}
+
+	// Resolve crop IDs to host paths only for crops uploaded in this session.
+	resolvedVisual := make([]review.VisualPin, 0, len(in.Visual))
+	for _, pin := range in.Visual {
+		if strings.TrimSpace(pin.Comment) == "" {
+			continue
+		}
+		if pin.Crop != "" {
+			if abs, ok := s.crops[pin.Crop]; ok {
+				pin.Crop = abs
+			} else {
+				pin.Crop = ""
+			}
+		}
+		resolvedVisual = append(resolvedVisual, pin)
+	}
+
+	res := buildCompactResult(in, resolvedVisual)
+	s.done = true
+	s.mu.Unlock()
+
+	reply(w, http.StatusOK, map[string]bool{"ok": true})
+	select {
+	case s.resultCh <- outcome{result: res}:
+	default:
+	}
+}
+
+func (s *reviewServer) handleCancel(w http.ResponseWriter, r *http.Request) {
+	if !s.fromPage(w, r, "") {
+		return
+	}
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		refuse(w, http.StatusConflict, "already completed")
+		return
+	}
+	s.done = true
+	cropDir := s.cropDir
+	s.mu.Unlock()
+	if cropDir != "" {
+		_ = os.RemoveAll(cropDir)
+	}
+	reply(w, http.StatusOK, map[string]bool{"ok": true})
+	select {
+	case s.resultCh <- outcome{cancelled: true}:
+	default:
+	}
+}
+
+func buildCompactResult(in submitBody, visual []review.VisualPin) review.Result {
+	res := review.Result{
+		Lavagna: "review",
+		Verdict: in.Verdict,
+		Note:    strings.TrimSpace(in.Note),
+		Pick:    strings.TrimSpace(in.Pick),
+	}
+	// Omit default "on-track" to save tokens; emit only explicit drift/critical-path alerts.
+	if in.Direction == "drift" || in.Direction == "critical-path" {
+		res.Direction = in.Direction
+	}
+	for _, c := range in.Diff {
+		c.Comment = strings.TrimSpace(c.Comment)
+		if c.Comment == "" {
+			continue
+		}
+		if c.Tag == "fix" {
+			c.Tag = "" // default tag omitted for token economy
+		}
+		res.Diff = append(res.Diff, c)
+	}
+	for _, c := range in.Doc {
+		c.Comment = strings.TrimSpace(c.Comment)
+		if c.Comment == "" {
+			continue
+		}
+		if c.Tag == "fix" {
+			c.Tag = ""
+		}
+		res.Doc = append(res.Doc, c)
+	}
+	if len(in.Choices) > 0 {
+		clean := map[string]string{}
+		for k, v := range in.Choices {
+			if strings.TrimSpace(v) != "" {
+				clean[k] = strings.TrimSpace(v)
+			}
+		}
+		if len(clean) > 0 {
+			res.Choices = clean
+		}
+	}
+	if len(visual) > 0 {
+		for i := range visual {
+			if visual[i].Tag == "fix" {
+				visual[i].Tag = ""
+			}
+		}
+		res.Visual = visual
+	}
+	if len(in.Findings) > 0 {
+		clean := map[string]review.FindingDecision{}
+		for k, v := range in.Findings {
+			if v.Decision != "" {
+				v.Note = strings.TrimSpace(v.Note)
+				clean[k] = v
+			}
+		}
+		if len(clean) > 0 {
+			res.Findings = clean
+		}
+	}
+	if len(in.ACs) > 0 {
+		clean := map[string]string{}
+		for k, v := range in.ACs {
+			if v == "pass" || v == "fail" || v == "na" {
+				clean[k] = v
+			}
+		}
+		if len(clean) > 0 {
+			res.ACs = clean
+		}
+	}
+	return res
 }
 
 func reply(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(body)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(body)
 }
 
 func refuse(w http.ResponseWriter, status int, message string) {
@@ -585,243 +432,14 @@ func refuse(w http.ResponseWriter, status int, message string) {
 	}{message})
 }
 
-func (s *server) fromPage(w http.ResponseWriter, r *http.Request, mediaType string) bool {
-	if r.Header.Get("Origin") != "http://"+s.origin.Host() {
-		refuse(w, http.StatusForbidden, "origin")
-		return false
-	}
-	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != mediaType {
-		refuse(w, http.StatusUnsupportedMediaType, "content type")
-		return false
-	}
-	return true
+func same(a, b string) bool {
+	return len(a) > 0 && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func (s *server) send(w http.ResponseWriter, r *http.Request) {
-	if !s.fromPage(w, r, "application/json") {
-		return
+func secret(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
 	}
-	var in sendBody
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
-	dec.DisallowUnknownFields()
-	err := dec.Decode(&in)
-	if err == nil && dec.Decode(&json.RawMessage{}) != io.EOF {
-		err = errors.New("trailing data")
-	}
-	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooLarge):
-		refuse(w, http.StatusRequestEntityTooLarge, "batch too large")
-		return
-	case err != nil, in.Round == "", in.Token == "", !submissionPattern.MatchString(in.Submission):
-		refuse(w, http.StatusBadRequest, "malformed batch")
-		return
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.view == nil {
-		refuse(w, http.StatusConflict, inactive)
-		return
-	}
-	g, v := s.gate.admit(send{cap: r.PathValue("cap"), round: in.Round, token: in.Token, submission: in.Submission})
-	switch v {
-	case duplicate:
-		reply(w, http.StatusOK, s.receipt())
-		return
-	case answered, stale, foreign:
-		refuse(w, http.StatusConflict, inactive)
-		return
-	case paused:
-		refuse(w, http.StatusServiceUnavailable, resuming)
-		return
-	}
-	b, status, problem := s.validate(in)
-	if problem != "" {
-		refuse(w, status, problem)
-		return
-	}
-	s.gate = g
-	s.stage = accepted
-	s.accepted <- b
-	s.broadcast(event{"receipt", s.receipt()})
-	reply(w, http.StatusAccepted, s.receipt())
-}
-
-func (s *server) validate(in sendBody) (batch, int, string) {
-	b := batch{round: in.Round, submission: in.Submission, questions: map[string]phaseFeedback{}}
-	totalText := 0
-	attached := map[string]bool{}
-	useImages := func(ids []string) ([]string, string) {
-		paths := []string{}
-		for _, id := range ids {
-			u, ok := s.uploads[id]
-			if !ok || attached[id] {
-				return nil, "unknown image"
-			}
-			attached[id] = true
-			paths = append(paths, u.path)
-		}
-		return paths, ""
-	}
-	for id, item := range in.Questions {
-		options, ok := s.options[id]
-		if !ok {
-			return b, http.StatusBadRequest, "unknown question"
-		}
-		if item.Choice != "" && item.Answer != "" {
-			return b, http.StatusBadRequest, "a question cannot have both choice and answer"
-		}
-		if (item.Choice != "" || item.Answer != "") && !s.answerable[id] {
-			return b, http.StatusBadRequest, "question is not open in this round"
-		}
-		if item.Choice != "" && !options[item.Choice] {
-			return b, http.StatusBadRequest, "unknown choice"
-		}
-		if item.Answer != "" {
-			totalText += encodedLen(item.Answer) - 2
-		}
-		f := phaseFeedback{Choice: item.Choice, Answer: item.Answer, Messages: []string{}}
-		for _, text := range item.Messages {
-			if strings.TrimSpace(text) == "" {
-				return b, http.StatusBadRequest, "empty message"
-			}
-			totalText += encodedLen(text) - 2
-			f.Messages = append(f.Messages, text)
-		}
-		paths, problem := useImages(item.Images)
-		if problem != "" {
-			return b, http.StatusBadRequest, problem
-		}
-		f.Images = paths
-		if f.Choice != "" || f.Answer != "" || len(f.Messages) > 0 || len(f.Images) > 0 {
-			b.questions[id] = f
-		}
-	}
-	if in.Overview.Choice != "" || in.Overview.Answer != "" {
-		return b, http.StatusBadRequest, "overview accepts messages and images only"
-	}
-	b.overview.Messages = []string{}
-	for _, text := range in.Overview.Messages {
-		if strings.TrimSpace(text) == "" {
-			return b, http.StatusBadRequest, "empty message"
-		}
-		totalText += encodedLen(text) - 2
-		b.overview.Messages = append(b.overview.Messages, text)
-	}
-	paths, problem := useImages(in.Overview.Images)
-	if problem != "" {
-		return b, http.StatusBadRequest, problem
-	}
-	b.overview.Images = paths
-	if totalText > maxCommentBytes {
-		return b, http.StatusRequestEntityTooLarge, fmt.Sprintf("feedback text exceeds %d bytes", maxCommentBytes)
-	}
-	countImages := len(b.overview.Images)
-	for _, f := range b.questions {
-		countImages += len(f.Images)
-	}
-	if countImages > maxImages {
-		return b, http.StatusRequestEntityTooLarge, fmt.Sprintf("more than %d images", maxImages)
-	}
-	if len(b.questions) == 0 && len(b.overview.Messages) == 0 && len(b.overview.Images) == 0 {
-		return b, http.StatusBadRequest, "empty batch"
-	}
-	if encodedLen(b.phaseLine()) > maxResultBytes {
-		return b, http.StatusRequestEntityTooLarge, fmt.Sprintf("feedback exceeds %d bytes", maxResultBytes)
-	}
-	return b, 0, ""
-}
-
-func encodedLen(v any) int {
-	var buf bytes.Buffer
-	encodeJSON(&buf, v)
-	return buf.Len() - len("\n")
-}
-
-func (s *server) attachImage(w http.ResponseWriter, r *http.Request) {
-	if !s.fromPage(w, r, "application/octet-stream") || !s.open(w, r) {
-		return
-	}
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxImageBytes))
-	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooLarge):
-		refuse(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("image exceeds %d bytes", maxImageBytes))
-		return
-	case err != nil:
-		refuse(w, http.StatusBadRequest, "malformed image")
-		return
-	}
-	contentType := http.DetectContentType(b)
-	ext, ok := imageExtensions[contentType]
-	if !ok {
-		refuse(w, http.StatusUnsupportedMediaType, "not a PNG, JPEG, WebP or GIF image")
-		return
-	}
-
-	id := conversation.Secret(16)
-	path := filepath.Join(s.imageDir, id+ext)
-	if err := store(path, b); err != nil {
-		refuse(w, http.StatusInternalServerError, "image not stored")
-		return
-	}
-	s.mu.Lock()
-	if !s.openLocked(w, r) {
-		s.mu.Unlock()
-		os.Remove(path)
-		return
-	}
-	s.uploads[id] = upload{path: path, contentType: contentType}
-	s.mu.Unlock()
-	reply(w, http.StatusCreated, struct {
-		Image string `json:"image"`
-	}{id})
-}
-
-func (s *server) open(w http.ResponseWriter, r *http.Request) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.openLocked(w, r)
-}
-
-func (s *server) openLocked(w http.ResponseWriter, r *http.Request) bool {
-	round, token := r.Header.Get("Lavagna-Round"), r.Header.Get("Lavagna-Token")
-	if s.view != nil && s.gate.paused && s.gate.current(round, token) {
-		refuse(w, http.StatusServiceUnavailable, resuming)
-		return false
-	}
-	if s.view == nil || !s.gate.open(round, token) {
-		refuse(w, http.StatusConflict, inactive)
-		return false
-	}
-	return true
-}
-
-func store(path string, b []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		os.Remove(path)
-		return err
-	}
-	return f.Close()
-}
-
-func (s *server) image(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	u, ok := s.uploads[r.PathValue("id")]
-	s.mu.Unlock()
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", u.contentType)
-	http.ServeFile(w, r, u.path)
+	return hex.EncodeToString(b)
 }

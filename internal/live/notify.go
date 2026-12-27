@@ -10,30 +10,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/taekwondodev/lavagna/internal/conversation"
 	"github.com/taekwondodev/lavagna/internal/rex"
-	"github.com/taekwondodev/lavagna/internal/round"
 )
 
 const notifyGrace = 10 * time.Second
-
-type notice string
-
-const (
-	noNotice     notice = ""
-	firstNotice  notice = "first"
-	updateNotice notice = "update"
-)
-
-func noticeFor(prior conversation.Ledger, phase round.Phase) notice {
-	switch {
-	case len(phase.Questions)+len(phase.Replies)+len(phase.Settled) == 0:
-		return noNotice
-	case len(prior.Questions) == 0 && len(prior.Overview) == 0:
-		return firstNotice
-	}
-	return updateNotice
-}
 
 func notifier(getenv func(string) string) string {
 	home := getenv("HOME")
@@ -43,8 +23,8 @@ func notifier(getenv func(string) string) string {
 	return filepath.Join(home, "Applications", "Lavagna.app", "Contents", "MacOS", "lavagna-notifier")
 }
 
-func announce(ctx context.Context, getenv func(string) string, errw io.Writer, n notice, page string, target *rex.Target) {
-	if n == noNotice || ctx.Err() != nil {
+func announce(ctx context.Context, getenv func(string) string, errw io.Writer, pageURL string, target *rex.Target) {
+	if ctx.Err() != nil {
 		return
 	}
 	helper := notifier(getenv)
@@ -56,7 +36,7 @@ func announce(ctx context.Context, getenv func(string) string, errw io.Writer, n
 	}
 	notifyCtx, cancel := context.WithTimeout(ctx, notifyGrace)
 	defer cancel()
-	args := []string{string(n), page}
+	args := []string{"first", pageURL}
 	if target != nil {
 		args = append(args, "--rex", target.Encode())
 	}

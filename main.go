@@ -8,37 +8,35 @@ import (
 	"time"
 
 	"github.com/taekwondodev/lavagna/internal/live"
+	"github.com/taekwondodev/lavagna/internal/review"
 	"github.com/taekwondodev/lavagna/internal/rex"
 )
 
-const usage = `usage: lavagna check | round [--within DURATION] [DIR] | round --help [grammar] | feedback SUBMISSION [--question ID | --overview | --all] | feedback --help | close`
+const helpText = `lavagna review [flags] [target...]   diff (default), .md spec, visual, or mixed tabs
+lavagna spec   [flags] [file.md...]  annotate Markdown spec/ADR/grilling (or piped stdin)
+lavagna view   [flags] <path...>     visual/UI canvas for images, SVG, HTML, or dirs
 
-const withinUsage = `--within requires a positive duration such as 10m or 600s`
+Flags (all optional):
+  --base REF         git base ref or range (e.g. main, HEAD~2, main..HEAD)
+  --diff             include git diff tab alongside explicit file/visual targets
+  --goal TEXT        1-line session goal pinned in the Compass bar
+  --ac TEXT          acceptance criterion (repeatable)
+  --findings FILE    JSON findings / review_gate manifest
+  --title TEXT       override workbench title
+  --within DURATION  exit with {"lavagna":"timeout"} after duration (e.g. 10m)
 
-const feedbackHelp = `lavagna feedback SUBMISSION [--question ID | --overview | --all]
-Read retained feedback before close. The reference is the round result's submission.
-Default reprints the bounded deferred summary. --question ID returns that question's
-choice or answer, messages and images; --overview returns Overview feedback; --all
-returns the complete feedback record (at most 48 KiB). Selectors are mutually exclusive.
-An unknown question, or a question with no feedback in that batch, is an error.
-Read all relevant feedback and images before acting; counts do not contain the text.
+Output: one compact JSON line on stdout (verdict + only annotated items).
 `
 
 func main() { os.Exit(runCommand(os.Args[1:])) }
 
 func runCommand(args []string) int {
-	if len(args) == 0 {
-		return live.Usage(os.Stdout, usage)
+	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+		fmt.Fprint(os.Stdout, helpText)
+		return 0
 	}
+
 	switch args[0] {
-	case "check":
-		if len(args) == 1 {
-			return live.Check(os.Getenv, os.Stdout)
-		}
-	case "close":
-		if len(args) == 1 {
-			return live.Close(os.Getenv, os.Stdout)
-		}
 	case "rex-click":
 		if len(args) == 3 {
 			target, err := rex.Decode(args[2])
@@ -53,96 +51,114 @@ func runCommand(args []string) int {
 			}
 			return 0
 		}
-	case "relay":
-		if len(args) == 1 {
-			return live.Relay(os.Stderr)
-		}
-	case "hermes-hook":
-		if len(args) == 1 {
-			return live.HermesHook(os.Stdin)
-		}
-	case "hermes-hooks":
-		if len(args) == 2 && (args[1] == "install" || args[1] == "remove") {
-			return live.HermesHooks(os.Getenv, os.Stdout, args[1] == "install")
-		}
-	case "--help":
-		if len(args) == 1 {
-			fmt.Fprintln(os.Stdout, usage)
-			return 0
-		}
-	case "round":
-		if len(args) >= 2 && args[1] == "--help" {
-			if len(args) == 2 {
-				return live.RoundHelp(os.Stdout, "")
-			}
-			if len(args) == 3 {
-				return live.RoundHelp(os.Stdout, args[2])
-			}
-			break
-		}
-		dir, within := "", time.Duration(0)
-		for i := 1; i < len(args); i++ {
-			switch {
-			case (args[i] == "--within" || strings.HasPrefix(args[i], "--within=")) && within == 0:
-				var raw string
-				if v, ok := strings.CutPrefix(args[i], "--within="); ok {
-					raw = v
-				} else {
-					if i+1 >= len(args) {
-						return live.Usage(os.Stdout, withinUsage)
-					}
-					i++
-					raw = args[i]
-				}
-				d, err := time.ParseDuration(raw)
-				if err != nil || d <= 0 {
-					return live.Usage(os.Stdout, withinUsage)
-				}
-				within = d
-			case strings.HasPrefix(args[i], "-") || dir != "":
-				return live.Usage(os.Stdout, usage)
-			default:
-				dir = args[i]
-			}
-		}
-		return live.PhaseRound(os.Getenv, os.Stdin, dir, within, os.Stdout, os.Stderr)
-	case "feedback":
-		if len(args) == 2 && args[1] == "--help" {
-			fmt.Print(feedbackHelp)
-			return 0
-		}
-		if len(args) < 2 {
-			break
-		}
-		request := live.FeedbackRequest{Submission: args[1]}
-		selected := false
-		for i := 2; i < len(args); i++ {
-			if selected {
-				return live.Usage(os.Stdout, usage)
-			}
-			selected = true
-			switch {
-			case args[i] == "--all":
-				request.All = true
-			case args[i] == "--overview":
-				request.Overview = true
-			case args[i] == "--question":
-				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
-					return live.Usage(os.Stdout, "--question requires an ID")
-				}
-				i++
-				request.Question = args[i]
-			case strings.HasPrefix(args[i], "--question="):
-				id := strings.TrimPrefix(args[i], "--question=")
-				if id == "" || strings.HasPrefix(id, "-") {
-					return live.Usage(os.Stdout, "--question requires an ID")
-				}
-				request.Question = id
-			default:
-				return live.Usage(os.Stdout, usage)
-			}
-		}
-		return live.Feedback(os.Getenv, os.Stdout, request)
+		return live.Usage(os.Stdout, "usage: lavagna rex-click URL TARGET")
+
+	case "review", "spec", "view":
+		mode := review.Mode(args[0])
+		return runReview(mode, args[1:])
 	}
-	return live.Usage(os.Stdout, usage)
+
+	return live.Usage(os.Stdout, "unknown command; use: lavagna review | spec | view (or lavagna --help)")
+}
+
+func runReview(mode review.Mode, args []string) int {
+	req := review.Request{
+		Mode:       mode,
+		Stdin:      os.Stdin,
+		StdinPiped: isStdinPiped(),
+	}
+	var within time.Duration
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			req.Targets = append(req.Targets, args[i+1:]...)
+			break
+		}
+		if arg == "--help" || arg == "-h" {
+			fmt.Fprint(os.Stdout, helpText)
+			return 0
+		}
+		if arg == "--diff" {
+			req.ForceDiff = true
+			continue
+		}
+		if val, ok := takeFlag(args, &i, "--base"); ok {
+			if val == "" {
+				return live.Usage(os.Stdout, "--base requires a git ref or range")
+			}
+			req.Base = val
+			continue
+		}
+		if val, ok := takeFlag(args, &i, "--goal"); ok {
+			if val == "" {
+				return live.Usage(os.Stdout, "--goal requires text")
+			}
+			req.Goal = val
+			continue
+		}
+		if val, ok := takeFlag(args, &i, "--ac"); ok {
+			if val == "" {
+				return live.Usage(os.Stdout, "--ac requires text")
+			}
+			req.ACs = append(req.ACs, val)
+			continue
+		}
+		if val, ok := takeFlag(args, &i, "--findings"); ok {
+			if val == "" {
+				return live.Usage(os.Stdout, "--findings requires a file path")
+			}
+			req.FindingsPath = val
+			continue
+		}
+		if val, ok := takeFlag(args, &i, "--title"); ok {
+			if val == "" {
+				return live.Usage(os.Stdout, "--title requires text")
+			}
+			req.Title = val
+			continue
+		}
+		if val, ok := takeFlag(args, &i, "--within"); ok {
+			d, err := time.ParseDuration(val)
+			if err != nil || d <= 0 {
+				return live.Usage(os.Stdout, "--within requires a positive duration such as 10m or 600s")
+			}
+			within = d
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			return live.Usage(os.Stdout, "unknown flag "+arg+"; see lavagna --help")
+		}
+		req.Targets = append(req.Targets, arg)
+	}
+
+	return live.Run(req, live.Options{
+		Getenv: os.Getenv,
+		Out:    os.Stdout,
+		Err:    os.Stderr,
+		Within: within,
+	})
+}
+
+func takeFlag(args []string, i *int, name string) (string, bool) {
+	arg := args[*i]
+	if arg == name {
+		if *i+1 >= len(args) {
+			return "", true
+		}
+		*i++
+		return args[*i], true
+	}
+	if v, ok := strings.CutPrefix(arg, name+"="); ok {
+		return v, true
+	}
+	return "", false
+}
+
+func isStdinPiped() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) == 0
 }
