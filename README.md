@@ -1,6 +1,8 @@
 # lavagna
 
-A harness-neutral CLI that brings an agent conversation into the browser. Present questions, collect one explicit feedback batch, and return a machine-readable result to the invoking shell. Questions and discussions stay available across calls.
+An opt-in, artifact-native browser workbench for reviewing Git diffs, Markdown specs/ADRs/grilling docs, and visual/UI artifacts, returning one compact JSON decision batch to the invoking shell.
+
+Zero custom LLM authoring. Zero external Go dependencies. Works in any terminal or agent harness, natively inside Rex (`terminal-browser`) or any browser.
 
 ## Install
 
@@ -8,29 +10,39 @@ A harness-neutral CLI that brings an agent conversation into the browser. Presen
 make install
 ```
 
-Building requires the Go version in [`go.mod`](go.mod). On macOS it also builds `~/Applications/Lavagna.app` for [notifications](docs/rounds.md#get-notified-on-macos), which requires `swiftc` from Xcode or its Command Line Tools (`xcode-select --install`). When `~/.hermes` exists, it registers the [Hermes hooks](docs/rounds.md#bind-a-conversation) that report delivery status. `make uninstall` removes what `make install` added. The binary embeds its browser UI and [Atkinson Hyperlegible Next fonts](internal/page/assets/fonts), licensed under SIL OFL 1.1. See [Development](docs/DEVELOPMENT.md#setup) for platform assumptions.
+Building requires the Go version in [`go.mod`](go.mod). On macOS `make install` also builds `~/Applications/Lavagna.app` for native notifications (requires Xcode Command Line Tools / `swiftc`). `make uninstall` removes what `make install` installed. The binary embeds its browser UI and [Atkinson Hyperlegible Next fonts](internal/page/assets/fonts) (SIL OFL 1.1).
 
-## Start a round
-
-Run from the agent's invoking shell:
+## Commands
 
 ```sh
-lavagna check
-lavagna round --help
-lavagna round < round.md
-lavagna close
+lavagna review [flags] [target...]   # Smart default: Git diff, .md spec, visual, or mixed tabs
+lavagna spec   [flags] [file.md...]  # Annotate Markdown spec / ADR / grilling doc (or stdin)
+lavagna view   [flags] <path...>     # Visual & UI canvas for images, SVG, HTML, or dirs
 ```
 
-`round` waits for feedback. Read the result and any retained feedback or images before `close` deletes the phase's data. Follow [Browser rounds](docs/rounds.md) for conversation setup, continued calls and recovery, and [Authoring questions](docs/authoring.md) to write `round.md`. Read [Security](SECURITY.md) before presenting sensitive material or scripted prototypes.
+All commands are **one-shot**: open in Rex/browser, inspect and annotate, press `Ctrl+Enter` to emit one compact JSON line on `stdout`, and exit automatically.
+
+### Optional flags
+
+- `--base REF`: Git base ref or range (`main`, `HEAD~2`, `main..HEAD`).
+- `--diff`: Include the Git diff tab alongside explicit spec or visual targets.
+- `--goal TEXT`: 1-line session goal pinned in the Compass bar.
+- `--ac TEXT`: Acceptance criterion for the checklist (repeatable).
+- `--findings FILE`: Structured JSON findings file (`{goal, acs, findings, consider, smell, rule_proposals}` or an array of findings).
+- `--title TEXT`: Override the workbench title.
+- `--within DURATION`: Exit cleanly with `{"lavagna":"timeout"}` after `DURATION` (e.g. `10m`).
+
+### Direction & Critical-Path Guard
+
+On every repository, `lavagna` automatically inspects touched files, computes module blast-radius, flags dependency/security/persistence/contract boundaries, and discovers project compass docs (`CONTEXT.md`, `ARCHITECTURE.md`, `AGENTS.md`, `README.md`). Optionally add a tiny `.lavagna.json` at repo root to pin project direction, invariants, `critical_paths` globs, and `avoid` guardrails.
 
 ## Documentation
 
 | Need | Start here |
 | --- | --- |
-| Run a phase, use Rex, read feedback or recover a draft | [Browser rounds](docs/rounds.md) |
-| Write questions, excerpts, diagrams or prototypes | [Authoring questions](docs/authoring.md) |
-| Understand domain terms | [Domain context](CONTEXT.md) |
-| Understand components and architectural decisions | [Architecture](docs/ARCHITECTURE.md) |
-| Develop, verify or maintain documentation | [Development](docs/DEVELOPMENT.md) |
-| Work on the repository as an agent | [AGENTS.md](AGENTS.md) |
-| Use lavagna with the grilling skill | [Grilling skill](https://github.com/taekwondodev/skills/tree/main/skills/grilling) |
+| Workflows, shortcuts, `.lavagna.json`, diagrams, and JSON output | [Review workbench](docs/review.md) |
+| Domain vocabulary | [Domain context](CONTEXT.md) |
+| Component map and boundaries | [Architecture](docs/ARCHITECTURE.md) |
+| Trust model and isolation | [Security](SECURITY.md) |
+| Build, tests, and token measurement | [Development](docs/DEVELOPMENT.md) |
+| Agent instructions | [AGENTS.md](AGENTS.md) |

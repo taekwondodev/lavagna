@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lavagna</title>
+<link rel="stylesheet" href="assets/workbench.css">
+</head>
+<body>
+<div class="app" id="app" data-state="loading">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name">lavagna</span>
+      <span class="brand-meta" id="brand-meta"></span>
+    </div>
+    <nav class="tabs" id="tabs" aria-label="Viste" hidden></nav>
+    <div class="topbar-actions">
+      <button type="button" class="icon-btn" id="theme-toggle" title="Cambia tema (t)" aria-label="Cambia tema">◐</button>
+      <button type="button" class="icon-btn" id="help-toggle" title="Scorciatoie da tastiera (?)" aria-label="Scorciatoie">?</button>
+      <button type="button" class="ghost-btn" id="cancel-btn" title="Chiudi senza inviare">Annulla</button>
+    </div>
+  </header>
+
+  <section class="compass" id="compass" hidden>
+    <div class="compass-row">
+      <div class="compass-left">
+        <span class="scope-pill" id="scope-pill">Focused</span>
+        <div class="compass-text">
+          <div class="compass-goal" id="compass-goal"></div>
+          <div class="compass-sub" id="compass-sub"></div>
+        </div>
+      </div>
+      <div class="compass-center" id="blast-wrap" hidden>
+        <div class="blast-bar" id="blast-bar" aria-label="Blast radius per modulo"></div>
+        <div class="blast-legend" id="blast-legend"></div>
+      </div>
+      <div class="compass-right">
+        <div class="route-group" role="group" aria-label="Stato direzione e critical path">
+          <button type="button" class="route-btn on" data-direction="on-track" title="In linea con direzione e critical path">In rotta</button>
+          <button type="button" class="route-btn" data-direction="drift" title="Segnala cambio di direzione o scope creep">Drift</button>
+          <button type="button" class="route-btn" data-direction="critical-path" title="Segnala rischio sul critical path">Critical path</button>
+        </div>
+        <button type="button" class="ghost-btn compact" id="compass-toggle" aria-expanded="false" title="Apri/chiudi dettagli bussola, AC e finding (c)">
+          <span id="compass-toggle-label">Dettagli</span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </button>
+      </div>
+    </div>
+    <div class="compass-signals" id="compass-signals" hidden></div>
+    <div class="compass-drawer" id="compass-drawer" hidden></div>
+  </section>
+
+  <main class="workspace" id="workspace">
+    <div class="loading-card" id="loading-card">Caricamento artefatti…</div>
+  </main>
+
+  <footer class="footer" id="footer" hidden>
+    <div class="footer-left">
+      <div class="verdict-group" role="group" aria-label="Verdetto">
+        <button type="button" class="verdict-btn" data-verdict="approve">Approva</button>
+        <button type="button" class="verdict-btn" data-verdict="changes">Modifiche</button>
+        <button type="button" class="verdict-btn" data-verdict="comment">Commenta</button>
+      </div>
+      <input type="text" class="note-input" id="overall-note" placeholder="Nota generale opzionale…" aria-label="Nota generale">
+    </div>
+    <div class="footer-right">
+      <div class="staged-summary" id="staged-summary"></div>
+      <span class="kbd-hint" aria-hidden="true"><kbd>⌃</kbd><kbd>↩</kbd></span>
+      <button type="button" class="primary-btn" id="send-btn">
+        Invia all’agente
+        <span class="send-badge" id="send-badge" hidden>0</span>
+      </button>
+    </div>
+  </footer>
+</div>
+
+<div class="modal-backdrop" id="help-modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="help-title">
+    <div class="modal-head">
+      <h2 id="help-title">Scorciatoie da tastiera</h2>
+      <button type="button" class="icon-btn" id="help-close" aria-label="Chiudi">✕</button>
+    </div>
+    <div class="shortcuts-grid">
+      <div><kbd>j</kbd> / <kbd>k</kbd></div><div>File successivo / precedente (Diff)</div>
+      <div><kbd>s</kbd></div><div>Alterna diff Unified / Side-by-side</div>
+      <div><kbd>f</kbd></div><div>Mostra / nascondi albero file o indice</div>
+      <div><kbd>c</kbd></div><div>Apri / chiudi dettagli Bussola, AC e Finding</div>
+      <div><kbd>/</kbd></div><div>Filtra file nel file tree</div>
+      <div><kbd>Click</kbd> / <kbd>⇧ Click</kbd></div><div>Commenta una riga o un range nel diff</div>
+      <div><kbd>t</kbd></div><div>Alterna tema Chiaro / Scuro</div>
+      <div><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></div><div>Cambia tab (Diff / Spec / Visual)</div>
+      <div><kbd>⌃</kbd><kbd>↩</kbd></div><div>Invia review all’agente e chiudi</div>
+      <div><kbd>Esc</kbd></div><div>Chiudi editor o finestra attiva</div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<script src="assets/workbench.js" defer></script>
+</body>
+</html>

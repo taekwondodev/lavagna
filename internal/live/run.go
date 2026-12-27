@@ -3,40 +3,44 @@ package live
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
-	"strings"
+	"os/signal"
 	"sync"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
-	"github.com/taekwondodev/lavagna/internal/conversation"
-	"github.com/taekwondodev/lavagna/internal/harness"
+	"github.com/taekwondodev/lavagna/internal/review"
 	"github.com/taekwondodev/lavagna/internal/rex"
-	"github.com/taekwondodev/lavagna/internal/round"
 )
 
-const (
-	revealGrace    = 2 * time.Second
-	closeGrace     = 3 * time.Second
-	closeIdleGrace = 1500 * time.Millisecond
-	drainGrace     = time.Second
-	newConnGrace   = 50 * time.Millisecond
-	busyGrace      = 2 * time.Second
-)
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
 
 const (
 	exitOK      = 0
 	exitError   = 1
 	exitInvalid = 2
-	exitBusy    = 3
 )
+
+// Options configures execution environment for one-shot review runs.
+type Options struct {
+	Getenv func(string) string
+	Out    io.Writer
+	Err    io.Writer
+	Within time.Duration
+}
 
 func encodeJSON(w io.Writer, value any) error {
 	enc := json.NewEncoder(w)
@@ -44,331 +48,124 @@ func encodeJSON(w io.Writer, value any) error {
 	return enc.Encode(value)
 }
 
-func result(w io.Writer, code int, line any) int {
-	if encodeJSON(w, line) != nil {
+func emit(w io.Writer, code int, value any) int {
+	if err := encodeJSON(w, value); err != nil {
 		fmt.Fprintln(w, `{"lavagna":"error","message":"result encoding failed"}`)
 		return exitError
 	}
 	return code
 }
 
-func invalid(w io.Writer, errs ...string) int {
-	const maxErrors = 8
-	more := max(0, len(errs)-maxErrors)
-	shown := make([]string, 0, min(len(errs), maxErrors))
-	for _, err := range errs[:min(len(errs), maxErrors)] {
-
-		original := err
-		if len(err) > 380 {
-			cut := 380
-			for cut > 0 && !utf8.RuneStart(err[cut]) {
-				cut--
-			}
-			err = err[:cut]
-		}
-		for encodedLen(err) > 380 && len(err) > 0 {
-			_, size := utf8.DecodeLastRuneInString(err)
-			if size <= 0 {
-				break
-			}
-			err = err[:len(err)-size]
-		}
-		if err != original {
-			err += "..."
-		}
-		shown = append(shown, err)
-	}
-	return result(w, exitInvalid, struct {
-		Lavagna string   `json:"lavagna"`
-		Errors  []string `json:"errors"`
-		More    int      `json:"more,omitempty"`
-	}{"invalid", shown, more})
-}
-
-func failure(w io.Writer, err error) int {
-	return result(w, exitError, struct {
+// Usage writes a structured invalid-usage JSON line and returns exit code 2.
+func Usage(w io.Writer, msg string) int {
+	return emit(w, exitInvalid, struct {
 		Lavagna string `json:"lavagna"`
 		Message string `json:"message"`
-	}{"error", err.Error()})
+	}{"invalid", msg})
 }
 
-func busy(w io.Writer, c conversation.Conversation) int {
-	deadline := time.Now().Add(busyGrace)
-	for {
-		if st, err := conversation.Peek(c); err == nil && st.Live != "" {
-			return result(w, exitBusy, struct {
-				Lavagna string `json:"lavagna"`
-				Round   string `json:"round"`
-			}{"busy", st.RoundID()})
-		}
-		if time.Now().After(deadline) {
-			return failure(w, errors.New("another lavagna call holds this conversation"))
-		}
-		time.Sleep(20 * time.Millisecond)
+// Run loads the requested review artifacts, serves the one-shot browser workbench,
+// waits for submit / cancel / timeout, emits one compact JSON line, and exits cleanly.
+func Run(req review.Request, opts Options) int {
+	if opts.Getenv == nil {
+		opts.Getenv = os.Getenv
 	}
-}
+	if opts.Out == nil {
+		opts.Out = os.Stdout
+	}
+	if opts.Err == nil {
+		opts.Err = os.Stderr
+	}
 
-func Usage(out io.Writer, usage string) int { return invalid(out, usage) }
-
-func bound(getenv func(string) string) (harness.Harness, conversation.Conversation, error) {
-	h, err := harness.Resolve(getenv, ownerExecutable)
+	bundle, err := review.Load(req)
 	if err != nil {
-		return h, conversation.Conversation{}, err
+		return Usage(opts.Out, err.Error())
 	}
-	c, err := conversation.For(h.Identity())
-	return h, c, err
-}
+	if bundle.Cleanup != nil {
+		defer bundle.Cleanup()
+	}
 
-func Check(getenv func(string) string, out io.Writer) int {
-	_, c, err := bound(getenv)
-	if err != nil {
-		return invalid(out, err.Error())
-	}
-	conversation.Sweep(c, time.Now())
-	return result(out, exitOK, struct {
-		Lavagna string `json:"lavagna"`
-	}{"ready"})
-}
-
-func RoundHelp(out io.Writer, topic string) int {
-	switch topic {
-	case "":
-		io.WriteString(out, round.Help)
-	case "grammar":
-		io.WriteString(out, round.Grammar)
-	default:
-		return invalid(out, "unknown help topic; use: lavagna round --help [grammar]")
-	}
-	return exitOK
-}
-
-func input(src io.Reader, dir string) ([]byte, []round.File, []string) {
-	if dir != "" {
-		d, errs := round.Load(dir)
-		if errs != nil {
-			return nil, nil, errs
-		}
-		return d.Source, d.Files, nil
-	}
-	b, err := io.ReadAll(io.LimitReader(src, round.MaxBytes+1))
-	if err != nil {
-		return nil, nil, []string{"round.md: " + err.Error()}
-	}
-	return b, nil, nil
-}
-
-func record(errw io.Writer, lease *conversation.Lease, st conversation.State) {
-	if err := lease.Save(st); err != nil {
-		fmt.Fprintf(errw, "lavagna: cannot record the delivery stage (%v); the next round cannot tell the page how this one ended\n", err)
-	}
-}
-
-func Close(getenv func(string) string, out io.Writer) int {
-	_, c, err := bound(getenv)
-	if err != nil {
-		return invalid(out, err.Error())
-	}
-	conversation.Sweep(c, time.Now())
-	lease, err := conversation.Acquire(c)
-	if errors.Is(err, conversation.ErrBusy) {
-		return busy(out, c)
-	}
-	if err != nil {
-		return failure(out, err)
-	}
-	page := "not-connected"
-	if st, err := lease.Load(); err == nil && st.Origin != nil {
-		st.Live = ""
-		lease.Save(st)
-		page = showClosed(c, *st.Origin)
-	}
-	if err := lease.Discard(); err != nil {
-		return failure(out, err)
-	}
-	return result(out, exitOK, struct {
-		Lavagna string `json:"lavagna"`
-		Page    string `json:"page"`
-	}{"closed", page})
-}
-
-func showClosed(c conversation.Conversation, origin conversation.Origin) string {
-	ln := take(c.Relay())
-	waitSeen := closeGrace
-	if ln == nil {
-		var err error
-		if ln, err = net.Listen("tcp", origin.Host()); err != nil {
-			return "not-connected"
-		}
-		waitSeen = closeIdleGrace
-	}
-	srv := newClose(origin)
-	h := listen(srv, ln)
-	defer h.stop()
-	seenTimer := time.NewTimer(waitSeen)
-	defer seenTimer.Stop()
-	select {
-	case <-srv.seen:
-		cleanTimer := time.NewTimer(closeGrace)
-		defer cleanTimer.Stop()
-		select {
-		case <-srv.cleaned:
-			return "cleaned"
-		case <-cleanTimer.C:
-			return "unconfirmed"
-		}
-	case <-seenTimer.C:
-		return "not-connected"
-	}
-}
-
-func bind(c conversation.Conversation, recorded *conversation.Origin) (net.Listener, conversation.Origin, bool, error) {
-	if recorded != nil {
-		if ln := take(c.Relay()); ln != nil {
-			return ln, *recorded, false, nil
-		}
-		ln, err := net.Listen("tcp", recorded.Host())
-		if err == nil {
-			return ln, *recorded, false, nil
-		}
-		if !errors.Is(err, syscall.EADDRINUSE) {
-			return nil, conversation.Origin{}, false, err
-		}
-	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, conversation.Origin{}, false, err
+		return emit(opts.Out, exitError, struct {
+			Lavagna string `json:"lavagna"`
+			Message string `json:"message"`
+		}{"error", err.Error()})
 	}
-	origin := conversation.Origin{Port: ln.Addr().(*net.TCPAddr).Port, Cap: conversation.Secret(32)}
-	return ln, origin, true, nil
-}
-
-func reveal(ctx context.Context, getenv func(string) string, errw io.Writer, url string, fresh bool, seen <-chan struct{}, target *rex.Target) {
-	if !fresh {
-		select {
-		case <-seen:
-			return
-		case <-ctx.Done():
-			return
-		case <-time.After(revealGrace):
-		}
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	if target != nil {
-		openCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		defer cancel()
-		if err := target.Open(openCtx, url, false); err != nil && ctx.Err() == nil {
-			fmt.Fprintf(errw, "lavagna: cannot open the Rex panel (%v); fix Rex or terminal-browser, or set BROWSER\n", err)
-		}
-		return
-	}
-	cmd := exec.Command("open", url)
-	if raw := strings.TrimSpace(getenv("BROWSER")); raw != "" {
-		if info, err := os.Stat(raw); err == nil && !info.IsDir() {
-			cmd = exec.Command(raw, url)
-		} else if browser := strings.Fields(raw); len(browser) > 0 {
-			cmd = exec.Command(browser[0], append(browser[1:], url)...)
-		}
-	}
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(errw, "lavagna: cannot open the page (%v); open %s\n", err, url)
-		return
-	}
-	go cmd.Wait()
-}
-
-type holding struct {
-	srv      *server
-	hs       *http.Server
-	ln       net.Listener
-	served   chan struct{}
-	mu       sync.Mutex
-	conns    map[net.Conn]http.ConnState
-	stopping bool
-	drained  chan struct{}
-	once     sync.Once
-}
-
-func listen(srv *server, ln net.Listener) *holding {
-	h := &holding{
-		srv:     srv,
-		ln:      ln,
-		served:  make(chan struct{}),
-		conns:   map[net.Conn]http.ConnState{},
-		drained: make(chan struct{}),
-	}
-	page := srv.handler()
-	h.hs = &http.Server{
+	host := ln.Addr().String()
+	srv := newReviewServer(host, bundle)
+	hs := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			page.ServeHTTP(w, r)
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
-			}
-		}),
-		ConnState: func(c net.Conn, state http.ConnState) {
-			h.mu.Lock()
-			switch state {
-			case http.StateNew, http.StateActive, http.StateIdle:
-				h.conns[c] = state
-			case http.StateHijacked, http.StateClosed:
-				delete(h.conns, c)
-			}
-			empty := h.stopping && len(h.conns) == 0
-			h.mu.Unlock()
-			if empty {
-				h.once.Do(func() { close(h.drained) })
-			}
-		},
+		Handler:           srv.handler(),
 	}
-	h.hs.SetKeepAlivesEnabled(false)
-	go func() {
-		h.hs.Serve(ln)
-		close(h.served)
+	go func() { _ = hs.Serve(ln) }()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(ctx)
 	}()
-	return h
+
+	errw := &syncWriter{w: opts.Err}
+	pageURL := srv.pageURL()
+	fmt.Fprintf(errw, "lavagna: %s\n", pageURL)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	defer func() {
+		bgCancel()
+		bgWG.Wait()
+	}()
+
+	target := rex.Capture(opts.Getenv)
+	bgWG.Add(2)
+	go func() {
+		defer bgWG.Done()
+		reveal(bgCtx, opts.Getenv, errw, pageURL, target)
+	}()
+	go func() {
+		defer bgWG.Done()
+		announce(bgCtx, opts.Getenv, errw, pageURL, target)
+	}()
+
+	var timeoutCh <-chan time.Time
+	if opts.Within > 0 {
+		timer := time.NewTimer(opts.Within)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+
+	select {
+	case out := <-srv.resultCh:
+		// Give the browser a brief beat to finish reading the 200 OK response before shutdown.
+		time.Sleep(40 * time.Millisecond)
+		if out.cancelled {
+			return emit(opts.Out, exitOK, struct {
+				Lavagna string `json:"lavagna"`
+			}{"cancelled"})
+		}
+		return emit(opts.Out, exitOK, out.result)
+	case <-timeoutCh:
+		cleanupCrops(srv)
+		return emit(opts.Out, exitOK, struct {
+			Lavagna string `json:"lavagna"`
+		}{"timeout"})
+	case <-ctx.Done():
+		cleanupCrops(srv)
+		return emit(opts.Out, exitOK, struct {
+			Lavagna string `json:"lavagna"`
+		}{"cancelled"})
+	}
 }
 
-func (h *holding) stop() {
-	h.srv.stop()
-	h.ln.Close()
-	<-h.served
-	h.mu.Lock()
-	h.stopping = true
-	empty := len(h.conns) == 0
-	hasIdleOrNew := false
-	for _, st := range h.conns {
-		if st == http.StateNew || st == http.StateIdle {
-			hasIdleOrNew = true
-			break
-		}
+func cleanupCrops(srv *reviewServer) {
+	srv.mu.Lock()
+	dir := srv.cropDir
+	srv.done = true
+	srv.mu.Unlock()
+	if dir != "" {
+		_ = os.RemoveAll(dir)
 	}
-	h.mu.Unlock()
-	if empty {
-		h.once.Do(func() { close(h.drained) })
-	}
-	if hasIdleOrNew {
-		closeNew := time.AfterFunc(newConnGrace, func() {
-			h.mu.Lock()
-			var stale []net.Conn
-			for c, st := range h.conns {
-				if st == http.StateNew || st == http.StateIdle {
-					stale = append(stale, c)
-				}
-			}
-			h.mu.Unlock()
-			for _, c := range stale {
-				c.Close()
-			}
-		})
-		defer closeNew.Stop()
-	}
-	timer := time.NewTimer(drainGrace)
-	defer timer.Stop()
-	select {
-	case <-h.drained:
-	case <-timer.C:
-	}
-	h.hs.Close()
 }
