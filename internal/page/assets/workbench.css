@@ -966,7 +966,7 @@ button { cursor: pointer; }
   display: grid;
   gap: 6px;
 }
-.finding-card.sev-hard, .finding-card.sev-spec {
+.finding-card.sev-hard, .finding-card.sev-spec, .finding-card.sev-high, .finding-card.sev-error {
   border-color: var(--danger-border);
   border-left-color: var(--danger);
 }
@@ -986,7 +986,7 @@ button { cursor: pointer; }
   background: var(--warn-soft);
   color: var(--warn);
 }
-.sev-hard .sev-pill, .sev-spec .sev-pill { background: var(--danger-soft); color: var(--danger); }
+.sev-hard .sev-pill, .sev-spec .sev-pill, .sev-high .sev-pill, .sev-error .sev-pill { background: var(--danger-soft); color: var(--danger); }
 .finding-detail { font-size: 12.5px; color: var(--muted); margin: 0; }
 .finding-actions {
   display: flex;
@@ -1754,8 +1754,19 @@ kbd {
   background: var(--surface-2);
 }
 
-/* Diagrams (reused in Slice 2) */
+/* Diagrams */
 .diagram { margin: 16px 0; overflow-x: auto; }
+.diagram-caption { font-size: 12px; font-weight: 700; color: var(--muted); margin-bottom: 8px; }
+.diagram-error {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-bottom: 1px solid var(--warn-border);
+}
+.compass-map-card { grid-column: 1 / -1; overflow-x: auto; }
+.compass-map-card .diagram-svg { margin-top: 4px; }
 .diagram-svg { display: block; max-width: 100%; height: auto; font-family: var(--sans); }
 .dg-neutral { --tone: var(--muted); --tone-soft: var(--surface); --tone-text: var(--ink); }
 .dg-change { --tone: var(--accent); --tone-soft: var(--accent-soft); --tone-text: var(--accent); }
@@ -1771,7 +1782,6 @@ kbd {
 .dg-note { fill: var(--tone-soft); stroke: var(--tone); }
 .dg-group { fill: none; stroke: var(--tone); stroke-width: 1.2; stroke-dasharray: 5 4; }
 .dg-group-name { fill: var(--tone); }
-.dg-bar { fill: var(--tone); }
 .dg-badge { fill: var(--tone); }
 .dg-badge-text { fill: var(--on-accent); }
 .dg-swatch { stroke: var(--tone); stroke-width: 3; }

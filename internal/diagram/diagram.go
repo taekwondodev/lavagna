@@ -3,18 +3,12 @@ package diagram
 import (
 	"fmt"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 )
 
-const Now = "now"
-
-const maxLabel = 80
-
-type Option struct{ ID, Key string }
+const maxLabel = 120
 
 type Line struct {
 	N    int
@@ -26,44 +20,116 @@ type Error struct {
 	Msg  string
 }
 
-func Kind(name string) bool { return name == "sequence" || name == "flow" || name == "bars" }
+func Kind(name string) bool {
+	return name == "mermaid" || name == "flow" || name == "sequence"
+}
 
-type tone uint8
+// Tone controls semantic diagram styling (adapted to Light/Dark CSS tokens).
+type Tone uint8
 
 const (
-	neutral tone = iota
-	change
-	risk
-	problem
+	Neutral Tone = iota
+	Change
+	Risk
+	Problem
+)
+
+type tone = Tone
+
+const (
+	neutral = Neutral
+	change  = Change
+	risk    = Risk
+	problem = Problem
 )
 
 var toneClass = [...]string{"dg-neutral", "dg-change", "dg-risk", "dg-problem"}
+
+// FlowSpec allows Go callers to build flow diagrams directly from structured data
+// without round-tripping through text DSL parsing.
+type FlowSpec struct {
+	Title   string
+	TopDown bool
+	Nodes   []FlowNode
+	Edges   []FlowEdge
+	Groups  []FlowGroup
+}
+
+type FlowNode struct {
+	Label string
+	Tone  Tone
+	Badge int
+}
+
+type FlowEdge struct {
+	From   int
+	To     int
+	Label  string
+	Tone   Tone
+	Badge  int
+	Dashed bool
+}
+
+type FlowGroup struct {
+	Label   string
+	Tone    Tone
+	Badge   int
+	Members []int
+}
+
+// BuildFlow creates a Diagram directly from structured nodes, edges, and groups.
+func BuildFlow(spec FlowSpec) *Diagram {
+	d := &Diagram{
+		kind:    "flow",
+		title:   cleanLabel(spec.Title),
+		topDown: spec.TopDown,
+	}
+	for _, n := range spec.Nodes {
+		d.nodes = append(d.nodes, element{
+			label: cleanLabel(n.Label),
+			tone:  n.Tone,
+			badge: n.Badge,
+		})
+	}
+	for _, e := range spec.Edges {
+		if e.From < 0 || e.From >= len(d.nodes) || e.To < 0 || e.To >= len(d.nodes) || e.From == e.To {
+			continue
+		}
+		d.edges = append(d.edges, edge{
+			element: element{label: cleanLabel(e.Label), tone: e.Tone, badge: e.Badge},
+			from:    e.From,
+			to:      e.To,
+			dashed:  e.Dashed,
+		})
+	}
+	for _, g := range spec.Groups {
+		var members []int
+		for _, m := range g.Members {
+			if m >= 0 && m < len(d.nodes) {
+				members = append(members, m)
+			}
+		}
+		if len(members) > 0 {
+			d.groups = append(d.groups, group{
+				element: element{label: cleanLabel(g.Label), tone: g.Tone, badge: g.Badge},
+				members: members,
+			})
+		}
+	}
+	return d
+}
 
 type element struct {
 	line  int
 	label string
 	tone  tone
 	badge int
-
-	only   []string
-	except bool
-}
-
-func (e element) in(variant string) bool {
-	return e.only == nil || slices.Contains(e.only, variant) != e.except
-}
-
-func (e element) toneIn(variant string) tone {
-	if e.tone == neutral && variant != Now && !e.in(Now) {
-		return change
-	}
-	return e.tone
 }
 
 type Diagram struct {
-	kind, title string
-	options     []Option
-	varies      bool
+	kind    string
+	title   string
+	topDown bool
 
 	participants []element
 	steps        []step
@@ -71,65 +137,87 @@ type Diagram struct {
 	nodes  []element
 	edges  []edge
 	groups []group
-
-	bars []bar
-	unit string
 }
 
-func (d *Diagram) Varies() bool { return d.varies }
+func (d *Diagram) Title() string { return d.title }
 
-func (d *Diagram) Variants() []string {
-	ids := []string{Now}
-	for _, o := range d.options {
-		ids = append(ids, o.ID)
-	}
-	return ids
-}
-
-func (d *Diagram) SVG(f *Font, variant string) string {
+func (d *Diagram) SVG(f *Font) string {
 	switch d.kind {
-	case "bars":
-		return d.drawBars(f, variant)
 	case "flow":
-		return d.drawFlow(f, variant)
+		return d.drawFlow(f)
+	default:
+		return d.drawSequence(f)
 	}
-	return d.drawSequence(f, variant)
 }
 
-var (
-	tagRE    = regexp.MustCompile(`\s*\[([^\[\]]*)\]$`)
-	markerRE = regexp.MustCompile(`(?:^|\s+)([!?+])([1-9][0-9]?)?$`)
-)
+var markerRE = regexp.MustCompile(`(?:^|\s+)([!?+])([1-9][0-9]?)?$`)
 
 type parser struct {
-	d    *Diagram
-	errs []Error
+	d           *Diagram
+	mermaidMode bool
+	errs        []Error
 }
 
 func (p *parser) fail(n int, format string, args ...any) {
 	p.errs = append(p.errs, Error{n, fmt.Sprintf(format, args...)})
 }
 
-func Parse(kind, title string, n int, body []Line, options []Option) (*Diagram, []Error) {
-	p := &parser{d: &Diagram{kind: kind, title: title, options: options}}
-	if title != "" {
-		p.label(n, "title", title)
-	}
+func Parse(kind, title string, n int, body []Line) (*Diagram, []Error) {
+	p := &parser{d: &Diagram{kind: kind, title: cleanLabel(title)}}
 	var lines []Line
 	for _, l := range body {
-		if strings.TrimSpace(l.Text) != "" {
-			lines = append(lines, Line{l.N, strings.TrimSpace(l.Text)})
+		t := strings.TrimSpace(l.Text)
+		if t == "" || strings.HasPrefix(t, "%%") {
+			continue
+		}
+		// Extract optional Mermaid `title: ...` or `title ...` line (skipping edges like `title -> body`)
+		lower := strings.ToLower(t)
+		if p.d.title == "" && !strings.Contains(t, "->") {
+			if strings.HasPrefix(lower, "title:") {
+				p.d.title = cleanLabel(strings.TrimSpace(t[6:]))
+				continue
+			}
+			if strings.HasPrefix(lower, "title ") {
+				p.d.title = cleanLabel(strings.TrimSpace(t[6:]))
+				continue
+			}
+		}
+		lines = append(lines, Line{l.N, t})
+	}
+
+	if kind == "mermaid" {
+		p.mermaidMode = true
+		if len(lines) == 0 {
+			p.fail(n, "mermaid block is empty")
+			return nil, p.errs
+		}
+		head := lines[0].Text
+		lower := strings.ToLower(head)
+		switch {
+		case strings.HasPrefix(lower, "flowchart ") || lower == "flowchart" ||
+			strings.HasPrefix(lower, "graph ") || lower == "graph":
+			p.d.kind = "flow"
+			fields := strings.Fields(lower)
+			if len(fields) >= 2 && (fields[1] == "td" || fields[1] == "tb") {
+				p.d.topDown = true
+			}
+			lines = lines[1:]
+		case lower == "sequencediagram" || strings.HasPrefix(lower, "sequencediagram "):
+			p.d.kind = "sequence"
+			lines = lines[1:]
+		default:
+			p.fail(lines[0].N, "unsupported mermaid diagram %q (supported: flowchart, graph, sequenceDiagram)", head)
+			return nil, p.errs
 		}
 	}
-	switch kind {
+
+	switch p.d.kind {
 	case "sequence":
 		p.sequence(n, lines)
 	case "flow":
 		p.flow(n, lines)
-	case "bars":
-		p.barList(n, lines)
 	default:
-		p.fail(n, "unknown diagram ::: %s", kind)
+		p.fail(n, "unknown diagram kind %q", kind)
 	}
 	if len(p.errs) > 0 {
 		return nil, p.errs
@@ -137,29 +225,8 @@ func Parse(kind, title string, n int, body []Line, options []Option) (*Diagram, 
 	return p.d, nil
 }
 
-func (p *parser) element(n int, text string) (element, string) {
+func (p *parser) extractMarker(n int, text string) (element, string) {
 	e := element{line: n}
-	if m := tagRE.FindStringSubmatchIndex(text); m != nil {
-		p.d.varies = true
-		ids := strings.Fields(text[m[2]:m[3]])
-		text = text[:m[0]]
-		if len(ids) == 0 {
-			p.fail(n, "empty variant tag []")
-		}
-		e.except = len(ids) > 0 && strings.HasPrefix(ids[0], "-")
-		e.only = []string{}
-		for _, id := range ids {
-			if strings.HasPrefix(id, "-") != e.except {
-				p.fail(n, "variant tag [%s] mixes included and excluded variants", strings.Join(ids, " "))
-				break
-			}
-			id = strings.TrimPrefix(id, "-")
-			if !slices.Contains(p.d.Variants(), id) {
-				p.fail(n, "unknown variant %q (use now or an option id of the question: %s)", id, strings.Join(p.d.Variants()[1:], ", "))
-			}
-			e.only = append(e.only, id)
-		}
-	}
 	if m := markerRE.FindStringSubmatchIndex(text); m != nil {
 		e.tone = map[string]tone{"!": problem, "?": risk, "+": change}[text[m[2]:m[3]]]
 		if m[4] >= 0 {
@@ -170,27 +237,30 @@ func (p *parser) element(n int, text string) (element, string) {
 	return e, strings.TrimSpace(text)
 }
 
-func (p *parser) label(n int, what, text string) {
-	switch {
-	case text == "":
-		p.fail(n, "%s is empty", what)
-	case utf8.RuneCountInString(text) > maxLabel:
-		p.fail(n, "%s %q is longer than %d characters", what, text, maxLabel)
-	case strings.IndexFunc(text, unicode.IsControl) >= 0:
-		p.fail(n, "%s %q contains a control character", what, text)
+// cleanLabel normalizes line breaks and control characters and softly truncates long labels
+// instead of failing the whole diagram.
+func cleanLabel(text string) string {
+	text = strings.NewReplacer("<br/>", " ", "<br>", " ", "<br />", " ", `\n`, " ").Replace(text)
+	var b strings.Builder
+	for _, r := range text {
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
 	}
+	s := strings.Join(strings.Fields(b.String()), " ")
+	runes := []rune(s)
+	if len(runes) > maxLabel {
+		s = string(runes[:maxLabel-1]) + "…"
+	}
+	return s
 }
 
-func (p *parser) presentIn(n int, e element, what string, of []element, names ...int) {
-	for _, v := range p.d.Variants() {
-		if !e.in(v) {
-			continue
-		}
-		for _, i := range names {
-			if part := of[i]; !part.in(v) {
-				p.fail(n, "%s %q is absent from variant %s", what, part.label, v)
-				return
-			}
-		}
+func (p *parser) label(n int, what, text string) string {
+	s := cleanLabel(text)
+	if s == "" {
+		p.fail(n, "%s is empty", what)
 	}
+	return s
 }

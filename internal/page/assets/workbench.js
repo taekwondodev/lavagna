@@ -182,6 +182,7 @@
       (c.invariants && c.invariants.length) ||
       (c.avoid && c.avoid.length) ||
       (c.compassDocs && c.compassDocs.length) ||
+      Boolean(c.mapSvg) ||
       (p.acs && p.acs.length) ||
       (p.findings && p.findings.length);
 
@@ -251,6 +252,7 @@
     toggleBtn.hidden = !hasDetails;
     if (hasDetails) {
       const parts = [];
+      if (c.mapSvg) parts.push("Mappa");
       if (p.acs?.length) parts.push(`AC (${p.acs.length})`);
       if (p.findings?.length) parts.push(`Finding (${p.findings.length})`);
       if (!parts.length) parts.push("Bussola");
@@ -264,6 +266,13 @@
     const c = p.compass || {};
     const drawer = $("compass-drawer");
     drawer.innerHTML = "";
+
+    if (c.mapSvg) {
+      drawer.appendChild(el("div", { class: "drawer-card compass-map-card" }, [
+        el("h3", { text: "Mappa di impatto e Critical Path" }),
+        el("div", { html: c.mapSvg }),
+      ]));
+    }
 
     if ((c.invariants && c.invariants.length) || (c.avoid && c.avoid.length) || (c.compassDocs && c.compassDocs.length)) {
       const card = el("div", { class: "drawer-card" }, [

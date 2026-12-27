@@ -260,9 +260,9 @@ func TestDiffWorkbenchEndToEndInBrowser(t *testing.T) {
 		btn.click();
 	})()`, nil)
 
-	// Open Compass drawer and mark AC-1 pass
+	// Open Compass drawer, verify auto-generated SVG impact map, and mark AC-1 pass
 	p.MustEval(`document.querySelector('#compass-toggle').click()`, nil)
-	p.WaitFor(`!document.querySelector('#compass-drawer').hidden`)
+	p.WaitFor(`!document.querySelector('#compass-drawer').hidden && document.querySelector('.compass-map-card svg') !== null`)
 	p.MustEval(`(() => {
 		const btn = [...document.querySelectorAll('.ac-row .mini-pill')].find(b => b.textContent === 'Pass');
 		if (!btn) throw new Error('Pass button not found');
@@ -309,8 +309,9 @@ func TestSpecAnnotationAndGrillingDecisionsInBrowser(t *testing.T) {
 		"## Footer",
 		"## Overall Note",
 		"",
-		"```flow Pipeline",
-		"CLI -> UI: open",
+		"```mermaid Pipeline",
+		"flowchart LR",
+		"  CLI[lavagna spec] -->|open| UI[Browser +]",
 		"```",
 		"",
 		"## Modello {id=\"model\"}",

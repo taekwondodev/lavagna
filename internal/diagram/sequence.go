@@ -7,8 +7,8 @@ import (
 )
 
 const (
-	maxParticipants  = 8
-	maxSequenceLines = 40
+	maxParticipants  = 12
+	maxSequenceLines = 60
 
 	boxPadX, boxPadY = 12.0, 8.0
 	boxMinWidth      = 80.0
@@ -33,74 +33,121 @@ type step struct {
 }
 
 var (
-	messageRE = regexp.MustCompile(`^(.+?)\s*(-->|->)\s*([^:]+?)\s*(?::\s*(.*))?$`)
-	noteRE    = regexp.MustCompile(`^note\s+([^:]+?)\s*:\s*(.*)$`)
+	seqParticipantRE = regexp.MustCompile(`(?i)^(?:participant|actor)\s+([^\s]+)(?:\s+as\s+(.+))?$`)
+	seqMessageRE     = regexp.MustCompile(`^(.+?)\s*(-->>|->>|-->|->|--x|-x|--\)|-\))\s*([^:]+?)(?:\s*:\s*(.*))?$`)
+	seqNoteRE        = regexp.MustCompile(`(?i)^note\s+(?:(?:over|right\s+of|left\s+of)\s+)?([^:]+?)\s*:\s*(.*)$`)
 )
 
 func (p *parser) sequence(n int, lines []Line) {
 	if len(lines) > maxSequenceLines {
-		p.fail(lines[maxSequenceLines].N, "a sequence has at most %d lines", maxSequenceLines)
+		p.fail(lines[maxSequenceLines].N, "a sequence diagram has at most %d lines", maxSequenceLines)
 		return
 	}
-	declared := false
-	if len(lines) > 0 && !noteRE.MatchString(lines[0].Text) && !messageRE.MatchString(lines[0].Text) &&
-		(strings.Contains(lines[0].Text, "|") || !strings.ContainsAny(lines[0].Text, ":>")) {
-		declared = true
-		for _, segment := range strings.Split(lines[0].Text, "|") {
-			e, name := p.element(lines[0].N, strings.TrimSpace(segment))
-			p.label(e.line, "participant", name)
-			e.label = name
-			if slices.ContainsFunc(p.d.participants, func(o element) bool { return o.label == name }) {
-				p.fail(e.line, "participant %q is listed twice", name)
+
+	aliases := map[string]int{} // participant id/name -> index in p.d.participants
+
+	addParticipant := func(line int, id, display string, elem element) int {
+		id = strings.TrimSpace(id)
+		label := cleanLabel(display)
+		if label == "" {
+			label = cleanLabel(id)
+		}
+		if idx, ok := aliases[id]; ok {
+			return idx
+		}
+		if idx := slices.IndexFunc(p.d.participants, func(e element) bool { return e.label == label }); idx >= 0 {
+			aliases[id] = idx
+			return idx
+		}
+		if len(p.d.participants) >= maxParticipants {
+			if len(p.d.participants) == maxParticipants {
+				p.fail(line, "a sequence diagram has at most %d participants", maxParticipants)
 			}
-			p.d.participants = append(p.d.participants, e)
+			return -1
+		}
+		elem.line = line
+		elem.label = label
+		idx := len(p.d.participants)
+		p.d.participants = append(p.d.participants, elem)
+		aliases[id] = idx
+		aliases[label] = idx
+		return idx
+	}
+
+	// Optional pipe-separated header line in short syntax (`A | B | C`)
+	if !p.mermaidMode && len(lines) > 0 && strings.Contains(lines[0].Text, "|") &&
+		!seqNoteRE.MatchString(lines[0].Text) && !seqMessageRE.MatchString(lines[0].Text) {
+		for _, segment := range strings.Split(lines[0].Text, "|") {
+			elem, name := p.extractMarker(lines[0].N, strings.TrimSpace(segment))
+			if name != "" {
+				addParticipant(lines[0].N, name, name, elem)
+			}
 		}
 		lines = lines[1:]
 	}
-	participant := func(n int, name string) int {
-		i := slices.IndexFunc(p.d.participants, func(e element) bool { return e.label == name })
-		switch {
-		case i >= 0:
-			return i
-		case declared:
-			p.fail(n, "unknown participant %q", name)
-			return -1
-		}
-		p.label(n, "participant", name)
-		p.d.participants = append(p.d.participants, element{line: n, label: name})
-		return len(p.d.participants) - 1
-	}
+
 	for _, l := range lines {
-		e, rest := p.element(l.N, l.Text)
-		s := step{element: e}
-		if m := noteRE.FindStringSubmatch(rest); m != nil {
-			s.note, s.label = true, m[2]
-			s.from = participant(l.N, m[1])
-			p.label(l.N, "note", s.label)
-		} else if m := messageRE.FindStringSubmatch(rest); m != nil {
-			s.from, s.to, s.dashed, s.label = participant(l.N, m[1]), participant(l.N, m[3]), m[2] == "-->", m[4]
-			if s.label != "" {
-				p.label(l.N, "message", s.label)
+		raw := strings.TrimSpace(strings.TrimSuffix(l.Text, ";"))
+		lower := strings.ToLower(raw)
+		if raw == "" || lower == "autonumber" || lower == "end" || lower == "else" ||
+			strings.HasPrefix(lower, "activate ") || strings.HasPrefix(lower, "deactivate ") ||
+			strings.HasPrefix(lower, "loop ") || strings.HasPrefix(lower, "alt ") ||
+			strings.HasPrefix(lower, "opt ") || strings.HasPrefix(lower, "par ") ||
+			strings.HasPrefix(lower, "and ") || strings.HasPrefix(lower, "else ") ||
+			strings.HasPrefix(lower, "rect ") || strings.HasPrefix(lower, "critical ") {
+			continue
+		}
+
+		elem, rest := p.extractMarker(l.N, raw)
+		if m := seqParticipantRE.FindStringSubmatch(rest); m != nil {
+			dispElem, disp := p.extractMarker(l.N, strings.TrimSpace(m[2]))
+			if elem.tone == neutral && dispElem.tone != neutral {
+				elem.tone = dispElem.tone
 			}
-		} else {
-			p.fail(l.N, "a sequence line is A -> B: text, A --> B: text or note A: text")
+			if elem.badge == 0 && dispElem.badge > 0 {
+				elem.badge = dispElem.badge
+			}
+			addParticipant(l.N, m[1], disp, elem)
 			continue
 		}
-		if s.from < 0 || (!s.note && s.to < 0) {
+		if m := seqNoteRE.FindStringSubmatch(rest); m != nil {
+			target := strings.TrimSpace(strings.Split(m[1], ",")[0])
+			from := addParticipant(l.N, target, target, element{})
+			if from < 0 {
+				continue
+			}
+			elem.label = cleanLabel(m[2])
+			if elem.label == "" {
+				continue
+			}
+			p.d.steps = append(p.d.steps, step{element: elem, note: true, from: from})
 			continue
 		}
-		if s.note {
-			p.presentIn(l.N, s.element, "participant", p.d.participants, s.from)
-		} else {
-			p.presentIn(l.N, s.element, "participant", p.d.participants, s.from, s.to)
+
+		if m := seqMessageRE.FindStringSubmatch(rest); m != nil {
+			fromName := strings.TrimSpace(m[1])
+			arrow := m[2]
+			toName := strings.TrimSpace(strings.TrimLeft(m[3], "+-"))
+			from := addParticipant(l.N, fromName, fromName, element{})
+			to := addParticipant(l.N, toName, toName, element{})
+			if from < 0 || to < 0 {
+				continue
+			}
+			elem.label = cleanLabel(m[4])
+			p.d.steps = append(p.d.steps, step{
+				element: elem,
+				from:    from,
+				to:      to,
+				dashed:  strings.HasPrefix(arrow, "--"),
+			})
+			continue
 		}
-		p.d.steps = append(p.d.steps, s)
+
+		p.fail(l.N, "unrecognized sequence line %q", raw)
 	}
-	if len(p.d.participants) > maxParticipants {
-		p.fail(p.d.participants[maxParticipants].line, "a sequence has at most %d participants", maxParticipants)
-	}
+
 	if len(p.d.steps) == 0 && len(p.errs) == 0 {
-		p.fail(n, "::: sequence needs at least one message or note")
+		p.fail(n, "sequence diagram needs at least one message or note")
 	}
 }
 
@@ -117,40 +164,23 @@ func (f *Font) measure(e element, width float64, s style) wrapped {
 	w := f.widest(lines, s)
 	if e.badge > 0 {
 		last := f.Width(lines[len(lines)-1], s.size, s.weight)
-
 		w = max(w, last+2*badgeSpace)
 	}
 	return wrapped{lines, w}
 }
 
-func (d *Diagram) drawSequence(f *Font, variant string) string {
-	var cols []int
-	for i, e := range d.participants {
-		if e.in(variant) {
-			cols = append(cols, i)
-		}
-	}
-	column := map[int]int{}
-	for c, i := range cols {
-		column[i] = c
-	}
-	var steps []step
-	for _, s := range d.steps {
-		if s.in(variant) {
-			steps = append(steps, s)
-		}
-	}
-
-	names := make([]wrapped, len(cols))
-	boxW := make([]float64, len(cols))
+func (d *Diagram) drawSequence(f *Font) string {
+	cols := len(d.participants)
+	names := make([]wrapped, cols)
+	boxW := make([]float64, cols)
 	boxH := 0.0
-	for c, i := range cols {
-		names[c] = f.measure(d.participants[i], nameWidth, nameStyle)
+	for c, e := range d.participants {
+		names[c] = f.measure(e, nameWidth, nameStyle)
 		boxW[c] = max(boxMinWidth, names[c].width+2*boxPadX)
 		boxH = max(boxH, float64(len(names[c].lines))*nameStyle.leading+2*boxPadY)
 	}
-	labels := make([]wrapped, len(steps))
-	for k, s := range steps {
+	labels := make([]wrapped, len(d.steps))
+	for k, s := range d.steps {
 		if s.note {
 			labels[k] = f.measure(s.element, noteWidth, noteStyle)
 		} else {
@@ -158,15 +188,15 @@ func (d *Diagram) drawSequence(f *Font, variant string) string {
 		}
 	}
 
-	x := make([]float64, len(cols))
+	x := make([]float64, cols)
 	right := 0.0
 	for c := range cols {
 		x[c] = margin + boxW[c]/2
 		if c > 0 {
 			x[c] = max(x[c], x[c-1]+boxW[c-1]/2+columnGap+boxW[c]/2)
 		}
-		for k, s := range steps {
-			from, to := column[s.from], column[s.to]
+		for k, s := range d.steps {
+			from, to := s.from, s.to
 			switch {
 			case s.note && from == c:
 				x[c] = max(x[c], margin+labels[k].width/2+notePadX)
@@ -180,8 +210,8 @@ func (d *Diagram) drawSequence(f *Font, variant string) string {
 	for c := range cols {
 		right = max(right, x[c]+boxW[c]/2)
 	}
-	for k, s := range steps {
-		c := column[s.from]
+	for k, s := range d.steps {
+		c := s.from
 		switch {
 		case s.note:
 			right = max(right, x[c]+labels[k].width/2+notePadX)
@@ -197,13 +227,13 @@ func (d *Diagram) drawSequence(f *Font, variant string) string {
 	bottom := top + boxH
 	y := bottom + 18
 	var body canvas
-	for k, s := range steps {
-		t := s.toneIn(variant)
+	for k, s := range d.steps {
+		t := s.tone
 		used[t] = true
 		l := labels[k]
 		lines := float64(len(l.lines))
 		body.printf(`<g class="%s">`, toneClass[t])
-		from := x[column[s.from]]
+		from := x[s.from]
 		switch {
 		case s.note:
 			h := lines*noteStyle.leading + 2*notePadY
@@ -228,7 +258,7 @@ func (d *Diagram) drawSequence(f *Font, variant string) string {
 			}
 			y = max(ya+loopHeight, y+lines*textStyle.leading) + stepGap
 		default:
-			to := x[column[s.to]]
+			to := x[s.to]
 			dir := 1.0
 			if to < from {
 				dir = -1
@@ -246,9 +276,8 @@ func (d *Diagram) drawSequence(f *Font, variant string) string {
 		body.b.WriteString(`</g>`)
 	}
 	end := y - stepGap + 8
-	for c, i := range cols {
-		e := d.participants[i]
-		t := e.toneIn(variant)
+	for c, e := range d.participants {
+		t := e.tone
 		used[t] = true
 		cv.printf(`<g class="%s"><line class="dg-life" x1="%s" y1="%s" x2="%s" y2="%s"/>`, toneClass[t], num(x[c]), num(bottom), num(x[c]), num(end))
 		cv.printf(`<rect class="dg-box" x="%s" y="%s" width="%s" height="%s" rx="6"/>`, num(x[c]-boxW[c]/2), num(top), num(boxW[c]), num(boxH))
@@ -260,7 +289,7 @@ func (d *Diagram) drawSequence(f *Font, variant string) string {
 		cv.b.WriteString(`</g>`)
 	}
 	cv.b.WriteString(body.b.String())
-	height := cv.legend(f, used, variant, d.options, end+6, width) + margin
+	height := cv.legend(f, used, end+6, width) + margin
 	return cv.svg(d.title, width, height)
 }
 

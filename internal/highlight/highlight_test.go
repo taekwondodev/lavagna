@@ -47,6 +47,8 @@ func TestLinesColoursTokensPerLine(t *testing.T) {
 			[]string{`<span class="hl-k">const</span> s = <span class="hl-s">` + "`a \\` b`" + `</span>; <span class="hl-k">let</span> x = <span class="hl-n">1</span>;`}},
 		{"numbers keep multibyte runes whole", "a.go", "x := 3é + 1.5",
 			[]string{`x := <span class="hl-n">3é</span> + <span class="hl-n">1.5</span>`}},
+		{"html comment and attribute string", "index.html", `<!-- note --><div class="box">hi</div>`,
+			[]string{`<span class="hl-c">&lt;!-- note --&gt;</span>&lt;<span class="hl-k">div</span> class=<span class="hl-s">&#34;box&#34;</span>&gt;hi&lt;/<span class="hl-k">div</span>&gt;`}},
 		{"unknown language is only escaped", "notes.txt", "if <x> // y\n",
 			[]string{"if &lt;x&gt; // y", ""}},
 	} {

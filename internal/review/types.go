@@ -82,6 +82,7 @@ type Compass struct {
 	CompassDocs   []CompassDoc  `json:"compassDocs,omitempty"`
 	Signals       []string      `json:"signals,omitempty"`
 	BlastRadius   []ModuleChurn `json:"blastRadius,omitempty"`
+	MapSVG        string        `json:"mapSvg,omitempty"`
 	CriticalFiles int           `json:"criticalFiles"`
 	TotalFiles    int           `json:"totalFiles"`
 	TotalAdds     int           `json:"totalAdds"`
@@ -118,7 +119,7 @@ type ACItem struct {
 
 type Finding struct {
 	ID       string `json:"id"`
-	Severity string `json:"severity"` // hard, spec, act_on, consider, smell, rule-proposal, info
+	Severity string `json:"severity"` // high, medium, low, info (or custom severity label)
 	Category string `json:"category,omitempty"`
 	Path     string `json:"path,omitempty"`
 	Line     int    `json:"line,omitempty"`

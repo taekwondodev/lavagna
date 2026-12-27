@@ -127,9 +127,6 @@ func (s *reviewServer) handleAsset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if name == page.Font {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-	}
 	w.Header().Set("Content-Type", page.ContentType(name))
 	w.Write(b)
 }

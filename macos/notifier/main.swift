@@ -13,7 +13,7 @@ let patience: TimeInterval = 5
 
 let chrome = "com.google.Chrome"
 
-let texts = ["ready": "Lavagna pronta", "first": "Lavagna pronta", "update": "Lavagna aggiornata"]
+let texts = ["ready": "Lavagna pronta", "first": "Lavagna pronta"]
 
 func isHex(_ c: Character) -> Bool {
     ("0"..."9").contains(c) || ("a"..."f").contains(c)

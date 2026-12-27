@@ -36,7 +36,7 @@ func announce(ctx context.Context, getenv func(string) string, errw io.Writer, p
 	}
 	notifyCtx, cancel := context.WithTimeout(ctx, notifyGrace)
 	defer cancel()
-	args := []string{"first", pageURL}
+	args := []string{"ready", pageURL}
 	if target != nil {
 		args = append(args, "--rex", target.Encode())
 	}

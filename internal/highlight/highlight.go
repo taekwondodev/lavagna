@@ -41,6 +41,7 @@ var (
 	shLex         = &lexicon{comments: []string{"#"}, quotes: `"'`, keywords: words("if then else elif fi case esac for while until do done in function return local export readonly set unset shift exit break continue source alias and or not end begin switch"), literals: words("true false"), singleNoEscape: true}
 	dockerfileLex = &lexicon{comments: []string{"#"}, quotes: `"'`, keywords: words("from run cmd label expose env add copy entrypoint volume user workdir arg onbuild stopsignal healthcheck shell"), caseFold: true}
 	yamlLex       = &lexicon{comments: []string{"#"}, quotes: `"'`, literals: words("true false null yes no on off"), yamlQuotes: true}
+	markupLex     = &lexicon{blocks: [][2]string{{"<!--", "-->"}}, quotes: `"`, keywords: words("doctype html head body div span main section article header footer nav button input form table thead tbody tr th td pre code script style link meta svg path rect circle text g"), caseFold: true}
 )
 
 var lexicons = map[string]*lexicon{
@@ -75,6 +76,10 @@ var lexicons = map[string]*lexicon{
 	"dockerfile": dockerfileLex,
 	".sql":       {comments: []string{"--"}, blocks: cBlock, quotes: `'"`, keywords: words(sqlKeys), literals: words("null true false"), caseFold: true},
 	".css":       {blocks: cBlock, quotes: `"'`, literals: words("important inherit initial unset none auto")},
+	".html":      markupLex,
+	".htm":       markupLex,
+	".xml":       markupLex,
+	".svg":       markupLex,
 	".json":      {quotes: `"`, literals: cLiteral},
 	".yaml":      yamlLex,
 	".yml":       yamlLex,
@@ -210,11 +215,6 @@ func Lines(file, text string) []string {
 	}
 	flush(len(text))
 	return append(out, b.String())
-}
-
-// HTML returns syntax-highlighted HTML with newline separators.
-func HTML(file, text string) string {
-	return strings.Join(Lines(file, text), "\n")
 }
 
 func (lx *lexicon) token(text string, i int) (string, int) {

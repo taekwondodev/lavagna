@@ -119,7 +119,7 @@ func isHR(line string) bool {
 
 // RenderMarkdown converts standard GFM/CommonMark into safe HTML with source-line
 // mapping (`data-line-start`, `data-line-end`), TOC entries, native SVG diagrams
-// for fenced flow/sequence/bars blocks, and optional interactive decision lists.
+// for fenced mermaid/flow/sequence blocks, and optional interactive decision lists.
 func RenderMarkdown(id, filePath, src string) DocView {
 	src = strings.ReplaceAll(src, "\r\n", "\n")
 	lines := strings.Split(src, "\n")
@@ -378,19 +378,26 @@ func renderFence(out *strings.Builder, info string, body []string, startLine, en
 	lang, rest, _ := strings.Cut(strings.TrimSpace(info), " ")
 	langLower := strings.ToLower(lang)
 
-	// Native SVG diagram support for ```flow, ```sequence, ```bars!
+	var diagErr string
 	if diagram.Kind(langLower) {
 		if f := loadDiagramFont(); f != nil {
 			dlines := make([]diagram.Line, 0, len(body))
 			for idx, text := range body {
 				dlines = append(dlines, diagram.Line{N: startLine + 1 + idx, Text: text})
 			}
-			d, errs := diagram.Parse(langLower, strings.TrimSpace(rest), startLine, dlines, nil)
+			d, errs := diagram.Parse(langLower, strings.TrimSpace(rest), startLine, dlines)
 			if len(errs) == 0 && d != nil {
-				svg := d.SVG(f, diagram.Now)
-				fmt.Fprintf(out, `<figure class="md-block diagram" data-line-start="%d" data-line-end="%d">%s</figure>`+"\n",
-					startLine, endLine, svg)
+				svg := d.SVG(f)
+				fmt.Fprintf(out, `<figure class="md-block diagram" data-line-start="%d" data-line-end="%d">`, startLine, endLine)
+				if title := d.Title(); title != "" {
+					fmt.Fprintf(out, `<figcaption class="diagram-caption">%s</figcaption>`, html.EscapeString(title))
+				}
+				out.WriteString(svg)
+				out.WriteString("</figure>\n")
 				return
+			}
+			if len(errs) > 0 {
+				diagErr = fmt.Sprintf("L%d: %s", errs[0].Line, errs[0].Msg)
 			}
 		}
 	}
@@ -398,6 +405,9 @@ func renderFence(out *strings.Builder, info string, body []string, startLine, en
 	code := strings.Join(body, "\n")
 	hlLines := highlight.Lines(highlight.LangToFile(lang), code)
 	fmt.Fprintf(out, `<div class="md-block md-code" data-line-start="%d" data-line-end="%d">`, startLine, endLine)
+	if diagErr != "" {
+		fmt.Fprintf(out, `<div class="diagram-error">Diagramma non renderizzato (%s)</div>`, html.EscapeString(diagErr))
+	}
 	if lang != "" {
 		fmt.Fprintf(out, `<div class="md-code-lang">%s</div>`, html.EscapeString(lang))
 	}

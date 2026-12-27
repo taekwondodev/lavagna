@@ -310,7 +310,7 @@ func (t *Target) create(ctx context.Context, blocks []block, label, page string)
 		return block{}, errors.New("terminal-browser not found; install it to open Lavagna inside Rex")
 	}
 	if !slices.ContainsFunc(blocks, func(b block) bool { return b.ID == t.anchor && b.Placement == "placed" }) {
-		return block{}, errors.New("the agent's Rex pane is gone; start a new round from the agent's current pane")
+		return block{}, errors.New("the agent's Rex pane is gone; start lavagna again from the agent's current pane")
 	}
 	var splitRes struct {
 		BlockIDs []string `json:"block_ids"`

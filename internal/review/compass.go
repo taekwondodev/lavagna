@@ -2,12 +2,15 @@ package review
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/taekwondodev/lavagna/internal/diagram"
 )
 
 var compassDocCandidates = []string{
@@ -161,7 +164,73 @@ func BuildCompass(repoRoot, goal string, files []DiffFile, docPaths []string) Co
 		c.Scope = "critical"
 	}
 	c.Signals = signals
+	c.MapSVG = buildCompassMapSVG(c, files)
 	return c
+}
+
+// buildCompassMapSVG synthesizes a deterministic SVG impact and critical-path map
+// directly from local diff modules at zero LLM token cost.
+func buildCompassMapSVG(c Compass, files []DiffFile) string {
+	if len(c.BlastRadius) < 2 && c.CriticalFiles == 0 {
+		return ""
+	}
+	f := loadDiagramFont()
+	if f == nil {
+		return ""
+	}
+	// Track whether every file in an area is newly added.
+	allNew := map[string]bool{}
+	seenArea := map[string]bool{}
+	for _, df := range files {
+		area := moduleArea(df.Path)
+		if !seenArea[area] {
+			seenArea[area] = true
+			allNew[area] = df.Status == "A"
+		} else if df.Status != "A" {
+			allNew[area] = false
+		}
+	}
+
+	spec := diagram.FlowSpec{
+		Title: "Mappa di impatto e Critical Path",
+		Nodes: []diagram.FlowNode{
+			{Label: fmt.Sprintf("Diff (%d file)", c.TotalFiles), Tone: diagram.Neutral},
+		},
+	}
+	var criticalMembers []int
+	for _, m := range c.BlastRadius {
+		tone := diagram.Neutral
+		switch {
+		case m.CriticalCount > 0:
+			tone = diagram.Problem
+		case allNew[m.Area]:
+			tone = diagram.Change
+		case m.Adds+m.Dels >= 150:
+			tone = diagram.Risk
+		}
+		nodeIdx := len(spec.Nodes)
+		spec.Nodes = append(spec.Nodes, diagram.FlowNode{
+			Label: fmt.Sprintf("%s (%d)", m.Area, m.Files),
+			Tone:  tone,
+		})
+		spec.Edges = append(spec.Edges, diagram.FlowEdge{
+			From:  0,
+			To:    nodeIdx,
+			Label: fmt.Sprintf("+%d/-%d", m.Adds, m.Dels),
+			Tone:  tone,
+		})
+		if m.CriticalCount > 0 {
+			criticalMembers = append(criticalMembers, nodeIdx)
+		}
+	}
+	if len(criticalMembers) > 0 {
+		spec.Groups = append(spec.Groups, diagram.FlowGroup{
+			Label:   "Critical Path",
+			Tone:    diagram.Problem,
+			Members: criticalMembers,
+		})
+	}
+	return diagram.BuildFlow(spec).SVG(f)
 }
 
 func loadProjectConfig(p string) (ProjectConfig, bool) {

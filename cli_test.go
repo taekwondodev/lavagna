@@ -206,7 +206,7 @@ exit 1
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	prefix := "first " + pageURL + " --rex "
+	prefix := "ready " + pageURL + " --rex "
 	payload, ok := strings.CutPrefix(notified, prefix)
 	if !ok || !json.Valid([]byte(payload)) || strings.Contains(payload, pageURL) {
 		t.Fatalf("notification missing opaque Rex destination: %q", notified)

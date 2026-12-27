@@ -799,12 +799,12 @@ const (
 	groupPadY           = 10.0
 )
 
-func (l *layered) fit(rowGap float64, titles []float64) geometry {
+func (l *layered) fit(rowGap float64, titles []float64, topDown bool) geometry {
 	if l.widen == nil {
 		l.widen = make([]float64, len(l.layers))
 	}
 	for try := 0; ; try++ {
-		geo, crowded := l.place(rowGap, titles)
+		geo, crowded := l.place(rowGap, titles, topDown)
 		if len(crowded) == 0 || try == widenTimes {
 			return geo
 		}
@@ -814,7 +814,7 @@ func (l *layered) fit(rowGap float64, titles []float64) geometry {
 	}
 }
 
-func (l *layered) place(rowGap float64, titles []float64) (geometry, []int) {
+func (l *layered) place(rowGap float64, titles []float64, topDown bool) (geometry, []int) {
 	g := l.g
 	colW := make([]float64, len(l.layers))
 	maxH := 0.0
@@ -826,6 +826,26 @@ func (l *layered) place(rowGap float64, titles []float64) (geometry, []int) {
 	for k, c := range l.chains {
 		for _, e := range l.origs[k] {
 			gap[l.layer[c[0]]] = max(gap[l.layer[c[0]]], g.labels[e].x+2*labelInset)
+		}
+	}
+	if topDown && g.groups > 0 {
+		minLayer := make([]int, g.groups)
+		for i := range minLayer {
+			minLayer[i] = math.MaxInt
+		}
+		for v, gr := range g.group {
+			if gr >= 0 {
+				minLayer[gr] = min(minLayer[gr], l.layer[v])
+			}
+		}
+		for gi, ml := range minLayer {
+			if ml > 0 && ml < len(l.layers) {
+				topPad := groupPadY
+				if titles != nil && gi < len(titles) {
+					topPad = max(topPad, titles[gi])
+				}
+				gap[ml-1] += topPad + groupPadY + 6
+			}
 		}
 	}
 	colX := make([]float64, len(l.layers))
@@ -860,7 +880,12 @@ func (l *layered) place(rowGap float64, titles []float64) (geometry, []int) {
 		if titles != nil {
 			title = titles[i]
 		}
-		geo.groups[i] = rect{r.x0 - groupPadX, r.y0 - title, r.x1 + groupPadX, r.y1 + groupPadY}
+		if topDown {
+			topPad := max(groupPadY, title)
+			geo.groups[i] = rect{r.x0 - topPad, r.y0 - groupPadX, r.x1 + groupPadY, r.y1 + groupPadX}
+		} else {
+			geo.groups[i] = rect{r.x0 - groupPadX, r.y0 - title, r.x1 + groupPadX, r.y1 + groupPadY}
+		}
 	}
 
 	port := l.ports(geo.nodes)
@@ -909,7 +934,11 @@ func (l *layered) place(rowGap float64, titles []float64) (geometry, []int) {
 	var titleRects []rect
 	for i, r := range geo.groups {
 		if titles != nil {
-			titleRects = append(titleRects, rect{r.x0, r.y0, r.x1, r.y0 + titles[i]})
+			if topDown {
+				titleRects = append(titleRects, rect{r.x0, r.y0, r.x0 + titles[i], r.y1})
+			} else {
+				titleRects = append(titleRects, rect{r.x0, r.y0, r.x1, r.y0 + titles[i]})
+			}
 		}
 	}
 	geo.labels = make([]rect, len(g.edges))

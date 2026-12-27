@@ -9,4 +9,4 @@ https://github.com/googlefonts/atkinson-hyperlegible-next/tree/7925f50f649b38132
 
 Original filename: AtkinsonHyperlegibleNext[wght].ttf
 Local filename: AtkinsonHyperlegibleNext.ttf
-No font modifications. Included locally so the prototype loads without a font CDN.
+No font modifications. Included locally so the workbench loads without a font CDN.

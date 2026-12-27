@@ -20,7 +20,7 @@ lavagna view ./prototype-dir           # Sandboxed HTML prototype + viewport pre
 
 The top **Compass** bar helps prevent session-to-session direction drift and accidental critical-path regressions:
 
-- **Zero-config:** detects the Git root, scans standard docs (`CONTEXT.md`, `ARCHITECTURE.md`, `docs/ARCHITECTURE.md`, `AGENTS.md`, `README.md`), computes module blast radius, and highlights changes touching dependencies, security/auth, persistence/schema, or public entrypoints/contracts.
+- **Zero-config:** detects the Git root, scans standard docs (`CONTEXT.md`, `ARCHITECTURE.md`, `docs/ARCHITECTURE.md`, `AGENTS.md`, `README.md`), computes module blast radius, highlights changes touching dependencies, security/auth, persistence/schema, or public entrypoints/contracts, and renders an automatic SVG **Impact & Critical-Path map** inside the Compass drawer at zero LLM token cost.
 - **Optional `.lavagna.json` at repo root:**
 
 ```json
@@ -39,7 +39,7 @@ The top **Compass** bar helps prevent session-to-session direction drift and acc
 `lavagna spec` renders standard CommonMark/GFM (headings with sticky TOC, tables, nested lists, task checkboxes, GitHub alerts, syntax-highlighted fenced code blocks) with source-line mapping on every block:
 
 - **Highlight any text** to open the floating comment bar, or hover any block and click `+`.
-- **Native SVG diagrams:** fenced blocks tagged `flow`, `sequence`, or `bars` (optional title after the language name, e.g. ```` ```flow Pipeline ````) render directly as crisp inline SVG measured with Atkinson Hyperlegible Next.
+- **Native Mermaid SVG diagrams:** standard fenced ```` ```mermaid ```` blocks (`flowchart LR`/`TD`, `graph LR`/`TD`, `sequenceDiagram`, plus `subgraph ... end`) render offline as crisp inline SVG measured with Atkinson Hyperlegible Next, with optional `!` (critical/problem), `?` (risk), and `+` (change) markers. Short ```` ```flow ```` and ```` ```sequence ```` blocks also work. Parse errors surface an inline diagnostic banner above the code fallback.
 - **Lightweight grilling decisions:** a heading followed by 2–6 `- [option-id] Label {recommended} — detail` items becomes an interactive choice card whose selection is returned under `"choices"`.
 
 ## Visual & UI canvas

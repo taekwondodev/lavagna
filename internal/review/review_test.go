@@ -81,6 +81,25 @@ func TestBuildCompassZeroConfigAndLavagnaJSON(t *testing.T) {
 	if len(c2.BlastRadius) != 3 {
 		t.Fatalf("expected 3 blast-radius areas, got %+v", c2.BlastRadius)
 	}
+	if got := strings.Count(c2.MapSVG, `<rect class="dg-box"`); got != 4 {
+		t.Fatalf("expected exactly 4 nodes (root + 3 areas, zero orphan nodes), got %d:\n%s", got, c2.MapSVG)
+	}
+	if !strings.Contains(c2.MapSVG, `<g class="dg-problem"><rect class="dg-group"`) || !strings.Contains(c2.MapSVG, `>Critical Path</text>`) {
+		t.Fatalf("expected crimson dg-problem Critical Path group without raw '!', got:\n%s", c2.MapSVG)
+	}
+
+	// Regression: area names containing arrows, HTML tags, or ::: must render safely without hijacking diagram syntax
+	tricky := []DiffFile{
+		{Path: "src/a->b/x.go", Status: "A", Adds: 10},
+		{Path: "src/<script>:::c/y.go", Status: "M", Adds: 5},
+	}
+	c3 := BuildCompass(dir, "", tricky, nil)
+	if got := strings.Count(c3.MapSVG, `<rect class="dg-box"`); got != 3 {
+		t.Fatalf("tricky area names corrupted node count (got %d, want 3):\n%s", got, c3.MapSVG)
+	}
+	if strings.Contains(c3.MapSVG, "<script>") {
+		t.Fatalf("unescaped script tag in Compass SVG:\n%s", c3.MapSVG)
+	}
 }
 
 func TestLoadFindingsMergesGenericAndCLIACs(t *testing.T) {
@@ -168,9 +187,14 @@ func TestRenderMarkdownGFMDiagramsDecisionsAndSecurity(t *testing.T) {
 		"func run() int { return 0 }",
 		"```",
 		"",
-		"```flow Review pipeline",
-		"CLI -> Server: serve",
-		"Server -> Browser: render",
+		"```mermaid Review pipeline",
+		"flowchart TD",
+		"  CLI[lavagna spec] -->|render| UI[Browser +]",
+		"```",
+		"",
+		"```mermaid",
+		"pie title Unsupported",
+		"  \"A\" : 1",
 		"```",
 		"",
 		"## Storage {id=\"storage\"}",
@@ -203,8 +227,14 @@ func TestRenderMarkdownGFMDiagramsDecisionsAndSecurity(t *testing.T) {
 	if !strings.Contains(doc.HTML, `<span class="hl-k">func</span>`) {
 		t.Fatalf("expected syntax-highlighted Go fenced code block")
 	}
+	if !strings.Contains(doc.HTML, `<figcaption class="diagram-caption">Review pipeline</figcaption>`) {
+		t.Fatalf("expected visible diagram caption:\n%s", doc.HTML)
+	}
 	if !strings.Contains(doc.HTML, `<svg `) {
-		t.Fatalf("expected native SVG diagram for ```flow block")
+		t.Fatalf("expected native SVG diagram for ```mermaid flowchart TD block")
+	}
+	if !strings.Contains(doc.HTML, `class="diagram-error"`) {
+		t.Fatalf("expected explicit diagnostic banner on unsupported mermaid fallback:\n%s", doc.HTML)
 	}
 	if len(doc.Decisions) != 1 || doc.Decisions[0].ID != "storage" || len(doc.Decisions[0].Options) != 2 {
 		t.Fatalf("expected 1 grilling decision with 2 options, got %+v", doc.Decisions)

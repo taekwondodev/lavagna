@@ -11,8 +11,7 @@ import (
 const (
 	margin      = 12.0
 	badgeRadius = 7.0
-
-	badgeSpace = 4 + 2*badgeRadius
+	badgeSpace  = 4 + 2*badgeRadius
 )
 
 type style struct{ size, weight, leading float64 }
@@ -21,8 +20,6 @@ var (
 	nameStyle   = style{12, 700, 15}
 	textStyle   = style{11, 400, 14}
 	noteStyle   = style{11, 650, 14}
-	barStyle    = style{12, 400, 15}
-	valueStyle  = style{12, 650, 15}
 	legendStyle = style{11, 400, 14}
 )
 
@@ -91,19 +88,11 @@ func (c *canvas) badge(x, y float64, n int) {
 		num(x), num(y), num(badgeRadius), num(x), num(y+3.5), n)
 }
 
-func (c *canvas) legend(f *Font, used [4]bool, variant string, options []Option, y, width float64) float64 {
+func (c *canvas) legend(f *Font, used [4]bool, y, width float64) float64 {
 	if !used[change] && !used[risk] && !used[problem] {
 		return y
 	}
-	labels := [4]string{"invariato", "cambiamento", "rischio", "problema"}
-	if variant == Now {
-		labels[neutral] = "attuale"
-	}
-	for _, o := range options {
-		if o.ID == variant {
-			labels[change] = "cambia con " + o.Key
-		}
-	}
+	labels := [4]string{"standard", "novità", "rischio", "critico"}
 	x := margin
 	y += legendStyle.leading
 	for _, t := range []tone{problem, risk, change, neutral} {

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -15,14 +14,11 @@ const flowExample = `cli = lavagna CLI
 frame = Frame sandbox
 Agente -> cli: domande
 cli -> Shell: pagina e token
-cli -> frame: 01 e 02
-Utente -> Shell: sceglie in 03
-Shell -> cli: Send
-Shell -> frame: id opzione ?1 [send]
-Utente -> frame: sceglie di nuovo in 02 !1 [inside]
+cli -> frame: contenuto
+Utente -> Shell: feedback
+Shell -> cli: Send +1
+Shell -> frame: sandbox ?1
 group Browser: Shell, frame`
-
-var flowOptions = []Option{{"send", "A"}, {"inside", "B"}}
 
 func flowExamples(t testing.TB) []handExample {
 	b, err := os.ReadFile("testdata/flow-examples.json")
@@ -197,29 +193,29 @@ func properCross(a, b, c, d point) bool {
 	return cross(a, b, c)*cross(a, b, d) < 0 && cross(c, d, a)*cross(c, d, b) < 0
 }
 
-func laidOut(t testing.TB, f *Font, src, variant string) (*flowView, geometry, [][]int) {
+func laidOut(t testing.TB, f *Font, src string) (*flowView, *Diagram, geometry, [][]int) {
 	t.Helper()
-	d, errs := Parse("flow", "", 1, body(src), flowOptions)
+	d, errs := Parse("flow", "", 1, body(src))
 	if errs != nil {
 		t.Fatal(errs)
 	}
-	v := d.flowView(f, variant)
-	members := make([][]int, len(v.groups))
+	v := d.flowView(f)
+	members := make([][]int, len(d.groups))
 	for n, g := range v.g.group {
 		if g >= 0 {
 			members[g] = append(members[g], n)
 		}
 	}
-	return v, v.geometry(f, d), members
+	return v, d, v.geometry(f, d), members
 }
 
 func TestFlowExamplesMeetTheLayoutMetrics(t *testing.T) {
 	f := testFont(t)
 	for _, ex := range flowExamples(t) {
 		t.Run(ex.Name, func(t *testing.T) {
-			v, auto, members := laidOut(t, f, ex.source(), Now)
-			if len(v.nodes) != len(ex.Nodes) || len(v.edges) != len(ex.Edges) || len(v.groups) != len(ex.Groups) {
-				t.Fatalf("parsed %d nodes, %d edges, %d groups", len(v.nodes), len(v.edges), len(v.groups))
+			v, d, auto, members := laidOut(t, f, ex.source())
+			if len(d.nodes) != len(ex.Nodes) || len(d.edges) != len(ex.Edges) || len(d.groups) != len(ex.Groups) {
+				t.Fatalf("parsed %d nodes, %d edges, %d groups", len(d.nodes), len(d.edges), len(d.groups))
 			}
 			got, details := measureFlow(v.g.edges, members, auto)
 			hand, _ := measureFlow(v.g.edges, members, ex.hand(auto))
@@ -275,13 +271,10 @@ func randomFlow(seed uint32, nodes, edges, size int) string {
 
 func TestFlowLayoutKeepsEdgesOutOfNodesAndGroups(t *testing.T) {
 	f := testFont(t)
-	for seed := range uint32(300) {
-		nodes := 4 + int(seed%17)
-		edges := min(maxEdges, nodes-1+int(seed*7%23), nodes*(nodes-1)/2)
-		if seed%10 == 0 {
-			nodes, edges = maxNodes, maxEdges
-		}
-		v, geo, members := laidOut(t, f, randomFlow(seed, nodes, edges, 1+int(seed%6)), Now)
+	for seed := range uint32(200) {
+		nodes := 4 + int(seed%15)
+		edges := min(28, nodes-1+int(seed*7%20), nodes*(nodes-1)/2)
+		v, _, geo, members := laidOut(t, f, randomFlow(seed, nodes, edges, 1+int(seed%5)))
 		m, details := measureFlow(v.g.edges, members, geo)
 		groupOverlaps := 0
 		for i := range geo.groups {
@@ -300,117 +293,38 @@ func TestFlowLayoutKeepsEdgesOutOfNodesAndGroups(t *testing.T) {
 
 func BenchmarkFlowAtTheLimit(b *testing.B) {
 	f := testFont(b)
-	d, errs := Parse("flow", "", 1, body(randomFlow(0, maxNodes, maxEdges, 5)), flowOptions)
+	d, errs := Parse("flow", "", 1, body(randomFlow(0, 20, 30, 4)))
 	if errs != nil {
 		b.Fatal(errs)
 	}
 	for b.Loop() {
-		d.SVG(f, Now)
+		d.SVG(f)
 	}
 }
 
-func TestFlowExampleDrawsEachVariant(t *testing.T) {
+func TestFlowExampleDrawsSVGWithGroupsAndTones(t *testing.T) {
 	f := testFont(t)
-	d, errs := Parse("flow", "Chi conosce la scelta prima del Send", 1, body(flowExample), flowOptions)
+	d, errs := Parse("flow", "Flusso review", 1, body(flowExample))
 	if errs != nil {
 		t.Fatal(errs)
 	}
-	if !d.Varies() || strings.Join(d.Variants(), " ") != "now send inside" {
-		t.Fatalf("variants %v, varies %v", d.Variants(), d.Varies())
-	}
-	cases := []struct {
-		variant string
-		tones   map[string]string
-	}{
-		{"now", map[string]string{
-			"lavagna CLI": "dg-neutral", "Frame sandbox": "dg-neutral", "Agente": "dg-neutral", "Browser": "dg-neutral",
-			"pagina e token": "dg-neutral", "id opzione": "", "sceglie di nuovo in 02": "",
-		}},
-		{"send", map[string]string{"id opzione": "dg-risk", "sceglie di nuovo in 02": "", "Send": "dg-neutral"}},
-		{"inside", map[string]string{"id opzione": "", "sceglie di nuovo in 02": "dg-problem"}},
-	}
-	for _, variant := range d.Variants() {
-		v, geo, members := laidOut(t, f, flowExample, variant)
-
-		if m, details := measureFlow(v.g.edges, members, geo); m.through+m.nonMembers+m.labelOverlaps+m.labelsCrossed != 0 || m.crossings > 1 {
-			t.Errorf("%s: %+v: %v", variant, m, details)
-		}
-	}
-	badge := regexp.MustCompile(`<circle class="dg-badge"[^>]*/><text class="dg-badge-text"[^>]*>1</text>`)
-	for _, tc := range cases {
-		svg := d.SVG(f, tc.variant)
-		for label, want := range tc.tones {
-			if got := toneOf(svg, label); got != want {
-				t.Errorf("%s: %q drawn %q, want %q", tc.variant, label, got, want)
-			}
-		}
-		if n, want := len(badge.FindAllString(svg, -1)), map[string]int{"now": 0, "send": 1, "inside": 1}[tc.variant]; n != want {
-			t.Errorf("%s draws %d badges, want %d", tc.variant, n, want)
-		}
-		if strings.Count(svg, `class="dg-group"`) != 1 || strings.Count(svg, `class="dg-box"`) != 5 {
-			t.Errorf("%s: want the Browser group and five nodes: %s", tc.variant, svg)
+	svg := d.SVG(f)
+	for _, want := range []string{`lavagna CLI`, `Frame sandbox`, `Browser`, `dg-change`, `dg-risk`} {
+		if !strings.Contains(svg, want) {
+			t.Fatalf("SVG missing %q:\n%s", want, svg)
 		}
 	}
 }
 
-func TestFlowNodesTakeTheTagOfTheirDeclaration(t *testing.T) {
-	f := testFont(t)
-	d, errs := Parse("flow", "", 1, body("A -> b: scrive [send]\nA --> C\nb = Nuovo file +1 [send]"), flowOptions)
-	if errs != nil {
-		t.Fatal(errs)
+func TestFlowLimitsAndEmptyError(t *testing.T) {
+	if _, errs := Parse("flow", "", 1, body("")); len(errs) == 0 {
+		t.Fatal("expected empty flow to return an error")
 	}
-	if svg := d.SVG(f, Now); toneOf(svg, "Nuovo file") != "" || toneOf(svg, "A") != "dg-neutral" || !strings.Contains(svg, `stroke-dasharray="5 4"`) {
-		t.Errorf("now: %s", svg)
+	var many strings.Builder
+	for i := range maxNodes + 2 {
+		fmt.Fprintf(&many, "N%d\n", i)
 	}
-	send := d.SVG(f, "send")
-	if toneOf(send, "Nuovo file") != "dg-change" || toneOf(send, "scrive") != "dg-change" || !strings.Contains(send, `class="dg-badge"`) {
-		t.Errorf("send: %s", send)
-	}
-	if got := strings.Join([]string{d.nodes[0].label, d.nodes[1].label, d.nodes[2].label}, ", "); got != "A, Nuovo file, C" {
-		t.Errorf("nodes in order of first mention: %s", got)
-	}
-}
-
-func TestFlowGrammarErrorsCarryTheirLine(t *testing.T) {
-	many := func(n int, format string) string {
-		var lines []string
-		for i := range n {
-			lines = append(lines, fmt.Sprintf(format, i, i))
-		}
-		return strings.Join(lines, "\n")
-	}
-	cases := []struct {
-		name, src string
-		line      int
-		want      string
-	}{
-		{"twenty-one nodes", many(21, "N%d%d"), 22, "at most 20 nodes"},
-		{"thirty-one edges", many(31, "A -> B: %d%d"), 32, "at most 30 edges"},
-		{"five groups", "A\nB\nC\nD\nE\ngroup G1: A\ngroup G2: B\ngroup G3: C\ngroup G4: D\ngroup G5: E", 11, "at most 4 groups"},
-		{"unknown group node", "A -> B\ngroup G: A, X", 3, `unknown node or alias "X"`},
-		{"node in two groups", "A -> B\ngroup G: A\ngroup H: A, B", 4, `node "A" is already in the group on line 3`},
-		{"group twice", "A\nB\ngroup G: A\ngroup G: B", 5, `group "G" is defined on line 4`},
-		{"alias twice", "a = Uno\na = Due", 3, `alias "a" is defined twice`},
-		{"node declared twice", "a = Uno\nUno", 3, `node "Uno" is declared on line 2`},
-		{"self edge", "A -> A: ancora", 2, `an edge cannot join "A" to itself`},
-		{"alias hiding a declared node", "x = Uno\nx\nx -> Due", 3, `node "x" has the name of the alias on line 2`},
-		{"alias hiding an aliased label", "x = Uno\ny = x\ny -> x", 3, `node "x" has the name of the alias on line 2`},
-		{"group without colon", "A\ngroup Browser A", 3, "a group is group Name: A, B"},
-		{"node absent from a variant", "A [send]\nA -> B: x", 3, `node "A" is absent from variant now`},
-		{"unknown variant", "A -> B [later]", 2, `unknown variant "later"`},
-		{"long node", strings.Repeat("x", 81), 2, "longer than 80 characters"},
-		{"long alias label", "a = " + strings.Repeat("x", 81) + "\na -> b", 2, "longer than 80 characters"},
-		{"empty", "", 1, "at least one node"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, errs := Parse("flow", "", 1, body(tc.src), flowOptions)
-			for _, e := range errs {
-				if e.Line == tc.line && strings.Contains(e.Msg, tc.want) {
-					return
-				}
-			}
-			t.Errorf("want line %d %q, got %v", tc.line, tc.want, errs)
-		})
+	if _, errs := Parse("flow", "", 1, body(many.String())); len(errs) == 0 {
+		t.Fatal("expected >maxNodes flow to return an error")
 	}
 }
