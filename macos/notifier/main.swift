@@ -13,7 +13,7 @@ let patience: TimeInterval = 5
 
 let chrome = "com.google.Chrome"
 
-let texts = ["first": "Primo round pronto", "update": "Round aggiornato"]
+let texts = ["ready": "Lavagna pronta", "first": "Lavagna pronta", "update": "Lavagna aggiornata"]
 
 func isHex(_ c: Character) -> Bool {
     ("0"..."9").contains(c) || ("a"..."f").contains(c)
@@ -214,7 +214,7 @@ final class Notifier: NSObject, NSApplicationDelegate, UNUserNotificationCenterD
                             NSApp.activate(ignoringOtherApps: true)
                             let alert = NSAlert()
                             alert.messageText = "Impossibile aprire Lavagna in Rex"
-                            alert.informativeText = "Verifica che Rex e la sessione siano aperti e che terminal-browser sia installato. Abilita Remote Control in Rex Settings → Rex Server. Se la sessione è cambiata, riprendi il round per aggiornare la destinazione della notifica."
+                            alert.informativeText = "Verifica che Rex e la sessione siano aperti e che terminal-browser sia installato. Abilita Remote Control in Rex Settings → Rex Server. Se la sessione è cambiata, rilancia lavagna dal terminale attivo."
                             alert.addButton(withTitle: "OK")
                             alert.runModal()
                         }

@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
 
-// LoadFindings reads an optional structured findings / review_gate JSON file
+// LoadFindings reads an optional structured findings JSON file
 // and merges any CLI-supplied acceptance criteria.
 func LoadFindings(filePath string, cliACs []string) ([]ACItem, []Finding, string, error) {
 	var (
@@ -18,7 +19,12 @@ func LoadFindings(filePath string, cliACs []string) ([]ACItem, []Finding, string
 	)
 
 	if filePath != "" {
-		b, err := os.ReadFile(filePath)
+		f, err := os.Open(filePath)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("findings file: %w", err)
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, MaxFindingsByte+1))
 		if err != nil {
 			return nil, nil, "", fmt.Errorf("findings file: %w", err)
 		}

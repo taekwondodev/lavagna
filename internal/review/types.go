@@ -162,16 +162,15 @@ type DiffLine struct {
 	Text    string `json:"text,omitempty"`
 }
 
-// DocView represents one Markdown spec/ADR/doc (populated in Slice 2).
+// DocView represents one rendered Markdown spec, ADR, or document.
 type DocView struct {
-	ID        string       `json:"id"`
-	Path      string       `json:"path"`
-	Title     string       `json:"title"`
-	HTML      string       `json:"html"`
-	TOC       []TOCEntry   `json:"toc,omitempty"`
-	Decisions []DocChoice  `json:"decisions,omitempty"`
-	Lines     int          `json:"lines"`
-	Critical  bool         `json:"critical,omitempty"`
+	ID        string      `json:"id"`
+	Path      string      `json:"path"`
+	Title     string      `json:"title"`
+	HTML      string      `json:"html"`
+	TOC       []TOCEntry  `json:"toc,omitempty"`
+	Decisions []DocChoice `json:"decisions,omitempty"`
+	Lines     int         `json:"lines"`
 }
 
 type TOCEntry struct {
@@ -195,7 +194,7 @@ type DocChoiceOption struct {
 	Recommended bool   `json:"recommended,omitempty"`
 }
 
-// VisualItem represents one image, SVG, or HTML bundle (populated in Slice 3).
+// VisualItem represents one image, SVG, or sandboxed HTML bundle.
 type VisualItem struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`

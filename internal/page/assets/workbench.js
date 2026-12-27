@@ -19,6 +19,12 @@
     fileFacet: "all", // all | critical | commented | findings
     activeFileIdx: 0,
     activeDocIdx: 0,
+    activeVisualIdx: 0,
+    visualMode: "single", // single | side-by-side | slider | toggle
+    visualBg: "checker", // checker | light | dark
+    visualViewport: "auto", // auto | 390 | 768 | 1280
+    htmlPinMode: false,
+    sliderPos: 50,
     collapsedFiles: new Set(),
     verdict: "approve",
     verdictTouched: false,
@@ -27,12 +33,13 @@
     diffComments: [], // {id, path, side, startLine, endLine, tag, comment}
     docComments: [], // {id, file, startLine, endLine, quote, tag, comment}
     choices: {},
-    visualPins: [],
+    visualPins: [], // {id, target, x, y, tag, comment, crop}
     pick: "",
     findingDecisions: {}, // id -> {decision, note}
     acStatus: {}, // id -> pass|fail|na
     composer: null, // {path, side, startLine, endLine, tag, text}
     docComposer: null, // {file, startLine, endLine, quote, tag, text}
+    pinComposer: null, // {target, visualID, x, y, tag, text, imgEl}
     selPopover: null,
     submitting: false,
     done: false,
@@ -106,6 +113,9 @@
       // Select initial tab
       const tabs = availableTabs();
       state.activeTab = tabs[0]?.id || "diff";
+      if ((state.payload.visuals || []).length >= 2) {
+        state.visualMode = "side-by-side";
+      }
       if (window.innerWidth <= 820) state.sidebarOpen = false;
 
       renderChrome();
@@ -383,7 +393,474 @@
       renderDocsView(ws);
       return;
     }
+    if (state.activeTab === "visuals" && state.payload.visuals && state.payload.visuals.length) {
+      renderVisualsView(ws);
+      return;
+    }
     ws.appendChild(el("div", { class: "empty-state", text: "Nessun contenuto da visualizzare." }));
+  }
+
+  function renderVisualsView(ws) {
+    const visuals = state.payload.visuals || [];
+    const layout = el("div", { class: "vis-layout" });
+
+    // Sidebar: variants + spatial pins list
+    const sidebar = el("aside", { class: "vis-sidebar" + (state.sidebarOpen ? "" : " collapsed") });
+    const vList = el("div", { class: "doc-switcher" });
+    visuals.forEach((v, idx) => {
+      const pins = state.visualPins.filter((p) => p.target === v.path).length;
+      const isPicked = state.pick === v.path;
+      vList.appendChild(el("button", {
+        type: "button",
+        class: "file-item" + (idx === state.activeVisualIdx ? " active" : ""),
+        onclick: () => {
+          state.activeVisualIdx = idx;
+          if (state.visualMode === "side-by-side") state.visualMode = "single";
+          renderWorkspace();
+        },
+      }, [
+        el("span", { class: "st-badge " + (v.kind === "html" ? "st-A" : "st-M"), text: v.kind === "html" ? "UI" : "IMG" }),
+        el("div", { class: "file-path-col" }, [
+          el("div", { class: "file-base", text: v.name }),
+          el("div", { class: "file-dir", text: isPicked ? "★ Scelta preferita" : v.path }),
+        ]),
+        pins > 0 ? el("span", { class: "cnt-tag", text: String(pins) }) : null,
+      ]));
+    });
+    sidebar.appendChild(el("div", {}, [
+      el("div", { class: "doc-section-title", text: `Artefatti (${visuals.length})` }),
+      vList,
+    ]));
+
+    const pinList = el("div", { class: "doc-ann-list" });
+    if (state.visualPins.length === 0) {
+      pinList.appendChild(el("div", { style: "font-size:12px; color:var(--muted); padding:2px 6px;", text: "Clicca sull’immagine per posizionare un pin con commento e crop automatico." }));
+    } else {
+      state.visualPins.forEach((pin, idx) => {
+        const tagObj = TAGS.find((t) => t.id === pin.tag) || TAGS[0];
+        pinList.appendChild(el("div", { class: "doc-ann-item" }, [
+          el("div", { style: "display:flex; justify-content:space-between; align-items:center; gap:6px; font-weight:700;" }, [
+            el("span", { text: `#${idx + 1} · ${tagObj.label}` }),
+            el("button", {
+              type: "button",
+              class: "comment-del",
+              text: "✕",
+              onclick: () => {
+                state.visualPins = state.visualPins.filter((x) => x.id !== pin.id);
+                renderWorkspace();
+                updateFooter();
+              },
+            }),
+          ]),
+          el("div", { class: "doc-ann-quote", text: `${pin.target} (${Math.round(pin.x * 100)}%, ${Math.round(pin.y * 100)}%)` }),
+          el("div", { text: pin.comment }),
+        ]));
+      });
+    }
+    sidebar.appendChild(el("div", {}, [
+      el("div", { class: "doc-section-title", text: `Pin spaziali (${state.visualPins.length})` }),
+      pinList,
+    ]));
+    layout.appendChild(sidebar);
+
+    // Main visual canvas
+    const main = el("div", { class: "vis-main" });
+    const hasImagesForSlider = visuals.length >= 2 && visuals[0].kind !== "html" && visuals[1].kind !== "html";
+    const hasHTML = visuals.some((v) => v.kind === "html");
+
+    const modeButtons = [];
+    if (visuals.length >= 2) {
+      modeButtons.push(
+        visModeBtn("side-by-side", "Fianco a fianco"),
+        visModeBtn("single", "Singola"),
+        hasImagesForSlider && visModeBtn("slider", "Slider"),
+        visModeBtn("toggle", "Alterna")
+      );
+    }
+
+    const toolbar = el("div", { class: "diff-toolbar" }, [
+      el("div", { class: "toolbar-left" }, [
+        el("button", {
+          type: "button",
+          class: "ghost-btn compact",
+          text: state.sidebarOpen ? "Nascondi lista (f)" : "Mostra lista (f)",
+          onclick: () => { state.sidebarOpen = !state.sidebarOpen; renderWorkspace(); },
+        }),
+        modeButtons.length > 0 && el("div", { class: "seg-toggle" }, modeButtons),
+        hasHTML && el("div", { class: "seg-toggle" }, [
+          vpBtn("auto", "Auto"),
+          vpBtn("390", "390px"),
+          vpBtn("768", "768px"),
+          vpBtn("1280", "1280px"),
+        ]),
+        hasHTML && el("button", {
+          type: "button",
+          class: "filter-pill" + (state.htmlPinMode ? " on" : ""),
+          text: state.htmlPinMode ? "Modalità Pin: ATTIVA" : "Posiziona pin su HTML",
+          onclick: () => { state.htmlPinMode = !state.htmlPinMode; renderWorkspace(); },
+        }),
+      ]),
+      el("div", { class: "toolbar-right" }, [
+        el("div", { class: "seg-toggle" }, [
+          bgBtn("checker", "Scacchiera"),
+          bgBtn("light", "Chiaro"),
+          bgBtn("dark", "Scuro"),
+        ]),
+      ]),
+    ]);
+    main.appendChild(toolbar);
+
+    const stage = el("div", { class: `vis-stage-scroll bg-${state.visualBg}` });
+    if (state.visualMode === "slider" && hasImagesForSlider) {
+      stage.appendChild(renderSliderCard(visuals[0], visuals[1]));
+    } else if (state.visualMode === "toggle" && visuals.length >= 2) {
+      const cur = visuals[state.activeVisualIdx % visuals.length];
+      const grid = el("div", { class: "vis-grid single" });
+      grid.appendChild(renderVisualCard(cur, true));
+      stage.appendChild(grid);
+    } else if (state.visualMode === "side-by-side" && visuals.length >= 2) {
+      const grid = el("div", { class: "vis-grid" });
+      visuals.forEach((v) => grid.appendChild(renderVisualCard(v, false)));
+      stage.appendChild(grid);
+    } else {
+      const grid = el("div", { class: "vis-grid single" });
+      grid.appendChild(renderVisualCard(visuals[state.activeVisualIdx] || visuals[0], false));
+      stage.appendChild(grid);
+    }
+
+    main.appendChild(stage);
+    layout.appendChild(main);
+    ws.appendChild(layout);
+
+    const ta = stage.querySelector(".composer-box textarea");
+    if (ta) ta.focus();
+  }
+
+  function visModeBtn(id, label) {
+    return el("button", {
+      type: "button",
+      class: state.visualMode === id ? "on" : "",
+      text: label,
+      onclick: () => { state.visualMode = id; renderWorkspace(); },
+    });
+  }
+
+  function bgBtn(id, label) {
+    return el("button", {
+      type: "button",
+      class: state.visualBg === id ? "on" : "",
+      text: label,
+      onclick: () => { state.visualBg = id; renderWorkspace(); },
+    });
+  }
+
+  function vpBtn(id, label) {
+    return el("button", {
+      type: "button",
+      class: state.visualViewport === id ? "on" : "",
+      text: label,
+      onclick: () => { state.visualViewport = id; renderWorkspace(); },
+    });
+  }
+
+  function renderSliderCard(a, b) {
+    const card = el("article", { class: "vis-card", style: "max-width:1100px; margin:0 auto;" });
+    card.appendChild(el("div", { class: "vis-card-head" }, [
+      el("span", { class: "vis-card-name", text: `${a.name}  ⟷  ${b.name}` }),
+      el("span", { style: "color:var(--muted);", text: `${state.sliderPos}%` }),
+    ]));
+    const surface = el("div", { class: "vis-surface", style: "flex-direction:column; align-items:center;" });
+    const wrap = el("div", { class: "slider-wrap" });
+    const imgB = el("img", { src: b.url, alt: b.name });
+    const overlay = el("div", { class: "slider-overlay" });
+    overlay.style.clipPath = `inset(0 ${100 - state.sliderPos}% 0 0)`;
+    overlay.appendChild(el("img", { src: a.url, alt: a.name }));
+    const handle = el("div", { class: "slider-handle" });
+    handle.style.left = state.sliderPos + "%";
+    wrap.append(imgB, overlay, handle);
+
+    const slider = el("input", {
+      type: "range",
+      class: "slider-range",
+      min: "0",
+      max: "100",
+      value: String(state.sliderPos),
+      oninput: (e) => {
+        state.sliderPos = Number(e.target.value);
+        overlay.style.clipPath = `inset(0 ${100 - state.sliderPos}% 0 0)`;
+        handle.style.left = state.sliderPos + "%";
+      },
+    });
+    surface.append(wrap, slider);
+    card.appendChild(surface);
+    return card;
+  }
+
+  function renderVisualCard(v, showToggleBtn) {
+    const visuals = state.payload.visuals || [];
+    const picked = state.pick === v.path;
+    const card = el("article", { class: "vis-card" + (picked ? " picked" : ""), dataset: { visual: v.path } });
+
+    const headRight = el("div", { style: "display:flex; align-items:center; gap:6px;" });
+    if (showToggleBtn && visuals.length >= 2) {
+      headRight.appendChild(el("button", {
+        type: "button",
+        class: "ghost-btn compact",
+        text: "Prossima variante (Spazio)",
+        onclick: () => {
+          state.activeVisualIdx = (state.activeVisualIdx + 1) % visuals.length;
+          renderWorkspace();
+        },
+      }));
+    }
+    if (visuals.length >= 2) {
+      headRight.appendChild(el("button", {
+        type: "button",
+        class: "filter-pill" + (picked ? " on" : ""),
+        text: picked ? "★ Preferita" : "Scegli variante",
+        onclick: () => {
+          state.pick = picked ? "" : v.path;
+          renderWorkspace();
+          updateFooter();
+        },
+      }));
+    }
+
+    card.appendChild(el("div", { class: "vis-card-head" }, [
+      el("span", { class: "vis-card-name", text: v.name, title: v.path }),
+      headRight,
+    ]));
+
+    const surface = el("div", { class: "vis-surface" });
+    const pinsForCard = state.visualPins
+      .map((p, globalIdx) => ({ ...p, num: globalIdx + 1 }))
+      .filter((p) => p.target === v.path);
+
+    if (v.kind === "html") {
+      const frameWrap = el("div", { class: "vis-frame-wrap" });
+      if (state.visualViewport !== "auto") {
+        frameWrap.style.width = state.visualViewport + "px";
+      }
+      const iframe = el("iframe", {
+        class: "vis-frame",
+        src: v.frameUrl,
+        sandbox: "allow-scripts",
+        title: v.name,
+      });
+      frameWrap.appendChild(iframe);
+      if (state.htmlPinMode) {
+        const shield = el("div", {
+          class: "vis-pin-shield",
+          title: "Clicca per aggiungere un pin spaziale",
+          onclick: (ev) => {
+            const rect = shield.getBoundingClientRect();
+            const x = round3((ev.clientX - rect.left) / Math.max(1, rect.width));
+            const y = round3((ev.clientY - rect.top) / Math.max(1, rect.height));
+            state.pinComposer = { target: v.path, visualID: v.id, x, y, tag: "fix", text: "", imgEl: null };
+            renderWorkspace();
+          },
+        });
+        frameWrap.appendChild(shield);
+      }
+      appendPinDots(frameWrap, pinsForCard, v.path);
+      surface.appendChild(frameWrap);
+    } else {
+      const host = el("div", { class: "vis-pin-host" });
+      const img = el("img", {
+        src: v.url,
+        alt: v.name,
+        draggable: "false",
+        onclick: (ev) => {
+          const rect = img.getBoundingClientRect();
+          const x = round3((ev.clientX - rect.left) / Math.max(1, rect.width));
+          const y = round3((ev.clientY - rect.top) / Math.max(1, rect.height));
+          state.pinComposer = { target: v.path, visualID: v.id, x, y, tag: "fix", text: "", imgSrc: v.url };
+          renderWorkspace();
+        },
+      });
+      host.appendChild(img);
+      appendPinDots(host, pinsForCard, v.path);
+      surface.appendChild(host);
+    }
+
+    card.appendChild(surface);
+
+    // Inline pin composer anchored to this visual card
+    if (state.pinComposer && state.pinComposer.target === v.path) {
+      const pc = state.pinComposer;
+      const slot = el("div", { class: "vis-composer-slot" });
+      const box = el("div", { class: "composer-box" });
+      box.appendChild(el("div", { class: "composer-head" }, [
+        el("strong", { text: `Pin su ${v.name} (${Math.round(pc.x * 100)}%, ${Math.round(pc.y * 100)}%)` }),
+        v.kind !== "html" ? el("span", { text: "Crop PNG generato automaticamente" }) : null,
+      ]));
+
+      const tagRow = el("div", { class: "tag-row" });
+      TAGS.forEach((t) => {
+        tagRow.appendChild(el("button", {
+          type: "button",
+          class: "tag-chip" + (pc.tag === t.id ? " on" : ""),
+          dataset: { tag: t.id },
+          text: t.label,
+          onclick: () => { pc.tag = t.id; renderWorkspace(); },
+        }));
+      });
+      box.appendChild(tagRow);
+
+      const ta = el("textarea", {
+        placeholder: "Cosa vuoi modificare in questo punto?",
+        oninput: (ev) => { pc.text = ev.target.value; },
+        onkeydown: (ev) => {
+          if (ev.key === "Escape") {
+            ev.stopPropagation();
+            state.pinComposer = null;
+            renderWorkspace();
+          } else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            savePinComposer();
+          }
+        },
+      });
+      ta.value = pc.text || "";
+      box.appendChild(ta);
+
+      box.appendChild(el("div", { class: "composer-actions" }, [
+        el("span", { class: "composer-tip", text: "⌘/⌃+Enter per salvare · Esc per annullare" }),
+        el("div", { style: "display:flex; gap:6px;" }, [
+          el("button", {
+            type: "button",
+            class: "ghost-btn compact",
+            text: "Annulla",
+            onclick: () => { state.pinComposer = null; renderWorkspace(); },
+          }),
+          el("button", {
+            type: "button",
+            class: "primary-btn",
+            style: "padding:5px 12px; font-size:12.5px;",
+            text: "Salva pin",
+            onclick: savePinComposer,
+          }),
+        ]),
+      ]));
+
+      slot.appendChild(box);
+      card.appendChild(slot);
+    }
+
+    return card;
+  }
+
+  function appendPinDots(container, pins, targetPath) {
+    pins.forEach((p) => {
+      const dot = el("button", {
+        type: "button",
+        class: "pin-dot",
+        dataset: { tag: p.tag },
+        text: String(p.num),
+        title: `#${p.num}: ${p.comment}`,
+        onclick: (ev) => {
+          ev.stopPropagation();
+          showToast(`Pin #${p.num}: ${p.comment}`);
+        },
+      });
+      dot.style.left = (p.x * 100) + "%";
+      dot.style.top = (p.y * 100) + "%";
+      container.appendChild(dot);
+    });
+
+    if (state.pinComposer && state.pinComposer.target === targetPath) {
+      const draft = el("div", { class: "pin-dot draft", text: "+" });
+      draft.style.left = (state.pinComposer.x * 100) + "%";
+      draft.style.top = (state.pinComposer.y * 100) + "%";
+      container.appendChild(draft);
+    }
+  }
+
+  function round3(n) {
+    return Math.round(Math.max(0, Math.min(1, n)) * 1000) / 1000;
+  }
+
+  async function capturePinCrop(imgSrc, x, y) {
+    if (!imgSrc) return "";
+    try {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = imgSrc;
+      });
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (!w || !h) return "";
+
+      const size = Math.min(260, Math.max(96, Math.round(Math.min(w, h) * 0.45)));
+      const cx = Math.round(x * w);
+      const cy = Math.round(y * h);
+      const sx = Math.max(0, Math.min(w - size, cx - Math.floor(size / 2)));
+      const sy = Math.max(0, Math.min(h - size, cy - Math.floor(size / 2)));
+      const sw = Math.min(size, w - sx);
+      const sh = Math.min(size, h - sy);
+
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, sw);
+      canvas.height = Math.max(1, sh);
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+
+      // Draw crisp pin crosshair at the exact target coordinate inside the crop
+      const px = cx - sx;
+      const py = cy - sy;
+      ctx.strokeStyle = "#be123c";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(px, py, 10, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!blob) return "";
+      const resp = await fetch("crop", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "image/png",
+          "Lavagna-Token": state.token,
+        },
+        body: blob,
+      });
+      if (!resp.ok) return "";
+      const data = await resp.json();
+      return data.id || "";
+    } catch {
+      return "";
+    }
+  }
+
+  async function savePinComposer() {
+    const pc = state.pinComposer;
+    if (!pc) return;
+    const text = (pc.text || "").trim();
+    if (!text) {
+      showToast("Scrivi un commento prima di salvare il pin");
+      return;
+    }
+    const cropID = await capturePinCrop(pc.imgSrc, pc.x, pc.y);
+    state.visualPins.push({
+      id: state.nextID++,
+      target: pc.target,
+      x: pc.x,
+      y: pc.y,
+      tag: pc.tag || "fix",
+      comment: text,
+      crop: cropID,
+    });
+    if (pc.tag === "drift" && state.direction === "on-track") setDirection("drift");
+    if (pc.tag === "critical-path" && state.direction === "on-track") setDirection("critical-path");
+    autoSuggestChanges();
+    state.pinComposer = null;
+    renderWorkspace();
+    updateFooter();
   }
 
   function renderDocsView(ws) {
@@ -784,6 +1261,7 @@
   }
 
   function renderDiffView(ws) {
+    ws.innerHTML = "";
     const layout = el("div", { class: "diff-layout" });
 
     // Sidebar
@@ -824,7 +1302,7 @@
           text: state.sidebarOpen ? "Nascondi file (f)" : "Mostra file (f)",
           onclick: () => {
             state.sidebarOpen = !state.sidebarOpen;
-            renderDiffView(ws);
+            renderWorkspace();
           },
         }),
         el("div", { class: "seg-toggle" }, [
@@ -832,13 +1310,13 @@
             type: "button",
             class: state.diffMode === "unified" ? "on" : "",
             text: "Unified",
-            onclick: () => { state.diffMode = "unified"; renderDiffView(ws); },
+            onclick: () => { state.diffMode = "unified"; renderWorkspace(); },
           }),
           el("button", {
             type: "button",
             class: state.diffMode === "split" ? "on" : "",
             text: "Side-by-side",
-            onclick: () => { state.diffMode = "split"; renderDiffView(ws); },
+            onclick: () => { state.diffMode = "split"; renderWorkspace(); },
           }),
         ]),
       ]),
@@ -1061,9 +1539,11 @@
         const selected = isLineSelected(file.path, side, anchorLine);
 
         const tr = el("tr", { class: `dline ${line.kind}` + (selected ? " selected" : "") });
+        const oldClickSide = line.kind === "del" ? "old" : "new";
+        const oldClickLine = line.kind === "del" ? line.oldLine : line.newLine;
         const oldTd = el("td", {
           class: "ln" + (line.oldLine ? " clickable" : ""),
-          onclick: (e) => line.oldLine && onLineClick(e, file.path, "old", line.oldLine),
+          onclick: (e) => oldClickLine && onLineClick(e, file.path, oldClickSide, oldClickLine),
         }, [
           line.oldLine ? el("span", { class: "add-plus", text: "+" }) : null,
           line.oldLine ? String(line.oldLine) : "",
@@ -1110,18 +1590,22 @@
 
       const pairs = pairHunkLines(hunk.lines);
       pairs.forEach(([left, right]) => {
-        const leftSel = left && isLineSelected(file.path, "old", left.oldLine);
+        const leftSel = left && (left.kind === "del"
+          ? isLineSelected(file.path, "old", left.oldLine)
+          : isLineSelected(file.path, "new", left.newLine));
         const rightSel = right && isLineSelected(file.path, "new", right.newLine);
         const tr = el("tr", { class: "dline" });
 
-        // Left side (old)
+        // Left side (old for deletions; context routes cleanly to new line)
         if (left) {
           const lcls = left.kind === "del" ? "del" : "ctx";
+          const lSide = left.kind === "del" ? "old" : "new";
+          const lNum = left.kind === "del" ? left.oldLine : left.newLine;
           tr.append(
             el("td", {
               class: `ln clickable ${lcls}` + (leftSel ? " selected" : ""),
               style: left.kind === "del" ? "background:var(--del-gutter);color:var(--del-ink);" : "",
-              onclick: (e) => onLineClick(e, file.path, "old", left.oldLine),
+              onclick: (e) => onLineClick(e, file.path, lSide, lNum),
             }, [el("span", { class: "add-plus", text: "+" }), String(left.oldLine)]),
             el("td", {
               class: "code-cell",
@@ -1347,7 +1831,7 @@
     const parts = [];
     const totalComments = state.diffComments.length + state.docComments.length + state.visualPins.length;
     if (totalComments > 0) parts.push(`${totalComments} annotaz.`);
-    const choiceCount = Object.keys(state.choices).length;
+    const choiceCount = Object.keys(state.choices).length + (state.pick ? 1 : 0);
     if (choiceCount > 0) parts.push(`${choiceCount} scelte`);
     const fCount = Object.keys(state.findingDecisions).length;
     if (fCount > 0) parts.push(`${fCount} finding`);
@@ -1401,32 +1885,40 @@
     const btn = $("send-btn");
     btn.disabled = true;
 
-    const payload = {
-      verdict: state.verdict,
-      direction: state.direction,
-      note: $("overall-note").value.trim(),
-      diff: state.diffComments.map((c) => ({
-        path: c.path,
-        side: c.side,
-        lines: c.startLine === c.endLine ? String(c.startLine) : `${c.startLine}-${c.endLine}`,
-        tag: c.tag,
-        comment: c.comment,
-      })),
-      doc: state.docComments.map((c) => ({
-        file: c.file,
-        lines: c.startLine === c.endLine ? String(c.startLine) : `${c.startLine}-${c.endLine}`,
-        quote: c.quote,
-        tag: c.tag,
-        comment: c.comment,
-      })),
-      choices: state.choices,
-      visual: state.visualPins,
-      pick: state.pick,
-      findings: state.findingDecisions,
-      acs: state.acStatus,
-    };
-
     try {
+      const noteEl = $("overall-note");
+      const payload = {
+        verdict: state.verdict,
+        direction: state.direction,
+        note: noteEl && typeof noteEl.value === "string" ? noteEl.value.trim() : "",
+        diff: state.diffComments.map((c) => ({
+          path: c.path,
+          side: c.side,
+          lines: c.startLine === c.endLine ? String(c.startLine) : `${c.startLine}-${c.endLine}`,
+          tag: c.tag,
+          comment: c.comment,
+        })),
+        doc: state.docComments.map((c) => ({
+          file: c.file,
+          lines: c.startLine === c.endLine ? String(c.startLine) : `${c.startLine}-${c.endLine}`,
+          quote: c.quote,
+          tag: c.tag,
+          comment: c.comment,
+        })),
+        choices: state.choices,
+        visual: state.visualPins.map((p) => ({
+          target: p.target,
+          x: p.x,
+          y: p.y,
+          tag: p.tag,
+          comment: p.comment,
+          crop: p.crop || "",
+        })),
+        pick: state.pick,
+        findings: state.findingDecisions,
+        acs: state.acStatus,
+      };
+
       const resp = await fetch("submit", {
         method: "POST",
         credentials: "same-origin",
@@ -1529,6 +2021,11 @@
           renderWorkspace();
           return;
         }
+        if (state.pinComposer) {
+          state.pinComposer = null;
+          renderWorkspace();
+          return;
+        }
         hideSelectionPopover();
       }
       const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable);
@@ -1541,9 +2038,16 @@
         toggleTheme();
       } else if (e.key === "c") {
         if (!$("compass-toggle").hidden) $("compass-toggle").click();
-      } else if (e.key === "f" && (state.activeTab === "diff" || state.activeTab === "docs")) {
+      } else if (e.key === "f" && (state.activeTab === "diff" || state.activeTab === "docs" || state.activeTab === "visuals")) {
         state.sidebarOpen = !state.sidebarOpen;
         renderWorkspace();
+      } else if (e.key === " " && state.activeTab === "visuals" && state.visualMode === "toggle") {
+        e.preventDefault();
+        const n = (state.payload.visuals || []).length;
+        if (n >= 2) {
+          state.activeVisualIdx = (state.activeVisualIdx + 1) % n;
+          renderWorkspace();
+        }
       } else if (e.key === "s" && state.activeTab === "diff") {
         state.diffMode = state.diffMode === "unified" ? "split" : "unified";
         renderWorkspace();

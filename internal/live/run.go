@@ -9,12 +9,24 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/taekwondodev/lavagna/internal/review"
 	"github.com/taekwondodev/lavagna/internal/rex"
 )
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
 
 const (
 	exitOK      = 0
@@ -93,15 +105,30 @@ func Run(req review.Request, opts Options) int {
 		_ = hs.Shutdown(ctx)
 	}()
 
+	errw := &syncWriter{w: opts.Err}
 	pageURL := srv.pageURL()
-	fmt.Fprintf(opts.Err, "lavagna: %s\n", pageURL)
+	fmt.Fprintf(errw, "lavagna: %s\n", pageURL)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	defer func() {
+		bgCancel()
+		bgWG.Wait()
+	}()
+
 	target := rex.Capture(opts.Getenv)
-	go reveal(ctx, opts.Getenv, opts.Err, pageURL, target)
-	go announce(ctx, opts.Getenv, opts.Err, pageURL, target)
+	bgWG.Add(2)
+	go func() {
+		defer bgWG.Done()
+		reveal(bgCtx, opts.Getenv, errw, pageURL, target)
+	}()
+	go func() {
+		defer bgWG.Done()
+		announce(bgCtx, opts.Getenv, errw, pageURL, target)
+	}()
 
 	var timeoutCh <-chan time.Time
 	if opts.Within > 0 {

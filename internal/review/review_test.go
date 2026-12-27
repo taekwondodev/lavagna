@@ -185,7 +185,7 @@ func TestRenderMarkdownGFMDiagramsDecisionsAndSecurity(t *testing.T) {
 	if doc.Title != "Spec v2" {
 		t.Fatalf("title=%q", doc.Title)
 	}
-	if len(doc.TOC) != 2 || doc.TOC[1].ID != "storage" {
+	if len(doc.TOC) != 2 || doc.TOC[1].ID != "md-h-storage" {
 		t.Fatalf("unexpected TOC: %+v", doc.TOC)
 	}
 	if strings.Contains(doc.HTML, "<script>") || strings.Contains(doc.HTML, "javascript:") {
@@ -219,4 +219,146 @@ func TestRenderMarkdownGFMDiagramsDecisionsAndSecurity(t *testing.T) {
 		t.Fatalf("expected GFM task list not to be confused with decision options")
 	}
 }
+
+func TestLoadVisualsValidatesImagesSVGHTMLAndRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	// Minimal valid 1x1 PNG
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+		0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+		0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+		0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	imgPath := filepath.Join(dir, "a.png")
+	svgPath := filepath.Join(dir, "b.svg")
+	_ = os.WriteFile(imgPath, pngBytes, 0o644)
+	_ = os.WriteFile(svgPath, []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>`), 0o644)
+
+	bundleDir := filepath.Join(dir, "proto")
+	_ = os.MkdirAll(bundleDir, 0o755)
+	_ = os.WriteFile(filepath.Join(bundleDir, "index.html"), []byte("<h1>Hi</h1>"), 0o644)
+
+	items, frames, assets, err := loadVisuals(dir, []string{imgPath, svgPath, bundleDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 3 || len(assets) != 2 || len(frames) != 1 {
+		t.Fatalf("unexpected visuals: items=%d assets=%d frames=%d", len(items), len(assets), len(frames))
+	}
+	if items[2].Kind != "html" || !strings.HasPrefix(items[2].FrameURL, "/f/") {
+		t.Fatalf("unexpected html visual item: %+v", items[2])
+	}
+
+	// Spoofed PNG must fail
+	spoof := filepath.Join(dir, "fake.png")
+	_ = os.WriteFile(spoof, []byte("not a png"), 0o644)
+	if _, _, _, err := loadVisuals(dir, []string{spoof}); err == nil {
+		t.Fatal("expected spoofed PNG to be rejected")
+	}
+
+	// Symlink inside HTML bundle must fail
+	symDir := filepath.Join(dir, "symproto")
+	_ = os.MkdirAll(symDir, 0o755)
+	_ = os.WriteFile(filepath.Join(symDir, "index.html"), []byte("<h1>Hi</h1>"), 0o644)
+	if err := os.Symlink("/etc/hosts", filepath.Join(symDir, "leak.txt")); err == nil {
+		if _, _, _, err := loadVisuals(dir, []string{symDir}); err == nil {
+			t.Fatal("expected symlink inside HTML bundle to be rejected")
+		}
+	}
+
+	// Standalone HTML file must serve only itself (no sibling .json exposure, no failure on sibling symlinks)
+	soloDir := filepath.Join(dir, "solo")
+	_ = os.MkdirAll(soloDir, 0o755)
+	soloHTML := filepath.Join(soloDir, "page.html")
+	_ = os.WriteFile(soloHTML, []byte("<h1>Solo</h1>"), 0o644)
+	_ = os.WriteFile(filepath.Join(soloDir, "secrets.json"), []byte(`{"secret":"nope"}`), 0o644)
+	_ = os.Symlink("/etc/hosts", filepath.Join(soloDir, "unrelated.link"))
+	soloItems, soloFrames, _, err := loadVisuals(soloDir, []string{soloHTML})
+	if err != nil {
+		t.Fatalf("standalone HTML failed: %v", err)
+	}
+	if len(soloItems) != 1 || len(soloFrames) != 1 {
+		t.Fatalf("expected 1 standalone html item")
+	}
+	fb := soloFrames[soloItems[0].ID]
+	if len(fb.Files) != 1 || fb.Files["page.html"].Path != soloHTML {
+		t.Fatalf("standalone HTML over-exposed sibling files: %+v", fb.Files)
+	}
+
+	// Symlink directory target must be rejected
+	imgDir := filepath.Join(dir, "imgs")
+	_ = os.MkdirAll(imgDir, 0o755)
+	_ = os.WriteFile(filepath.Join(imgDir, "a.png"), pngBytes, 0o644)
+	symImgDir := filepath.Join(dir, "imgs-link")
+	if err := os.Symlink(imgDir, symImgDir); err == nil {
+		if _, _, _, err := loadVisuals(dir, []string{symImgDir}); err == nil {
+			t.Fatal("expected symlink directory visual target to be rejected")
+		}
+	}
+}
+
+func TestSecurityRegressionsGitOptionInjectionAndPipedReviewDefault(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\n"), 0o644)
+	runGit("add", "a.go")
+	runGit("commit", "-m", "init")
+	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package a\nvar x = 1\n"), 0o644)
+
+	// Git option injection via --base must be rejected without creating files
+	victim := filepath.Join(dir, "pwned")
+	if _, _, err := LoadDiff(dir, "--output="+victim); err == nil {
+		t.Fatal("expected --output= base to be rejected")
+	}
+	if _, err := os.Stat(victim); err == nil {
+		t.Fatal("git option injection wrote file on disk")
+	}
+	if _, _, err := LoadDiff(dir, "--ext-diff"); err == nil {
+		t.Fatal("expected --ext-diff base to be rejected")
+	}
+	if _, err := Load(Request{Mode: ModeAuto, Targets: []string{"--output=" + victim}, Cwd: dir}); err == nil {
+		t.Fatal("expected positional --output= target to be rejected")
+	}
+
+	// ModeAuto (lavagna review) with empty piped stdin must default to Git diff, not fail on empty stdin
+	bundle, err := Load(Request{
+		Mode:       ModeAuto,
+		Cwd:        dir,
+		Stdin:      strings.NewReader(""),
+		StdinPiped: true,
+	})
+	if err != nil {
+		t.Fatalf("piped lavagna review should default to git diff, got error: %v", err)
+	}
+	if bundle.Payload.Diff == nil || len(bundle.Payload.Diff.Files) != 1 {
+		t.Fatalf("expected git diff payload, got %+v", bundle.Payload)
+	}
+
+	// Markdown headings matching shell IDs must be prefixed so they cannot clobber shell DOM elements
+	doc := RenderMarkdown("doc-1", "spec.md", "## Footer\n\n## Overall Note\n")
+	if strings.Contains(doc.HTML, `id="footer"`) || strings.Contains(doc.HTML, `id="overall-note"`) {
+		t.Fatalf("heading IDs collide with shell DOM IDs:\n%s", doc.HTML)
+	}
+	if !strings.Contains(doc.HTML, `id="md-h-footer"`) || !strings.Contains(doc.HTML, `id="md-h-overall-note"`) {
+		t.Fatalf("expected prefixed heading IDs:\n%s", doc.HTML)
+	}
+}
+
 

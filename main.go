@@ -12,20 +12,12 @@ import (
 	"github.com/taekwondodev/lavagna/internal/rex"
 )
 
-const helpText = `lavagna review [flags] [target...]   diff (default), .md spec, visual, or mixed tabs
-lavagna spec   [flags] [file.md...]  annotate Markdown spec/ADR/grilling (or piped stdin)
-lavagna view   [flags] <path...>     visual/UI canvas for images, SVG, HTML, or dirs
+const helpText = `lavagna review [flags] [target...]   git diff (default), .md spec, visual, or mixed tabs
+lavagna spec   [flags] [file.md...]  annotate Markdown spec/ADR/grilling (or stdin)
+lavagna view   [flags] <path...>     visual/UI canvas (images, SVG, HTML, or dir)
 
-Flags (all optional):
-  --base REF         git base ref or range (e.g. main, HEAD~2, main..HEAD)
-  --diff             include git diff tab alongside explicit file/visual targets
-  --goal TEXT        1-line session goal pinned in the Compass bar
-  --ac TEXT          acceptance criterion (repeatable)
-  --findings FILE    JSON findings / review_gate manifest
-  --title TEXT       override workbench title
-  --within DURATION  exit with {"lavagna":"timeout"} after duration (e.g. 10m)
-
-Output: one compact JSON line on stdout (verdict + only annotated items).
+Flags: --base REF | --diff | --goal TEXT | --ac TEXT (repeatable) | --findings FILE | --title TEXT | --within DUR
+Output: one compact JSON line on stdout (verdict + annotated items only).
 `
 
 func main() { os.Exit(runCommand(os.Args[1:])) }

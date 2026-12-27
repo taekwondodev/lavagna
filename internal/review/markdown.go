@@ -196,19 +196,28 @@ func RenderMarkdown(id, filePath, src string) DocView {
 				explicitID = idm[1]
 				rawText = strings.TrimSpace(rawText[:len(rawText)-len(idm[0])])
 			}
-			slug := explicitID
-			if slug == "" {
+			slug := ""
+			if explicitID != "" {
+				if n := slugs[explicitID]; n > 0 {
+					slugs[explicitID] = n + 1
+					slug = fmt.Sprintf("%s-%d", explicitID, n+1)
+				} else {
+					slugs[explicitID] = 1
+					slug = explicitID
+				}
+			} else {
 				slug = makeSlug(rawText)
 			}
+			domID := "md-h-" + slug
 			if title == "" && level <= 2 {
 				title = rawText
 			}
 			lastHead.id = slug
 			lastHead.title = rawText
 			lineNo := i + 1
-			toc = append(toc, TOCEntry{ID: slug, Level: level, Text: rawText, Line: lineNo})
+			toc = append(toc, TOCEntry{ID: domID, Level: level, Text: rawText, Line: lineNo})
 			fmt.Fprintf(&out, `<h%d id="%s" class="md-block" data-line-start="%d" data-line-end="%d">%s</h%d>`+"\n",
-				level, html.EscapeString(slug), lineNo, lineNo, renderInline(rawText), level)
+				level, html.EscapeString(domID), lineNo, lineNo, renderInline(rawText), level)
 			i++
 			continue
 		}

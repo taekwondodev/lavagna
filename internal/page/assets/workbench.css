@@ -1549,6 +1549,211 @@ kbd {
 }
 .sel-popover button:hover { background: rgba(255,255,255,0.16); }
 
+/* Visual & UI Review Canvas */
+.vis-layout {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.vis-sidebar {
+  width: 272px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 10px 24px;
+  gap: 14px;
+}
+.vis-sidebar.collapsed { display: none; }
+
+.vis-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.vis-stage-scroll {
+  flex: 1;
+  overflow: auto;
+  padding: 18px 22px 48px;
+}
+
+.vis-stage-scroll.bg-checker {
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(45deg, var(--line-soft) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--line-soft) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--line-soft) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--line-soft) 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+}
+.vis-stage-scroll.bg-light { background: #ffffff; }
+.vis-stage-scroll.bg-dark { background: #0b0f17; }
+
+.vis-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+.vis-grid.single {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 1200px;
+  margin: 0 auto;
+}
+
+.vis-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+}
+.vis-card.picked {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.vis-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.vis-card-name {
+  font-weight: 700;
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vis-surface {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 12px;
+  overflow: auto;
+}
+
+.vis-pin-host {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  cursor: crosshair;
+  max-width: 100%;
+}
+.vis-pin-host img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  user-select: none;
+}
+
+.vis-frame-wrap {
+  position: relative;
+  margin: 0 auto;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  background: #ffffff;
+}
+.vis-frame {
+  display: block;
+  width: 100%;
+  height: 540px;
+  border: 0;
+  background: #ffffff;
+}
+.vis-pin-shield {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  cursor: crosshair;
+  background: rgba(15, 118, 110, 0.04);
+}
+
+.pin-dot {
+  position: absolute;
+  z-index: 10;
+  transform: translate(-50%, -50%);
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid #ffffff;
+  background: var(--accent);
+  color: #ffffff;
+  font: 800 11px/1 var(--sans);
+  display: grid;
+  place-items: center;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+}
+.pin-dot[data-tag="drift"] { background: var(--warn); }
+.pin-dot[data-tag="critical-path"], .pin-dot[data-tag="remove"] { background: var(--danger); }
+.pin-dot[data-tag="question"] { background: var(--info); }
+.pin-dot.draft { background: var(--ink); animation: pulse-pin 1.2s infinite; }
+
+@keyframes pulse-pin {
+  0%, 100% { transform: translate(-50%, -50%) scale(1); }
+  50% { transform: translate(-50%, -50%) scale(1.14); }
+}
+
+/* Split before/after slider */
+.slider-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  user-select: none;
+  border-radius: 6px;
+}
+.slider-wrap img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.slider-overlay {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.slider-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px #ffffff;
+  pointer-events: none;
+}
+.slider-range {
+  width: 100%;
+  margin-top: 10px;
+  accent-color: var(--accent);
+}
+
+.vis-composer-slot {
+  padding: 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
 /* Diagrams (reused in Slice 2) */
 .diagram { margin: 16px 0; overflow-x: auto; }
 .diagram-svg { display: block; max-width: 100%; height: auto; font-family: var(--sans); }

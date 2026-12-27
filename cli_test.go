@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -30,23 +31,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestHelpIsCompactAndZeroCeremony(t *testing.T) {
-	out, err := exec.Command(testBinary, "--help").CombinedOutput()
-	if err != nil {
-		t.Fatalf("--help failed: %v\n%s", err, out)
-	}
-	s := string(out)
-	for _, want := range []string{"lavagna review", "lavagna spec", "lavagna view", "--base", "--goal", "--findings"} {
-		if !strings.Contains(s, want) {
-			t.Fatalf("help missing %q:\n%s", want, s)
-		}
-	}
-	if len(s) > 900 {
-		t.Fatalf("help text too verbose (%d bytes); keep it ultra-compact:\n%s", len(s), s)
-	}
-}
-
-func TestReviewTimeoutAndRexNotificationRouting(t *testing.T) {
+func makeTempGitRepo(t *testing.T) string {
+	t.Helper()
 	repo := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
@@ -61,22 +47,40 @@ func TestReviewTimeoutAndRexNotificationRouting(t *testing.T) {
 		}
 	}
 	runGit("init", "-b", "main")
-	_ = os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	runGit("add", "a.go")
 	runGit("commit", "-m", "init")
-	_ = os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\nvar x = 1\n"), 0o644)
+	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\nvar x = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return repo
+}
 
-	home := t.TempDir()
-	notifyLog := filepath.Join(home, "notified")
-	helper := filepath.Join(home, "Applications", "Lavagna.app", "Contents", "MacOS", "lavagna-notifier")
-	_ = os.MkdirAll(filepath.Dir(helper), 0o755)
-	_ = os.WriteFile(helper, []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n", notifyLog)), 0o755)
+func TestHelpIsCompactAndZeroCeremony(t *testing.T) {
+	out, err := exec.Command(testBinary, "--help").CombinedOutput()
+	if err != nil {
+		t.Fatalf("--help failed: %v\n%s", err, out)
+	}
+	s := string(out)
+	for _, want := range []string{"lavagna review", "lavagna spec", "lavagna view", "--base", "--goal", "--findings"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("help missing %q:\n%s", want, s)
+		}
+	}
+	if len(s) > 600 {
+		t.Fatalf("help text too verbose (%d bytes); keep it ultra-compact:\n%s", len(s), s)
+	}
+}
 
-	cmd := exec.Command(testBinary, "review", "--within", "350ms")
+func TestReviewTimeoutExitsCleanly(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	cmd := exec.Command(testBinary, "review", "--within", "200ms")
 	cmd.Dir = repo
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + home,
+		"HOME=" + t.TempDir(),
 		"BROWSER=true",
 	}
 	var stdout, stderr bytes.Buffer
@@ -89,67 +93,130 @@ func TestReviewTimeoutAndRexNotificationRouting(t *testing.T) {
 		t.Fatalf("stdout=%q, want timeout", stdout.String())
 	}
 	urlRE := regexp.MustCompile(`http://127\.0\.0\.1:\d+/s/[0-9a-f]{64}/`)
-	pageURL := urlRE.FindString(stderr.String())
-	if pageURL == "" {
+	if urlRE.FindString(stderr.String()) == "" {
 		t.Fatalf("stderr missing loopback capability URL: %q", stderr.String())
 	}
-	// Verify notification helper received the exact URL
-	deadline := time.Now().Add(2 * time.Second)
+}
+
+func TestReviewSubmitAndNotificationRouting(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	home := t.TempDir()
+	notifyLog := filepath.Join(home, "notified")
+	helper := filepath.Join(home, "Applications", "Lavagna.app", "Contents", "MacOS", "lavagna-notifier")
+	if err := os.MkdirAll(filepath.Dir(helper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(helper, []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n", notifyLog)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tools := t.TempDir()
+	rexLog := filepath.Join(tools, "rex-calls")
+	panelFile := filepath.Join(tools, "panel")
+	rexScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case " $* " in
+  *" block ls "*)
+    printf '{"blocks":[{"block_id":"block:22222222-2222-4222-8222-222222222222","placement":"placed","creator_name":"com.superlogical.terminal"}'
+    if [ -f %q ]; then printf ','; cat %q; fi
+    printf ']}'; exit 0 ;;
+  *" block focus "*|*" do session.select "*)
+    printf '{}'; exit 0 ;;
+  *" session inspect "*)
+    printf '{"session_id":"session:11111111-1111-4111-8111-111111111111"}'; exit 0 ;;
+  *" client ls "*)
+    printf '{"clients":[{"client_id":"client:33333333-3333-4333-8333-333333333333","info":{"kind":"app","platform":"macos"},"session_ids":["session:11111111-1111-4111-8111-111111111111"]}]}'; exit 0 ;;
+  *" split "*)
+    label=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "--label" ]; then label=$arg; break; fi
+      prev=$arg
+    done
+    printf '{"block_id":"block:11111111-1111-4111-8111-111111111111","label":"%%s","placement":"placed","creator_name":"com.superlogical.terminal","owner":"client:33333333-3333-4333-8333-333333333333","window_id":"window:44444444-4444-4444-8444-444444444444"}' "$label" > %q
+    printf '{"block_ids":["block:11111111-1111-4111-8111-111111111111"]}'; exit 0 ;;
+esac
+exit 1
+`, rexLog, panelFile, panelFile, panelFile)
+	if err := os.WriteFile(filepath.Join(tools, "rex"), []byte(rexScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tools, "terminal-browser"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{
+		"PATH=" + tools + ":" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"BROWSER=rex-open",
+		"REX_BIN_DIR=" + tools,
+		"REX_SERVER=unix:///tmp/lavagna-rex-test.sock",
+		"REX_BLOCK=block:22222222-2222-4222-8222-222222222222",
+	}
+
+	cmd := exec.Command(testBinary, "review")
+	cmd.Dir = repo
+	cmd.Env = env
+	var stdout bytes.Buffer
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stderrR.Close()
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderrW
+	if err := cmd.Start(); err != nil {
+		stderrW.Close()
+		t.Fatal(err)
+	}
+	stderrW.Close()
+	defer func() { _ = cmd.Process.Kill() }()
+
+	// Read first line from stderr with bounded timeout
+	urlCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stderrR)
+		if sc.Scan() {
+			urlCh <- sc.Text()
+			return
+		}
+		urlCh <- ""
+	}()
+
+	var firstLine string
+	select {
+	case firstLine = <-urlCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out reading lavagna URL from stderr")
+	}
+
+	urlRE := regexp.MustCompile(`http://127\.0\.0\.1:\d+/s/[0-9a-f]{64}/`)
+	pageURL := urlRE.FindString(firstLine)
+	if pageURL == "" {
+		t.Fatalf("no URL in stderr: %q", firstLine)
+	}
+
+	// Wait for notification helper to record the Rex destination before submitting
+	deadline := time.Now().Add(5 * time.Second)
 	var notified string
 	for time.Now().Before(deadline) {
-		if b, err := os.ReadFile(notifyLog); err == nil && len(b) > 0 {
+		if b, err := os.ReadFile(notifyLog); err == nil && len(bytes.TrimSpace(b)) > 0 {
 			notified = strings.TrimSpace(string(b))
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if notified != "first "+pageURL {
-		t.Fatalf("notification=%q, want %q", notified, "first "+pageURL)
+	prefix := "first " + pageURL + " --rex "
+	payload, ok := strings.CutPrefix(notified, prefix)
+	if !ok || !json.Valid([]byte(payload)) || strings.Contains(payload, pageURL) {
+		t.Fatalf("notification missing opaque Rex destination: %q", notified)
 	}
-}
 
-func TestReviewSubmitOverHTTP(t *testing.T) {
-	repo := t.TempDir()
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repo
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-	}
-	runGit("init", "-b", "main")
-	_ = os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\n"), 0o644)
-	runGit("add", "a.go")
-	runGit("commit", "-m", "init")
-	_ = os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\nvar x = 1\n"), 0o644)
-
-	cmd := exec.Command(testBinary, "review")
-	cmd.Dir = repo
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + t.TempDir(),
-		"BROWSER=true",
-	}
-	var stdout bytes.Buffer
-	stderrR, stderrW, _ := os.Pipe()
-	cmd.Stdout = &stdout
-	cmd.Stderr = stderrW
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = cmd.Process.Kill() }()
-
-	urlRE := regexp.MustCompile(`http://127\.0\.0\.1:\d+/s/[0-9a-f]{64}/`)
-	buf := make([]byte, 1024)
-	n, _ := stderrR.Read(buf)
-	pageURL := urlRE.FindString(string(buf[:n]))
-	if pageURL == "" {
-		t.Fatalf("no URL in stderr: %q", string(buf[:n]))
+	// Verify rex-click callback focuses the Rex panel
+	click := exec.Command(testBinary, "rex-click", pageURL, payload)
+	click.Env = env
+	if out, err := click.CombinedOutput(); err != nil {
+		t.Fatalf("rex-click failed: %v\n%s", err, out)
 	}
 
 	resp, err := http.Get(pageURL + "data")
@@ -159,11 +226,17 @@ func TestReviewSubmitOverHTTP(t *testing.T) {
 	var data struct {
 		Token string `json:"token"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&data)
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
 	resp.Body.Close()
 
 	origin := strings.Split(pageURL, "/s/")[0]
-	req, _ := http.NewRequest("POST", pageURL+"submit", strings.NewReader(`{"verdict":"approve"}`))
+	req, err := http.NewRequest("POST", pageURL+"submit", strings.NewReader(`{"verdict":"approve"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Lavagna-Token", data.Token)

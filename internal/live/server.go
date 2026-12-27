@@ -45,8 +45,6 @@ type reviewServer struct {
 	cropCount int
 	crops     map[string]string // crop id -> absolute file path
 	resultCh  chan outcome
-	seen      chan struct{}
-	seenOnce  sync.Once
 }
 
 func newReviewServer(host string, bundle *review.Bundle) *reviewServer {
@@ -57,7 +55,6 @@ func newReviewServer(host string, bundle *review.Bundle) *reviewServer {
 		bundle:   bundle,
 		crops:    map[string]string{},
 		resultCh: make(chan outcome, 1),
-		seen:     make(chan struct{}),
 	}
 }
 
@@ -138,7 +135,6 @@ func (s *reviewServer) handleAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *reviewServer) handleData(w http.ResponseWriter, r *http.Request) {
-	s.seenOnce.Do(func() { close(s.seen) })
 	reply(w, http.StatusOK, struct {
 		Token   string         `json:"token"`
 		Payload review.Payload `json:"payload"`
@@ -293,6 +289,7 @@ func (s *reviewServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Resolve crop IDs to host paths only for crops uploaded in this session.
+	usedCrops := map[string]bool{}
 	resolvedVisual := make([]review.VisualPin, 0, len(in.Visual))
 	for _, pin := range in.Visual {
 		if strings.TrimSpace(pin.Comment) == "" {
@@ -300,6 +297,7 @@ func (s *reviewServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		}
 		if pin.Crop != "" {
 			if abs, ok := s.crops[pin.Crop]; ok {
+				usedCrops[pin.Crop] = true
 				pin.Crop = abs
 			} else {
 				pin.Crop = ""
@@ -308,9 +306,32 @@ func (s *reviewServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		resolvedVisual = append(resolvedVisual, pin)
 	}
 
+	// Remove any orphaned crop files (e.g. from deleted pins), or the entire temp dir if none are referenced.
+	cropDir := s.cropDir
+	var orphanPaths []string
+	if cropDir != "" {
+		if len(usedCrops) == 0 {
+			s.cropDir = ""
+		} else {
+			for id, p := range s.crops {
+				if !usedCrops[id] {
+					orphanPaths = append(orphanPaths, p)
+				}
+			}
+		}
+	}
+
 	res := buildCompactResult(in, resolvedVisual)
 	s.done = true
 	s.mu.Unlock()
+
+	if cropDir != "" && len(usedCrops) == 0 {
+		_ = os.RemoveAll(cropDir)
+	} else {
+		for _, p := range orphanPaths {
+			_ = os.Remove(p)
+		}
+	}
 
 	reply(w, http.StatusOK, map[string]bool{"ok": true})
 	select {

@@ -2,6 +2,7 @@ package review
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -164,7 +165,12 @@ func BuildCompass(repoRoot, goal string, files []DiffFile, docPaths []string) Co
 }
 
 func loadProjectConfig(p string) (ProjectConfig, bool) {
-	b, err := os.ReadFile(p)
+	f, err := os.Open(p)
+	if err != nil {
+		return ProjectConfig{}, false
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, (128<<10)+1))
 	if err != nil || len(b) > 128<<10 {
 		return ProjectConfig{}, false
 	}
@@ -207,8 +213,8 @@ func firstProseLine(md string) string {
 			strings.HasPrefix(line, "---") || strings.HasPrefix(line, "<!--") || strings.HasPrefix(line, "- ") {
 			continue
 		}
-		if len(line) > 180 {
-			line = line[:177] + "…"
+		if runes := []rune(line); len(runes) > 180 {
+			line = string(runes[:177]) + "…"
 		}
 		return line
 	}

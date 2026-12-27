@@ -44,14 +44,14 @@ func Load(req Request) (*Bundle, error) {
 		info, err := os.Stat(abs)
 		if err != nil {
 			// If it looks like a git range or ref (and --base wasn't set), accept it as diff base.
-			if base == "" && (strings.Contains(t, "..") || req.Mode == ModeAuto) {
+			if base == "" && !strings.HasPrefix(t, "-") && (strings.Contains(t, "..") || req.Mode == ModeAuto) {
 				if git := DiscoverGit(cwd); git.Root != "" {
 					if strings.Contains(t, "..") {
 						base = t
 						wantDiff = true
 						continue
 					}
-					if _, rerr := gitOut(git.Root, "rev-parse", "--verify", t); rerr == nil {
+					if _, rerr := gitOut(git.Root, "rev-parse", "--verify", "--end-of-options", t); rerr == nil {
 						base = t
 						wantDiff = true
 						continue
@@ -87,11 +87,7 @@ func Load(req Request) (*Bundle, error) {
 		case ModeView:
 			return nil, errors.New("lavagna view requires one or more image, SVG, HTML, or directory paths")
 		default:
-			if req.StdinPiped && req.Stdin != nil && base == "" {
-				docTargets = append(docTargets, "-")
-			} else {
-				wantDiff = true
-			}
+			wantDiff = true
 		}
 	}
 

@@ -75,11 +75,14 @@ func LoadDiff(cwd, base string) (*DiffView, GitInfo, error) {
 	diffFlags := []string{"diff", "--unified=3", "--find-renames", "--no-color", "--no-ext-diff"}
 
 	if base != "" {
+		if strings.HasPrefix(base, "-") {
+			return nil, info, fmt.Errorf("invalid git ref %q: refs cannot start with '-'", base)
+		}
 		rangeLabel = base
 		if strings.Contains(base, "..") {
-			raw, err = gitBytes(info.Root, append(diffFlags, base)...)
+			raw, err = gitBytes(info.Root, append(diffFlags, "--end-of-options", base, "--")...)
 		} else {
-			raw, err = gitBytes(info.Root, append(diffFlags, base)...)
+			raw, err = gitBytes(info.Root, append(diffFlags, "--end-of-options", base, "--")...)
 			includeNew = true
 		}
 		if err != nil {
@@ -128,7 +131,11 @@ func LoadDiff(cwd, base string) (*DiffView, GitInfo, error) {
 
 	truncated := false
 	if len(raw) > MaxDiffBytes {
-		raw = raw[:MaxDiffBytes]
+		cut := MaxDiffBytes
+		for cut > 0 && !utf8.RuneStart(raw[cut]) {
+			cut--
+		}
+		raw = raw[:cut]
 		truncated = true
 	}
 
@@ -186,7 +193,7 @@ func loadUntrackedFiles(root string, existing []DiffFile) []DiffFile {
 		}
 		abs := filepath.Join(root, filepath.FromSlash(rel))
 		info, err := os.Lstat(abs)
-		if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		df := DiffFile{Path: rel, Status: "A"}
