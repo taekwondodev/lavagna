@@ -64,12 +64,23 @@ func runRexPanel(args []string) int {
 		return live.Usage(os.Stdout, err.Error())
 	}
 	_, _ = os.Stdout.WriteString(rex.StatusSequence(mode))
-	if err := syscall.Exec(browser, []string{browser, "open", pageURL}, os.Environ()); err != nil {
+	if err := syscall.Exec(browser, []string{browser, "open", pageURL}, rexPanelEnv(os.Environ())); err != nil {
 		_, _ = os.Stdout.WriteString(rex.ClearStatusSequence)
 		fmt.Fprintf(os.Stderr, "lavagna: cannot launch terminal-browser (%v)\n", err)
 		return 1
 	}
 	return 0
+}
+
+func rexPanelEnv(base []string) []string {
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "TERMINAL_BROWSER_NO_CHROME=") {
+			return base
+		}
+	}
+	out := make([]string, len(base), len(base)+1)
+	copy(out, base)
+	return append(out, "TERMINAL_BROWSER_NO_CHROME=1")
 }
 
 func runReview(mode review.Mode, args []string) int {

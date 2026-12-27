@@ -91,7 +91,7 @@ exit 1
 	if err := os.WriteFile(filepath.Join(tools, "rex"), []byte(rexScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(tools, "terminal-browser"), []byte("#!/bin/sh\nprintf 'TB:%s\\n' \"$*\"\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(tools, "terminal-browser"), []byte("#!/bin/sh\nprintf 'TB:%s NO_CHROME=%s\\n' \"$*\" \"$TERMINAL_BROWSER_NO_CHROME\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return tools, rexLog, panelFile
@@ -351,13 +351,27 @@ func TestRexPanelEmitsOSC7501AndValidatesInputs(t *testing.T) {
 	}
 	page := "http://127.0.0.1:41234/s/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/"
 
-	out, err := exec.Command(testBinary, "rex-panel", "--mode", "spec", "--browser", tb, page).Output()
+	defaultCmd := exec.Command(testBinary, "rex-panel", "--mode", "spec", "--browser", tb, page)
+	defaultCmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	out, err := defaultCmd.Output()
 	if err != nil {
 		t.Fatalf("rex-panel failed: %v", err)
 	}
-	want := rex.StatusSequence("spec") + "TB:open " + page + "\n"
+	want := rex.StatusSequence("spec") + "TB:open " + page + " NO_CHROME=1\n"
 	if string(out) != want {
 		t.Fatalf("rex-panel stdout:\ngot:  %q\nwant: %q", string(out), want)
+	}
+
+	// Preserve explicit TERMINAL_BROWSER_NO_CHROME override from the environment.
+	overrideCmd := exec.Command(testBinary, "rex-panel", "--mode", "review", "--browser", tb, page)
+	overrideCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TERMINAL_BROWSER_NO_CHROME=0"}
+	overrideOut, err := overrideCmd.Output()
+	if err != nil {
+		t.Fatalf("rex-panel override failed: %v", err)
+	}
+	wantOverride := rex.StatusSequence("review") + "TB:open " + page + " NO_CHROME=0\n"
+	if string(overrideOut) != wantOverride {
+		t.Fatalf("rex-panel override stdout:\ngot:  %q\nwant: %q", string(overrideOut), wantOverride)
 	}
 
 	// Reject non-terminal-browser executables and non-loopback URLs with exit code 2 and no OSC/exec.
