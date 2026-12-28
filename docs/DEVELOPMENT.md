@@ -15,19 +15,19 @@ Read [delivery policy](agents/delivery.md) before preparing a branch or publishi
 
 ## Verification
 
+Lavagna uses an **E2E-only testing standard** paired with **mechanical lint/guardrail tests**. Do not add unit tests for internal packages; verify user-facing and security behavior at the CLI, loopback HTTP, and live browser boundaries, and enforce repository invariants mechanically (enforced by [`lint_test.go`](../lint_test.go)).
+
 Run `go test ./...` and build to a temporary path so verification does not overwrite the installed binary. Match additional checks to the changed boundary:
 
 | Boundary | Checks |
 | --- | --- |
-| Diff parser, Compass/critical-path, findings, Markdown, visuals | `go test -v ./internal/review` |
-| Lexical syntax highlighting | `go test -v ./internal/highlight` |
-| Diagram grammar, font metrics, and layout | `go test -v ./internal/diagram`; `BenchmarkFlowAtTheLimit` |
-| One-shot server, security, browser E2E, and frame isolation | `go test -v ./internal/live` |
-| Rex split lifecycle and OSC 7501 status | `go test -v ./internal/rex` |
-| CLI flags, timeout, submit, and Rex panel wrapper | `go test -v .` |
+| CLI E2E, Git/visual/Rex boundaries, and root guardrails (`cli_test.go`, `docs_test.go`, `lint_test.go`) | `go test -v .` |
+| Loopback server, security, XSS sanitization, browser E2E, layout, and frame isolation (`internal/live`) | `go test -v ./internal/live` |
+| Theme contrast, design tokens, English-only copy, and stateless shell lint (`internal/page/tokens_test.go`) | `go test -v ./internal/page` |
+| Mechanical repo lint rules only (`lint_test.go`) | `go test -v -run TestLint .` |
 | Agent-facing token budget | `uv run scripts/measure-context.py` |
 
-Browser tests use [`internal/cdptest`](../internal/cdptest) to drive headless Chrome and skip if Chrome or Chromium is unavailable. Check for skips before claiming browser coverage. The workbench layout suite (`internal/live/ui_test.go`) checks facts rather than pixels (overflow, covered or clipped controls, minimum text size, interaction budgets, motion) in both themes at 480, 720, and 1440px; set `LAVAGNA_UI_SHOTS=<dir>` to also write PNG screenshots for manual review. `internal/page/tokens_test.go` checks theme contrast and copy without a browser. CLI tests set `BROWSER=true` and an isolated `HOME` (or stub `rex` / `terminal-browser` binaries) so they never open user tabs or touch a live Rex session.
+Browser tests use [`internal/cdptest`](../internal/cdptest) to drive headless Chrome and skip if Chrome or Chromium is unavailable. Check for skips before claiming browser coverage. The workbench layout suite (`internal/live/ui_test.go`) checks facts rather than pixels (overflow, covered or clipped controls, minimum text size, interaction budgets, motion) in both themes at 480, 720, and 1440px; set `LAVAGNA_UI_SHOTS=<dir>` to also write PNG screenshots for manual review. Mechanical guardrails (`lint_test.go`, `docs_test.go`, `internal/page/tokens_test.go`) run without a browser. CLI tests set `BROWSER=true` and an isolated `HOME` (or stub `rex` / `terminal-browser` binaries) so they never open user tabs or touch a live Rex session.
 
 ## Documentation ownership
 

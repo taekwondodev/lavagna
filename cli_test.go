@@ -94,6 +94,9 @@ exit 1
 	if err := os.WriteFile(filepath.Join(tools, "terminal-browser"), []byte("#!/bin/sh\nprintf 'TB:%s NO_CHROME=%s\\n' \"$*\" \"$TERMINAL_BROWSER_NO_CHROME\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(tools, "rex-open"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	return tools, rexLog, panelFile
 }
 
@@ -392,5 +395,217 @@ func TestRexPanelEmitsOSC7501AndValidatesInputs(t *testing.T) {
 		if !strings.Contains(s, `"lavagna":"invalid"`) || strings.Contains(s, "\x1b]7501") || strings.Contains(s, "RAN") {
 			t.Errorf("%s: unexpected output %q", name, s)
 		}
+	}
+}
+
+func TestSecurityRejectsGitOptionInjectionAndDefaultsPipedReviewToDiff(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	victim := filepath.Join(repo, "pwned")
+
+	for name, args := range map[string][]string{
+		"base output":      {"review", "--base", "--output=" + victim},
+		"base ext-diff":    {"review", "--base", "--ext-diff"},
+		"positional flag":  {"review", "--", "--output=" + victim},
+	} {
+		cmd := exec.Command(testBinary, args...)
+		cmd.Dir = repo
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "BROWSER=true"}
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Errorf("%s: want exit code 2, got err=%v out=%q", name, err, string(out))
+		}
+		if !strings.Contains(string(out), `"lavagna":"invalid"`) {
+			t.Errorf("%s: expected invalid JSON response, got %q", name, string(out))
+		}
+		if _, err := os.Stat(victim); err == nil {
+			t.Fatalf("%s: git option injection created %s", name, victim)
+		}
+	}
+
+	// Empty piped stdin on `lavagna review` defaults to the working-tree Git diff.
+	cmd := exec.Command(testBinary, "review", "--within", "200ms")
+	cmd.Dir = repo
+	cmd.Stdin = strings.NewReader("")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "BROWSER=true"}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("piped review failed: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != `{"lavagna":"timeout"}` {
+		t.Fatalf("piped review stdout=%q, want timeout", stdout.String())
+	}
+}
+
+func TestVisualValidationRejectsSpoofedImagesAndSymlinks(t *testing.T) {
+	dir := t.TempDir()
+
+	// Spoofed PNG (wrong magic bytes)
+	spoof := filepath.Join(dir, "fake.png")
+	if err := os.WriteFile(spoof, []byte("not a png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink inside HTML bundle
+	symBundle := filepath.Join(dir, "symproto")
+	if err := os.MkdirAll(symBundle, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symBundle, "index.html"), []byte("<h1>Hi</h1>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/hosts", filepath.Join(symBundle, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink directory target
+	realDir := filepath.Join(dir, "imgs")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "a.svg"), []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(dir, "imgs-link")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, target := range map[string]string{
+		"spoofed png":     spoof,
+		"bundle symlink":  symBundle,
+		"symlink dir":     symDir,
+	} {
+		cmd := exec.Command(testBinary, "view", target)
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "BROWSER=true"}
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Errorf("%s: want exit code 2, got err=%v out=%q", name, err, string(out))
+		}
+		if !strings.Contains(string(out), `"lavagna":"invalid"`) {
+			t.Errorf("%s: expected invalid JSON response, got %q", name, string(out))
+		}
+	}
+}
+
+func TestRexIgnoresUntrustedContextAndRedactsErrors(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	tools, rexLog, _ := makeFakeRexTools(t)
+
+	for name, extra := range map[string]map[string]string{
+		"remote server":    {"REX_SERVER": "tcp://example.com:9000"},
+		"credentialed":     {"REX_SERVER": "unix://user:pw@/tmp/s.sock"},
+		"malformed block":  {"REX_BLOCK": "block:../../x"},
+		"browser override": {"BROWSER": "true"},
+	} {
+		envMap := map[string]string{
+			"PATH":        tools + ":" + os.Getenv("PATH"),
+			"HOME":        t.TempDir(),
+			"BROWSER":     "rex-open",
+			"REX_BIN_DIR": tools,
+			"REX_SERVER":  "unix:///tmp/lavagna-rex-test.sock",
+			"REX_BLOCK":   "block:22222222-2222-4222-8222-222222222222",
+		}
+		for k, v := range extra {
+			envMap[k] = v
+		}
+		var env []string
+		for k, v := range envMap {
+			env = append(env, k+"="+v)
+		}
+		cmd := exec.Command(testBinary, "review", "--within", "200ms")
+		cmd.Dir = repo
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: unexpected error %v\n%s", name, err, string(out))
+		}
+	}
+	if _, err := os.Stat(rexLog); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(rexLog)
+		t.Fatalf("untrusted Rex context should never invoke rex, got calls:\n%s", string(b))
+	}
+
+	// Failing rex CLI stderr must emit a redacted warning and never leak raw stderr.
+	badTools := t.TempDir()
+	rexCalled := filepath.Join(badTools, "rex-called")
+	if err := os.WriteFile(filepath.Join(badTools, "rex"), []byte(fmt.Sprintf("#!/bin/sh\necho called >> %q\necho 'boom SECRET_REX_STDERR_LEAK' >&2\nexit 1\n", rexCalled)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badTools, "terminal-browser"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badTools, "rex-open"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(testBinary, "review")
+	cmd.Dir = repo
+	cmd.Env = []string{
+		"PATH=" + badTools + ":" + os.Getenv("PATH"),
+		"HOME=" + t.TempDir(),
+		"BROWSER=rex-open",
+		"REX_BIN_DIR=" + badTools,
+		"REX_SERVER=unix:///tmp/lavagna-rex-test.sock",
+		"REX_BLOCK=block:22222222-2222-4222-8222-222222222222",
+	}
+	var stdout bytes.Buffer
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stderrR.Close()
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderrW
+	if err := cmd.Start(); err != nil {
+		stderrW.Close()
+		t.Fatal(err)
+	}
+	stderrW.Close()
+	defer func() { _ = cmd.Process.Kill() }()
+
+	warnCh := make(chan string, 1)
+	allErrCh := make(chan string, 1)
+	go func() {
+		var lines []string
+		sc := bufio.NewScanner(stderrR)
+		sent := false
+		for sc.Scan() {
+			line := sc.Text()
+			lines = append(lines, line)
+			if !sent && strings.Contains(line, "cannot open the Rex panel") {
+				warnCh <- line
+				sent = true
+			}
+		}
+		if !sent {
+			warnCh <- ""
+		}
+		allErrCh <- strings.Join(lines, "\n")
+	}()
+
+	var warnLine string
+	select {
+	case warnLine = <-warnCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for redacted Rex failure warning on stderr")
+	}
+	if warnLine == "" {
+		t.Fatalf("expected redacted Rex failure warning on stderr, got:\n%s", <-allErrCh)
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("signal interrupt failed: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("review with failing rex errored: %v\nstdout=%s", err, stdout.String())
+	}
+	stderrText := <-allErrCh
+	if _, err := os.Stat(rexCalled); err != nil {
+		t.Fatalf("failing rex stub was never invoked: %v", err)
+	}
+	if strings.Contains(stderrText, "SECRET_REX_STDERR_LEAK") || strings.Contains(stdout.String(), "SECRET_REX_STDERR_LEAK") {
+		t.Fatalf("failing rex stderr leaked into lavagna output:\nstdout=%s\nstderr=%s", stdout.String(), stderrText)
 	}
 }

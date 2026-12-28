@@ -534,4 +534,122 @@ func TestHTMLVisualFrameIsolationInBrowser(t *testing.T) {
 	if probe.Leaked || !probe.OpaqueOrigin {
 		t.Fatalf("iframe isolation probe failed: %+v", probe)
 	}
+
+	// Standalone HTML file must serve only itself (no sibling file exposure, no failure on unrelated sibling symlinks).
+	soloDir := t.TempDir()
+	soloHTML := filepath.Join(soloDir, "page.html")
+	_ = os.WriteFile(soloHTML, []byte("<!doctype html><html><body><h1>Solo</h1></body></html>"), 0o644)
+	_ = os.WriteFile(filepath.Join(soloDir, "secrets.json"), []byte(`{"secret":"nope"}`), 0o644)
+	_ = os.Symlink("/etc/hosts", filepath.Join(soloDir, "unrelated.link"))
+
+	soloBundle, err := review.Load(review.Request{
+		Mode:    review.ModeView,
+		Targets: []string{soloHTML},
+		Cwd:     soloDir,
+	})
+	if err != nil {
+		t.Fatalf("standalone HTML load failed: %v", err)
+	}
+	var soloSrv *reviewServer
+	soloHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		soloSrv.handler().ServeHTTP(w, r)
+	}))
+	defer soloHTTP.Close()
+	soloSrv = newReviewServer(strings.TrimPrefix(soloHTTP.URL, "http://"), soloBundle)
+
+	soloFrameURL := soloHTTP.URL + soloBundle.Payload.Visuals[0].FrameURL
+	soloResp, err := http.Get(soloFrameURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	soloResp.Body.Close()
+	if soloResp.StatusCode != http.StatusOK || soloResp.Header.Get("Content-Security-Policy") != frameCSP {
+		t.Fatalf("standalone frame response: status=%d csp=%q", soloResp.StatusCode, soloResp.Header.Get("Content-Security-Policy"))
+	}
+	siblingURL := strings.TrimSuffix(soloFrameURL, "page.html") + "secrets.json"
+	sibResp, err := http.Get(siblingURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibResp.Body.Close()
+	if sibResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("standalone HTML exposed sibling secrets.json: status=%d, want 404", sibResp.StatusCode)
+	}
+}
+
+func TestMarkdownAndDiffXSSSanitizationInBrowser(t *testing.T) {
+	files := review.ParseUnifiedDiff(strings.Join([]string{
+		"diff --git a/xss.html b/xss.html",
+		"--- a/xss.html",
+		"+++ b/xss.html",
+		"@@ -1,1 +1,2 @@",
+		" <div>safe</div>",
+		"+<script>window.__xss = 'diff';</script><img src=x onerror=\"window.__xss='img'\">",
+	}, "\n"))
+	md := strings.Join([]string{
+		"# XSS Probe",
+		"",
+		`Raw <script>window.__xss = 'md';</script> and <img src=x onerror="window.__xss='mdimg'">`,
+		"",
+		`[bad-js](javascript:window.__xss='js') [bad-data](data:text/html,<script>window.__xss='data'</script>) [safe](https://example.com)`,
+		"",
+		"```mermaid",
+		"flowchart LR",
+		`  A["<script>window.__xss='svg'</script>"] --> B[Done]`,
+		"```",
+	}, "\n")
+	doc := review.RenderMarkdown("doc-xss", "docs/xss.md", md)
+	bundle := &review.Bundle{
+		Payload: review.Payload{
+			Title:   "xss-check",
+			Compass: review.BuildCompass("", "Verify escaping", files),
+			Diff:    &review.DiffView{Range: "working tree", Files: files},
+			Docs:    []review.DocView{doc},
+		},
+		Frames: map[string]*review.FrameBundle{},
+		Assets: map[string]review.VisualAsset{},
+	}
+
+	var srv *reviewServer
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.handler().ServeHTTP(w, r)
+	}))
+	defer httpSrv.Close()
+	srv = newReviewServer(strings.TrimPrefix(httpSrv.URL, "http://"), bundle)
+
+	b := cdptest.Start(t)
+	p := b.Open(srv.pageURL(), 1280, 820)
+	p.WaitFor(`document.querySelector('#app')?.dataset.state === 'ready'`)
+
+	// Check Changes tab rendered escaped script text without executing it.
+	p.MustEval(`document.querySelector('#tabs button[data-tab="docs"]').click()`, nil)
+	p.WaitFor(`document.querySelector('#md-body svg') !== null`)
+
+	var res struct {
+		XSS            string
+		ScriptCount    int
+		ImgCount       int
+		UnsafeLinks    int
+		SafeLinkOK     bool
+		EscapedDiff    bool
+		EscapedDiffImg bool
+		EscapedMD      bool
+		EscapedMDImg   bool
+		EscapedSVG     bool
+	}
+	p.MustEval(`(() => ({
+		XSS: String(window.__xss || ''),
+		ScriptCount: document.querySelectorAll('#md-body script, #diff-scroll script').length,
+		ImgCount: document.querySelectorAll('#md-body img, #diff-scroll img').length,
+		UnsafeLinks: [...document.querySelectorAll('#md-body a[href]')].filter(a => /^(javascript|data):/i.test(a.getAttribute('href') || '')).length,
+		SafeLinkOK: document.querySelector('#md-body a[href="https://example.com"]') !== null,
+		EscapedDiff: (document.querySelector('#diff-scroll')?.textContent || '').includes("<script>window.__xss = 'diff';</script>"),
+		EscapedDiffImg: (document.querySelector('#diff-scroll')?.textContent || '').includes("<img src=x onerror=\"window.__xss='img'\">"),
+		EscapedMD: (document.querySelector('#md-body')?.textContent || '').includes("<script>window.__xss = 'md';</script>"),
+		EscapedMDImg: (document.querySelector('#md-body')?.textContent || '').includes("<img src=x onerror=\"window.__xss='mdimg'\">"),
+		EscapedSVG: (document.querySelector('#md-body svg')?.textContent || '').includes("<script>window.__xss='svg'</script>")
+	}))()`, &res)
+	if res.XSS != "" || res.ScriptCount != 0 || res.ImgCount != 0 || res.UnsafeLinks != 0 || !res.SafeLinkOK || !res.EscapedDiff || !res.EscapedDiffImg || !res.EscapedMD || !res.EscapedMDImg || !res.EscapedSVG {
+		t.Fatalf("XSS sanitization failed in live browser DOM: %+v", res)
+	}
 }

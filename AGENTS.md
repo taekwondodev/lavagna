@@ -2,6 +2,10 @@
 
 Use `dev-cycle` from the shared workflow library. Keep shared procedures there.
 
+## Testing
+
+Lavagna is **E2E-only**. Do not add unit tests for internal packages; test observable behavior through the E2E suites ([`cli_test.go`](cli_test.go), [`internal/live`](internal/live)) and enforce repository direction, design, and invariant rules through mechanical lint/guardrail tests ([`lint_test.go`](lint_test.go), [`docs_test.go`](docs_test.go), [`internal/page/tokens_test.go`](internal/page/tokens_test.go), [`scripts/measure-context.py`](scripts/measure-context.py)). See [Verification](docs/DEVELOPMENT.md#verification).
+
 ## Read for the change
 
 - **Documentation:** follow [documentation ownership](docs/DEVELOPMENT.md#documentation-ownership).
