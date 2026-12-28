@@ -36,10 +36,10 @@ type Request struct {
 
 // Bundle is the prepared artifact package served by the one-shot HTTP server.
 type Bundle struct {
-	Payload  Payload
-	Frames   map[string]*FrameBundle
-	Assets   map[string]VisualAsset
-	Cleanup  func()
+	Payload Payload
+	Frames  map[string]*FrameBundle
+	Assets  map[string]VisualAsset
+	Cleanup func()
 }
 
 // FrameBundle holds a sandboxed HTML visual bundle's files.
@@ -70,37 +70,27 @@ type Payload struct {
 	Visuals  []VisualItem `json:"visuals,omitempty"`
 }
 
-// Compass powers the Direction & Critical-Path Guard bar.
+// Compass powers the Overview bar and its Checklist.
 type Compass struct {
-	Direction     string        `json:"direction,omitempty"`
-	Goal          string        `json:"goal,omitempty"`
-	Source        string        `json:"source,omitempty"`
-	ConfigPresent bool          `json:"configPresent,omitempty"`
-	Invariants    []string      `json:"invariants,omitempty"`
-	Avoid         []string      `json:"avoid,omitempty"`
-	CriticalPaths []string      `json:"criticalPaths,omitempty"`
-	CompassDocs   []CompassDoc  `json:"compassDocs,omitempty"`
-	Signals       []string      `json:"signals,omitempty"`
-	BlastRadius   []ModuleChurn `json:"blastRadius,omitempty"`
-	MapSVG        string        `json:"mapSvg,omitempty"`
-	CriticalFiles int           `json:"criticalFiles"`
-	TotalFiles    int           `json:"totalFiles"`
-	TotalAdds     int           `json:"totalAdds"`
-	TotalDels     int           `json:"totalDels"`
-	Scope         string        `json:"scope"` // "focused", "wide", "critical"
+	Direction     string   `json:"direction,omitempty"`
+	Goal          string   `json:"goal,omitempty"`
+	Source        string   `json:"source,omitempty"`
+	ConfigPresent bool     `json:"configPresent,omitempty"`
+	Invariants    []string `json:"invariants,omitempty"`
+	Avoid         []string `json:"avoid,omitempty"`
+	CriticalPaths []string `json:"criticalPaths,omitempty"`
+	CriticalFiles int      `json:"criticalFiles"`
+	TotalFiles    int      `json:"totalFiles"`
+	TotalAdds     int      `json:"totalAdds"`
+	TotalDels     int      `json:"totalDels"`
+	Areas         int      `json:"areas"`
+	Scope         string   `json:"scope"` // "focused", "wide", "critical"
 }
 
-type CompassDoc struct {
-	Path    string `json:"path"`
-	Summary string `json:"summary,omitempty"`
-}
-
-type ModuleChurn struct {
-	Area          string `json:"area"`
-	Files         int    `json:"files"`
-	Adds          int    `json:"adds"`
-	Dels          int    `json:"dels"`
-	CriticalCount int    `json:"criticalCount,omitempty"`
+// Risk says why a changed file sits on a critical path.
+type Risk struct {
+	Tag string `json:"tag"` // critical-path, dependency, security, persistence, contract
+	Why string `json:"why"`
 }
 
 // ProjectConfig is the optional repo-root .lavagna.json schema.
@@ -135,17 +125,17 @@ type DiffView struct {
 }
 
 type DiffFile struct {
-	Path          string     `json:"path"`
-	OldPath       string     `json:"oldPath,omitempty"`
-	Status        string     `json:"status"` // M, A, D, R
-	Adds          int        `json:"adds"`
-	Dels          int        `json:"dels"`
-	Binary        bool       `json:"binary,omitempty"`
-	Truncated     bool       `json:"truncated,omitempty"`
-	Critical      bool       `json:"critical,omitempty"`
-	RiskTags      []string   `json:"riskTags,omitempty"`
-	FindingCount  int        `json:"findingCount,omitempty"`
-	Hunks         []DiffHunk `json:"hunks,omitempty"`
+	Path         string     `json:"path"`
+	OldPath      string     `json:"oldPath,omitempty"`
+	Status       string     `json:"status"` // M, A, D, R
+	Adds         int        `json:"adds"`
+	Dels         int        `json:"dels"`
+	Binary       bool       `json:"binary,omitempty"`
+	Truncated    bool       `json:"truncated,omitempty"`
+	Critical     bool       `json:"critical,omitempty"`
+	Risks        []Risk     `json:"risks,omitempty"`
+	FindingCount int        `json:"findingCount,omitempty"`
+	Hunks        []DiffHunk `json:"hunks,omitempty"`
 }
 
 type DiffHunk struct {
@@ -182,9 +172,9 @@ type TOCEntry struct {
 }
 
 type DocChoice struct {
-	ID      string           `json:"id"`
-	Title   string           `json:"title"`
-	Line    int              `json:"line"`
+	ID      string            `json:"id"`
+	Title   string            `json:"title"`
+	Line    int               `json:"line"`
 	Options []DocChoiceOption `json:"options"`
 }
 

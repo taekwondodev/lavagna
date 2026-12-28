@@ -14,7 +14,7 @@ lavagna view before.png after.png      # Visual comparison canvas
 lavagna view ./prototype-dir           # Sandboxed HTML prototype + viewport presets
 ```
 
-`lavagna` requires no session environment variables and no `close` command. Press `Ctrl/⌘+Enter` (or click the send button: **Approve & send**, **Request changes & send**, or **Send comments**) to send the compact JSON batch and terminate the process cleanly. Click **Cancel review** (or press `Ctrl+C` in the terminal) to emit `{"lavagna":"cancelled"}`; when notes, choices, or decisions are staged, the button first asks **Discard N notes?** (or **Discard N items?** when choices, decisions, or a direction flag are included) and needs a second click; Esc or clicking anywhere else keeps your work. Acceptance-criterion statuses loaded with `--findings` do not count as staged work. Pass `--within 10m` when running inside a bounded shell tool timeout to emit `{"lavagna":"timeout"}` cleanly instead of being killed.
+`lavagna` requires no session environment variables and no `close` command. Press `Ctrl/⌘+Enter` (or click the send button: **Approve & send**, **Request changes & send**, or **Send comments**) to send the compact JSON batch and terminate the process cleanly. Click **Cancel review** (or press `Ctrl+C` in the terminal) to emit `{"lavagna":"cancelled"}`; when notes, choices, or decisions are staged, the button first asks **Discard N notes?** (or **Discard N items?** when choices, decisions, or an overall-note flag are included) and needs a second click; Esc or clicking anywhere else keeps your work. Acceptance-criterion statuses loaded with `--findings` do not count as staged work. Pass `--within 10m` when running inside a bounded shell tool timeout to emit `{"lavagna":"timeout"}` cleanly instead of being killed.
 
 ## Guided workbench
 
@@ -27,13 +27,13 @@ The workbench is English-only and assumes no prior knowledge:
 - Removing a note or discarding a written draft shows a 5-second **Undo** toast. Only one draft is open at a time: opening another note, on any tab, closes the current draft with the same Undo, which brings it back on its own tab. Several removals stack, and Undo restores them newest first.
 - The theme follows the system `prefers-color-scheme`; `t` switches it for the current run only. Nothing is stored in the browser.
 
-Frequent actions stay within one or two clicks: approve with no notes (1, or `Ctrl/⌘+Enter`), comment on a line (2), comment on a range (3: line, `Shift`+line, **Add note**), comment on selected spec text (2), pick a decision option (1), pin a note on an image (2), triage a finding (1), mark an acceptance criterion (2, via **Details**), and jump to the next critical file (1, or `n`).
+Frequent actions stay within one or two clicks: approve with no notes (1, or `Ctrl/⌘+Enter`), comment on a line (2), comment on a range (3: line, `Shift`+line, **Add note**), comment on selected spec text (2), pick a decision option (1), pin a note on an image (2), flag the whole change (1), triage a finding (1), mark an acceptance criterion (2, via **Checklist**), and jump to the next critical file (1, or `n`).
 
 ## Direction & Critical-Path Guard
 
-The **Compass** guard appears in the UI as the **Overview** line under the top bar: one sentence (for example *2 files touch critical areas*) plus the session goal. **Details** (`c`) opens the drawer with *What needs attention*, *Where the changes are* (blast radius), the *Impact map*, project rules (**Must hold** / **Avoid**), acceptance criteria, and findings. It helps prevent session-to-session direction drift and accidental critical-path regressions:
+The **Compass** guard appears in the UI as the **Overview** line under the top bar, shown only when the run has a goal or a checklist. On Changes it summarizes the diff in one sentence (for example *2 files touch critical areas*); it always shows the goal (`--goal`, the findings `goal`, or `.lavagna.json` `direction`). **Checklist** (`c`) opens the drawer with what the reader must check: acceptance criteria, findings that Changes cannot show inline (no diff file, or a line outside the hunks), and project rules (**Must hold** / **Avoid**). Its label counts the criteria and findings still waiting for a decision. It helps prevent session-to-session direction drift and accidental critical-path regressions:
 
-- **Zero-config:** detects the Git root, scans standard docs (`CONTEXT.md`, `ARCHITECTURE.md`, `docs/ARCHITECTURE.md`, `AGENTS.md`, `README.md`), computes module blast radius, highlights changes touching dependencies, security/auth, persistence/schema, or public entrypoints/contracts, and renders an automatic SVG **Impact map** inside the Details drawer at zero LLM token cost.
+- **Zero-config:** detects the Git root and flags changed files touching dependencies, security/auth, persistence/schema, or public entrypoints/contracts. Each critical file says why on its card (for example **Security · path has "auth"** or **Public API · entry point**); **Next critical file** shows where you are (*· 2 of 5*). Built-in checks other than dependency manifests skip test files.
 - **Optional `.lavagna.json` at repo root:**
 
 ```json
@@ -45,7 +45,8 @@ The **Compass** guard appears in the UI as the **Overview** line under the top b
 }
 ```
 
-- **1-click direction flag:** mark the run **On track**, **Off scope** (`"drift"`), or **Risky** (`"critical-path"`), and tag any inline comment with **Fix**, **Question**, **Remove**, **Off scope**, or **Risky**. JSON values are unchanged.
+  Each `critical_paths` match shows as **Project rule** followed by the matching glob. Globs skip test files (`_test.go`, `.test.`, `.spec.`, top-level `test/` or `tests/`) unless the glob itself names tests, for example `internal/live/*_test.go`.
+- **Direction flag:** tag any note with **Fix**, **Question**, **Remove**, **Off scope** (`"drift"`), or **Risky** (`"critical-path"`); the overall note takes **Off scope** or **Risky** to flag the whole change. `direction` is the strongest flag on any note (`critical-path` over `drift`). JSON values are unchanged.
 
 ## Markdown specs, diagrams, and grilling
 
@@ -72,7 +73,7 @@ The **Compass** guard appears in the UI as the **Overview** line under the top b
 | `n` | Next critical file |
 | `s` | Toggle Unified / Side by side diff |
 | `f` | Toggle sidebar (file tree / contents / visual list) |
-| `c` | Toggle Overview details (rules, ACs, findings) |
+| `c` | Toggle the Checklist (criteria, findings, project rules) |
 | `/` | Focus file filter |
 | `Click` / `Shift+Click` | Comment on a diff line or line range |
 | `t` | Toggle Light / Dark theme for this run |

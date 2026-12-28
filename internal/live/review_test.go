@@ -37,7 +37,7 @@ func sampleBundle() *review.Bundle {
 		"+    println(\"hello\")",
 		"+}",
 	}, "\n"))
-	compass := review.BuildCompass("", "Keep main lean", files, nil)
+	compass := review.BuildCompass("", "Keep main lean", files)
 	findings := []review.Finding{
 		{ID: "F-1", Severity: "hard", Path: "main.go", Line: 3, Title: "Avoid println in production"},
 	}
@@ -250,9 +250,12 @@ func TestDiffWorkbenchEndToEndInBrowser(t *testing.T) {
 	// Triage inline finding F-1 as waive
 	p.MustEval(`document.querySelector('.finding-card[data-finding="F-1"] .mini-pill[data-value="waive"]').click()`, nil)
 
-	// Open the Details drawer, verify auto-generated SVG impact map, and mark AC-1 pass
+	// Flag the whole change as off scope: the inline Risky note still wins.
+	p.MustEval(`document.querySelector('.note-tags > button[data-tag="drift"]').click()`, nil)
+
+	// Open the Checklist (no Impact map any more) and mark AC-1 pass
 	p.MustEval(`document.querySelector('#compass-toggle').click()`, nil)
-	p.WaitFor(`!document.querySelector('#compass-drawer').hidden && document.querySelector('.compass-map-card svg') !== null`)
+	p.WaitFor(`!document.querySelector('#compass-drawer').hidden && document.querySelector('#compass-drawer svg') === null`)
 	p.MustEval(`document.querySelector('.ac-row[data-ac="AC-1"] .mini-pill[data-value="pass"]').click()`, nil)
 
 	// Submit via primary button

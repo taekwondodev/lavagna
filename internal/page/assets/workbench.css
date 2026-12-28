@@ -225,7 +225,7 @@ kbd {
 .kbd { margin-left: 2px; }
 .primary-btn .kbd kbd { background: transparent; border-color: currentColor; color: inherit; }
 
-/* Segmented controls (tabs, direction, verdict, view modes) */
+/* Segmented controls (tabs, verdict, view modes) */
 .seg {
   display: inline-flex;
   padding: 2px;
@@ -342,6 +342,7 @@ kbd {
   font-weight: 700;
 }
 .compass[data-tone="warn"] .compass-sentence { color: var(--warn); }
+.compass.no-sentence .compass-dot { display: none; }
 .compass-goal {
   font-size: 13px;
   color: var(--muted);
@@ -359,16 +360,6 @@ kbd {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-.direction-label {
-  font-size: 12.5px;
-  font-weight: 650;
-  color: var(--muted);
-}
-.route-group > button.on[data-direction="drift"],
-.route-group > button.on[data-direction="critical-path"] {
-  background: var(--warn-fill);
-  color: var(--on-warn);
 }
 .caret { font-size: 12px; }
 #compass-toggle[aria-expanded="true"] .caret { display: inline-block; transform: rotate(180deg); }
@@ -417,30 +408,6 @@ kbd {
   gap: 4px;
 }
 .drawer-list .label { font-weight: 700; }
-.signal-list li { color: var(--warn); }
-
-.blast-bar {
-  display: flex;
-  height: 10px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: var(--line-soft);
-  gap: 2px;
-  margin-bottom: 8px;
-}
-.blast-seg { height: 100%; min-width: 6px; background: var(--line-strong); }
-.blast-seg.shade-2 { background: var(--muted); }
-.blast-seg.critical { background: var(--warn-line); }
-.blast-legend {
-  display: grid;
-  gap: 3px;
-  font-size: 12.5px;
-  font-variant-numeric: tabular-nums;
-}
-.blast-item { display: flex; align-items: center; gap: 6px; }
-.blast-swatch { width: 9px; height: 9px; border-radius: 2px; background: var(--line-strong); flex-shrink: 0; }
-.blast-swatch.critical { background: var(--warn-line); }
-.blast-item .num { margin-left: auto; color: var(--muted); }
 
 .ac-list, .finding-deck { display: grid; gap: 6px; }
 .ac-row {
@@ -714,13 +681,15 @@ kbd {
 .diff-card-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   min-width: 0;
   font-family: var(--mono);
   font-size: 13px;
   font-weight: 650;
 }
 .diff-card-path {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1002,6 +971,7 @@ kbd {
   flex-wrap: wrap;
   font-size: 13px;
 }
+.finding-loc { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .sev-pill {
   font-size: 12px;
   font-weight: 750;
@@ -1075,10 +1045,17 @@ kbd {
 
 .verdict-group .short { display: none; }
 
+.note-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 260px;
+  min-width: 0;
+  max-width: 560px;
+}
 .note-input {
-  flex: 1 1 160px;
+  flex: 1 1 120px;
   min-width: 120px;
-  max-width: 420px;
   padding: 6px 10px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
@@ -1086,7 +1063,9 @@ kbd {
   font-size: 13px;
 }
 .note-input::placeholder { color: var(--muted); }
+.note-tags { display: flex; gap: 4px; flex-shrink: 0; }
 .note-toggle { display: none; }
+.jump-pos { font-variant-numeric: tabular-nums; }
 
 .send-badge {
   min-width: 20px;
@@ -1744,8 +1723,6 @@ kbd {
   background: var(--warn-soft);
   border-bottom: 1px solid var(--warn-line);
 }
-.compass-map-card { grid-column: 1 / -1; overflow-x: auto; }
-.compass-map-card .diagram-svg { margin-top: 4px; }
 .diagram-svg { display: block; max-width: none; height: auto; font-family: var(--sans); }
 .dg-neutral { --tone: var(--line-strong); --tone-soft: var(--surface); --tone-text: var(--ink); --tone-width: 1.2; }
 .dg-change { --tone: var(--accent); --tone-soft: var(--accent-soft); --tone-text: var(--ink); --tone-width: 1.4; }
@@ -1792,10 +1769,9 @@ kbd {
   .verdict-group .long { display: none; }
   .verdict-group .short { display: inline; }
   .note-toggle { display: inline-flex; }
-  .footer:not(.note-open) .note-input { display: none; }
-  .footer.note-open .note-input { order: 5; flex-basis: 100%; max-width: none; }
+  .footer:not(.note-open) .note-field { display: none; }
+  .footer.note-open .note-field { order: 5; flex-basis: 100%; max-width: none; }
   .footer-left { flex-wrap: wrap; }
-  .direction-label { display: none; }
   .topbar { padding: 8px 10px; }
   .compass, .footer { padding-left: 10px; padding-right: 10px; }
 }

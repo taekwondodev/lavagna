@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -55,15 +56,26 @@ func TestBuildCompassZeroConfigAndLavagnaJSON(t *testing.T) {
 		{Path: "internal/auth/token.go", Status: "A", Adds: 25, Dels: 0},
 	}
 
-	c := BuildCompass(dir, "Tighten review flow", files, nil)
-	if c.Direction != "Keep the CLI simple and fast." || c.Source != "CONTEXT.md" {
-		t.Fatalf("zero-config direction: %+v", c)
+	// Project docs no longer stand in for the session goal.
+	c := BuildCompass(dir, "Tighten review flow", files)
+	if c.Direction != "" || c.Source != "" || c.Goal != "Tighten review flow" {
+		t.Fatalf("zero-config goal: %+v", c)
 	}
-	if c.Scope != "critical" || c.CriticalFiles != 2 {
-		t.Fatalf("expected critical scope with 2 critical files (go.mod + auth/token.go), got %+v", c)
+	if c.Scope != "critical" || c.CriticalFiles != 2 || c.Areas != 3 {
+		t.Fatalf("expected critical scope with 2 critical files (go.mod + auth/token.go) in 3 areas, got %+v", c)
 	}
 	if !files[0].Critical || !files[2].Critical || files[1].Critical {
 		t.Fatalf("unexpected critical classification: %+v", files)
+	}
+	wantRisks := [][]Risk{
+		{{Tag: "dependency", Why: "manifest"}},
+		nil,
+		{{Tag: "security", Why: `path has "auth"`}},
+	}
+	for i, want := range wantRisks {
+		if !slices.Equal(files[i].Risks, want) {
+			t.Errorf("%s: risks = %+v, want %+v", files[i].Path, files[i].Risks, want)
+		}
 	}
 
 	// Now add .lavagna.json marking internal/live/** as critical path
@@ -71,34 +83,56 @@ func TestBuildCompassZeroConfigAndLavagnaJSON(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".lavagna.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	c2 := BuildCompass(dir, "", files, nil)
-	if !c2.ConfigPresent || c2.Direction != "Zero-dep local workbench" || c2.CriticalFiles != 3 {
-		t.Fatalf("expected .lavagna.json to override direction and flag internal/live: %+v", c2)
+	c2 := BuildCompass(dir, "", files)
+	if !c2.ConfigPresent || c2.Direction != "Zero-dep local workbench" || c2.Source != ".lavagna.json" || c2.CriticalFiles != 3 {
+		t.Fatalf("expected .lavagna.json to set direction and flag internal/live: %+v", c2)
 	}
-	if !files[1].Critical {
-		t.Fatalf("expected internal/live/server.go to match internal/live/**")
+	if want := []Risk{{Tag: "critical-path", Why: "internal/live/**"}}; !slices.Equal(files[1].Risks, want) {
+		t.Fatalf("internal/live/server.go: risks = %+v, want %+v", files[1].Risks, want)
 	}
-	if len(c2.BlastRadius) != 3 {
-		t.Fatalf("expected 3 blast-radius areas, got %+v", c2.BlastRadius)
-	}
-	if got := strings.Count(c2.MapSVG, `<rect class="dg-box"`); got != 4 {
-		t.Fatalf("expected exactly 4 nodes (root + 3 areas, zero orphan nodes), got %d:\n%s", got, c2.MapSVG)
-	}
-	if !strings.Contains(c2.MapSVG, `<g class="dg-problem"><rect class="dg-group"`) || !strings.Contains(c2.MapSVG, `>Critical areas</text>`) {
-		t.Fatalf("expected dg-problem Critical areas group without raw '!', got:\n%s", c2.MapSVG)
-	}
+}
 
-	// Regression: area names containing arrows, HTML tags, or ::: must render safely without hijacking diagram syntax
-	tricky := []DiffFile{
-		{Path: "src/a->b/x.go", Status: "A", Adds: 10},
-		{Path: "src/<script>:::c/y.go", Status: "M", Adds: 5},
+func TestRiskReasonsNameTheRuleThatFired(t *testing.T) {
+	for _, c := range []struct {
+		path string
+		want []Risk
+	}{
+		{"main.go", []Risk{{"contract", "entry point"}}},
+		{"cmd/tool/run.go", []Risk{{"contract", "under cmd/"}}},
+		{".github/workflows/ci.yml", []Risk{{"contract", "CI workflow"}}},
+		{"SECURITY.md", []Risk{{"security", "security policy"}}},
+		{"db/001_init.sql", []Risk{{"persistence", "SQL file"}}},
+		{"internal/store/x.go", []Risk{{"persistence", `path has "store"`}}},
+		{"requirements-dev.txt", []Risk{{"dependency", "manifest"}}},
+		// Dependency manifests count even under a test directory.
+		{"tests/requirements.txt", []Risk{{"dependency", "manifest"}}},
+		{"internal/auth/token_test.go", nil},
+		{"README.md", nil},
+	} {
+		if got := classifyPath(c.path, nil); !slices.Equal(got, c.want) {
+			t.Errorf("%s: risks = %+v, want %+v", c.path, got, c.want)
+		}
 	}
-	c3 := BuildCompass(dir, "", tricky, nil)
-	if got := strings.Count(c3.MapSVG, `<rect class="dg-box"`); got != 3 {
-		t.Fatalf("tricky area names corrupted node count (got %d, want 3):\n%s", got, c3.MapSVG)
+}
+func TestConfiguredGlobsSkipTestsUnlessTheyNameTests(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `{"critical_paths":["internal/live/**","internal/rex/*_test.go","web/**/*.spec.ts","src/**/*.test.js","tests/**"]}`
+	if err := os.WriteFile(filepath.Join(dir, ".lavagna.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(c3.MapSVG, "<script>") {
-		t.Fatalf("unescaped script tag in Compass SVG:\n%s", c3.MapSVG)
+	files := []DiffFile{
+		{Path: "internal/live/server.go"},
+		{Path: "internal/live/ui_test.go"},
+		{Path: "internal/rex/rex_test.go"},
+		{Path: "web/app/form.spec.ts"},
+		{Path: "src/ui/menu.test.js"},
+		{Path: "tests/e2e/run.py"},
+	}
+	BuildCompass(dir, "", files)
+	for i, want := range []bool{true, false, true, true, true, true} {
+		if files[i].Critical != want {
+			t.Errorf("%s: critical = %v, want %v", files[i].Path, files[i].Critical, want)
+		}
 	}
 }
 

@@ -122,16 +122,12 @@ func Load(req Request) (*Bundle, error) {
 		bundle.Payload.Branch = gitInfo.Branch
 	}
 
-	var relDocPaths []string
 	if len(docTargets) > 0 {
 		docs, err := loadDocs(cwd, gitInfo.Root, docTargets, req.Stdin)
 		if err != nil {
 			return nil, err
 		}
 		bundle.Payload.Docs = docs
-		for _, d := range docs {
-			relDocPaths = append(relDocPaths, d.Path)
-		}
 	}
 
 	if len(visualTargets) > 0 {
@@ -148,8 +144,8 @@ func Load(req Request) (*Bundle, error) {
 	if bundle.Payload.Diff != nil {
 		diffFiles = bundle.Payload.Diff.Files
 	}
-	bundle.Payload.Compass = BuildCompass(gitInfo.Root, goal, diffFiles, relDocPaths)
-	// Sync updated Critical/RiskTags back onto Payload.Diff.Files (slice shares backing array).
+	// BuildCompass sets Critical and Risks in place: diffFiles shares Payload.Diff.Files' backing array.
+	bundle.Payload.Compass = BuildCompass(gitInfo.Root, goal, diffFiles)
 	bundle.Payload.ACs = acs
 	bundle.Payload.Findings = findings
 	bundle.Payload.Title = buildTitle(req.Title, bundle.Payload)

@@ -17,12 +17,20 @@
   };
 
   const RISK_LABEL = {
-    "critical-path": "Critical",
+    "critical-path": "Project rule",
     dependency: "Dependencies",
     security: "Security",
     persistence: "Data / schema",
     contract: "Public API",
   };
+
+  const RISK_TITLE = {
+    "critical-path": "Listed under critical_paths in .lavagna.json",
+  };
+  const RISK_TITLE_BUILTIN = "Flagged by a built-in check on the file path";
+
+  // Note tags that change course, strongest last.
+  const DIRECTION_RANK = { drift: 1, "critical-path": 2 };
 
   const STATUS_LABEL = { A: "Added", M: "Modified", D: "Deleted", R: "Renamed" };
 
@@ -62,7 +70,7 @@
     collapsedFiles: new Set(),
     verdict: "approve",
     verdictTouched: false,
-    direction: "on-track",
+    noteTag: "", // tag on the overall note: "" | drift | critical-path
     diffComments: [], // {id, path, side, startLine, endLine, tag, comment}
     docComments: [], // {id, file, startLine, endLine, quote, tag, comment}
     choices: {},
@@ -70,6 +78,7 @@
     pick: "",
     findingDecisions: {}, // id -> {decision, note}
     acStatus: {}, // id -> pass|fail|na
+    checklistFindings: [], // findings Changes cannot show inline
     composer: null, // {path, side, startLine, endLine, tag, text}
     docComposer: null, // {file, startLine, endLine, quote, tag, text}
     pinComposer: null, // {target, visualID, x, y, tag, text, imgSrc}
@@ -194,6 +203,7 @@
       }
       // Statuses loaded with the review are not the reader's work yet.
       state.acInitial = { ...state.acStatus };
+      state.checklistFindings = (state.payload.findings || []).filter((f) => !findingAnchored(f));
 
       const tabs = availableTabs();
       state.activeTab = tabs[0]?.id || "diff";
@@ -272,59 +282,81 @@
     updateFooter();
   }
 
-  // ---------- Overview (Compass) ----------
+  // ---------- Overview (Compass) and Checklist ----------
 
+  // Only diffs get a summary sentence: in Document and Visuals it would just
+  // restate the tab.
   function overviewSentence() {
     const p = state.payload;
     const c = p.compass || {};
-    if (p.diff) {
-      const total = c.totalFiles || (p.diff.files || []).length;
-      if (total === 0) return { text: "No changes in this range", tone: "" };
-      if (c.criticalFiles > 0) {
-        return { text: plural(c.criticalFiles, "file touches", "files touch") + " critical areas", tone: "warn" };
-      }
-      if (c.scope === "wide") {
-        const blast = c.blastRadius || [];
-        const areas = blast.some((m) => m.area === "other") ? blast.length + "+" : String(blast.length);
-        return { text: "Wide change · " + areas + " areas, " + plural(total, "file", "files"), tone: "" };
-      }
-      return { text: "Small change · " + plural(total, "file", "files"), tone: "" };
+    if (!p.diff) return null;
+    const total = c.totalFiles || (p.diff.files || []).length;
+    if (total === 0) return { text: "No changes in this range", tone: "" };
+    if (c.criticalFiles > 0) {
+      return { text: plural(c.criticalFiles, "file touches", "files touch") + " critical areas", tone: "warn" };
     }
-    if (p.docs && p.docs.length) {
-      return { text: plural(p.docs.length, "document", "documents") + " to review", tone: (c.signals || []).length ? "warn" : "" };
+    if (c.scope === "wide") {
+      return { text: "Wide change · " + plural(c.areas || 0, "area", "areas") + ", " + plural(total, "file", "files"), tone: "" };
     }
-    if (p.visuals && p.visuals.length) {
-      return { text: plural(p.visuals.length, "visual", "visuals") + " to review", tone: "" };
-    }
-    return { text: "Nothing to review", tone: "" };
+    return { text: "Small change · " + plural(total, "file", "files"), tone: "" };
   }
 
-  function drawerHasContent() {
-    const p = state.payload;
-    const c = p.compass || {};
+  function diffFileByPath(path) {
+    const clean = String(path || "").replace(/^\.\//, "");
+    return (state.payload.diff?.files || []).find((f) => f.path === clean) || null;
+  }
+
+  // A finding is anchored when Changes shows it inline: its file renders hunks
+  // and, for a line finding, that line is one of the new-side rows.
+  function findingAnchored(f) {
+    const file = f.path ? diffFileByPath(f.path) : null;
+    if (!file || file.binary || file.truncated || !(file.hunks || []).length) return false;
+    if (!f.line) return true;
+    return file.hunks.some((h) => (h.lines || []).some((l) => l.newLine === f.line));
+  }
+
+  function checklistHasContent() {
+    const c = state.payload.compass || {};
     return Boolean(
-      (c.signals && c.signals.length) ||
-      (c.blastRadius && c.blastRadius.length) ||
-      (c.invariants && c.invariants.length) ||
-      (c.avoid && c.avoid.length) ||
-      (c.compassDocs && c.compassDocs.length) ||
-      c.mapSvg ||
-      (p.acs && p.acs.length) ||
-      (p.findings && p.findings.length)
+      (state.payload.acs || []).length ||
+      state.checklistFindings.length ||
+      (c.invariants || []).length ||
+      (c.avoid || []).length
     );
+  }
+
+  // Criteria and findings still waiting for the reader's decision.
+  function checklistRemaining() {
+    const acs = (state.payload.acs || []).filter((ac) => !state.acStatus[ac.id]).length;
+    const findings = state.checklistFindings.filter((f) => !state.findingDecisions[f.id]?.decision).length;
+    return acs + findings;
+  }
+
+  function updateChecklistLabel() {
+    if ($("compass-toggle").hidden) return;
+    const n = checklistRemaining();
+    const text = n > 0 ? "Checklist · " + n + " to check" : "Checklist";
+    const label = $("compass-toggle-label");
+    if (label.textContent !== text) label.textContent = text;
   }
 
   function renderCompass() {
     const p = state.payload;
     const c = p.compass || {};
     const bar = $("compass");
-    bar.hidden = false;
+    const goal = c.goal || c.direction || "";
+    const has = checklistHasContent();
+    $("compass-toggle").hidden = !has;
+    bar.hidden = !goal && !has;
+    if (bar.hidden) return;
 
     const s = overviewSentence();
-    $("compass-sentence").textContent = s.text;
-    bar.dataset.tone = s.tone;
+    const sentence = $("compass-sentence");
+    sentence.hidden = !s;
+    sentence.textContent = s ? s.text : "";
+    bar.dataset.tone = s ? s.tone : "";
+    bar.classList.toggle("no-sentence", !s);
 
-    const goal = c.goal || c.direction || "";
     const goalEl = $("compass-goal");
     if (goal) {
       const from = !c.goal && c.source ? " (from " + c.source + ")" : "";
@@ -335,12 +367,8 @@
       goalEl.hidden = true;
     }
 
-    const toggleBtn = $("compass-toggle");
-    const has = drawerHasContent();
-    toggleBtn.hidden = !has;
     if (has) {
-      const toCheck = (p.acs || []).length + (p.findings || []).length;
-      $("compass-toggle-label").textContent = toCheck > 0 ? "Details · " + toCheck + " to check" : "Details";
+      updateChecklistLabel();
       renderCompassDrawer();
     }
   }
@@ -354,67 +382,13 @@
     $("compass-toggle").setAttribute("aria-expanded", String(open));
   }
 
+  // The Checklist holds only what the reader must check: criteria, findings
+  // that Changes cannot show inline, and the project's own rules.
   function renderCompassDrawer() {
     const p = state.payload;
     const c = p.compass || {};
     const drawer = $("compass-drawer");
     drawer.innerHTML = "";
-
-    if (c.signals && c.signals.length) {
-      drawer.appendChild(el("div", { class: "drawer-card" }, [
-        el("h3", { text: "What needs attention" }),
-        el("p", { class: "card-sub", text: "Detected automatically from the changed files." }),
-        el("ul", { class: "drawer-list signal-list" }, c.signals.map((sig) => el("li", { text: sig }))),
-      ]));
-    }
-
-    const blast = c.blastRadius || [];
-    if (blast.length) {
-      const totalChurn = blast.reduce((acc, m) => acc + Math.max(1, m.adds + m.dels), 0);
-      const barEl = el("div", { class: "blast-bar", "aria-hidden": "true" });
-      const legend = el("div", { class: "blast-legend" });
-      blast.forEach((m, i) => {
-        const w = Math.max(4, Math.round((Math.max(1, m.adds + m.dels) / totalChurn) * 100));
-        const seg = el("div", {
-          class: "blast-seg " + (m.criticalCount > 0 ? "critical" : (i % 2 ? "shade-2" : "")),
-          title: m.area + ": " + plural(m.files, "file", "files") + " (+" + m.adds + " / −" + m.dels + ")",
-        });
-        seg.style.width = w + "%";
-        barEl.appendChild(seg);
-        legend.appendChild(el("div", { class: "blast-item" }, [
-          el("span", { class: "blast-swatch" + (m.criticalCount > 0 ? " critical" : "") }),
-          el("span", { text: m.area + (m.criticalCount > 0 ? " · critical" : "") }),
-          el("span", { class: "num", text: plural(m.files, "file", "files") + " · +" + m.adds + " −" + m.dels }),
-        ]));
-      });
-      drawer.appendChild(el("div", { class: "drawer-card" }, [
-        el("h3", { text: "Where the changes are" }),
-        barEl,
-        legend,
-      ]));
-    }
-
-    if (c.mapSvg) {
-      drawer.appendChild(el("div", { class: "drawer-card compass-map-card" }, [
-        el("h3", { text: "Impact map" }),
-        el("div", { html: c.mapSvg }),
-      ]));
-    }
-
-    const rules = [];
-    (c.invariants || []).forEach((inv) => rules.push(el("li", {}, [el("span", { class: "label", text: "Must hold: " }), inv])));
-    (c.avoid || []).forEach((av) => rules.push(el("li", {}, [el("span", { class: "label", text: "Avoid: " }), av])));
-    if (!c.configPresent && c.compassDocs) {
-      c.compassDocs.slice(0, 4).forEach((d) => {
-        rules.push(el("li", { text: d.path + (d.summary ? " — " + d.summary : "") }));
-      });
-    }
-    if (rules.length) {
-      drawer.appendChild(el("div", { class: "drawer-card" }, [
-        el("h3", { text: c.configPresent ? "Project rules (.lavagna.json)" : "Project docs" }),
-        el("ul", { class: "drawer-list" }, rules),
-      ]));
-    }
 
     if (p.acs && p.acs.length) {
       const acList = el("div", { class: "ac-list" });
@@ -453,13 +427,24 @@
       ]));
     }
 
-    if (p.findings && p.findings.length) {
+    if (state.checklistFindings.length) {
       const deck = el("div", { class: "finding-deck" });
-      p.findings.forEach((f) => deck.appendChild(renderFindingCard(f, true)));
+      state.checklistFindings.forEach((f) => deck.appendChild(renderFindingCard(f, true)));
       drawer.appendChild(el("div", { class: "drawer-card" }, [
-        el("h3", { text: "Findings (" + p.findings.length + ")" }),
-        el("p", { class: "card-sub", text: "Issues an automated review raised. Decide what the agent should do with each." }),
+        el("h3", { text: "Findings (" + state.checklistFindings.length + ")" }),
+        el("p", { class: "card-sub", text: "Issues an automated review raised outside the changed lines. Decide what the agent should do with each." }),
         deck,
+      ]));
+    }
+
+    const rules = [];
+    (c.invariants || []).forEach((inv) => rules.push(el("li", {}, [el("span", { class: "label", text: "Must hold: " }), inv])));
+    (c.avoid || []).forEach((av) => rules.push(el("li", {}, [el("span", { class: "label", text: "Avoid: " }), av])));
+    if (rules.length) {
+      drawer.appendChild(el("div", { class: "drawer-card" }, [
+        el("h3", { text: "Project rules" }),
+        el("p", { class: "card-sub", text: "From .lavagna.json. Check that the change keeps them." }),
+        el("ul", { class: "drawer-list" }, rules),
       ]));
     }
   }
@@ -474,13 +459,10 @@
       el("span", { text: f.title }),
     ]);
     if (compact && f.path) {
-      head.appendChild(el("button", {
-        type: "button",
-        class: "mini-pill",
-        title: "Show in Changes",
-        text: f.path + (f.line ? ":" + f.line : ""),
-        onclick: () => jumpToFile(f.path),
-      }));
+      const loc = f.path + (f.line ? ":" + f.line : "");
+      head.appendChild(diffFileByPath(f.path)
+        ? el("button", { type: "button", class: "mini-pill", title: "Show in Changes", text: loc, onclick: () => jumpToFile(f.path) })
+        : el("span", { class: "finding-loc", title: "This file is not in the diff", text: loc }));
     }
     card.appendChild(head);
     if (f.detail) card.appendChild(el("p", { class: "finding-detail", text: f.detail }));
@@ -824,12 +806,6 @@
     state[kind] = null;
     refreshView();
     if ((draft.text || "").trim()) offerDraftUndo({ kind, draft });
-  }
-
-  function noteAdded(tag) {
-    if (tag === "drift" && state.direction === "on-track") setDirection("drift");
-    if (tag === "critical-path" && state.direction === "on-track") setDirection("critical-path");
-    autoSuggestChanges();
   }
 
   function focusComposer(root) {
@@ -1405,7 +1381,7 @@
     };
     state.visualPins.push(pin);
     state.pinComposer = null;
-    noteAdded(pin.tag);
+    autoSuggestChanges();
     refreshView();
     // The note shows at once; its crop uploads in the background and submit waits for it.
     state.pendingCrops.push(capturePinCrop(pc.imgSrc, pc.x, pc.y, pc.imgEl).then((id) => { pin.crop = id; }));
@@ -1801,7 +1777,7 @@
       comment: text,
     });
     state.docComposer = null;
-    noteAdded(c.tag);
+    autoSuggestChanges();
     refreshView();
   }
 
@@ -1876,9 +1852,9 @@
           type: "button",
           class: "ghost-btn compact",
           id: "next-critical-btn",
-          title: "Jump to the next file in a critical area (n)",
+          title: "Jump to the next critical file (n). Each file says why it is critical.",
           onclick: () => jumpNext((f) => f.critical, false),
-        }, ["Next critical file", kbd("n")]),
+        }, ["Next critical file", el("span", { class: "jump-pos", id: "next-critical-pos" }), kbd("n")]),
         collapseAllBtn,
       ]),
     ]));
@@ -2054,8 +2030,12 @@
         title: file.path,
       }),
     ];
-    (file.riskTags || []).forEach((t) => {
-      titleChildren.push(el("span", { class: "risk-pill", text: RISK_LABEL[t] || t }));
+    (file.risks || []).forEach((r) => {
+      titleChildren.push(el("span", {
+        class: "risk-pill",
+        title: RISK_TITLE[r.tag] || RISK_TITLE_BUILTIN,
+        text: (RISK_LABEL[r.tag] || r.tag) + " · " + r.why,
+      }));
     });
 
     const collapseBtn = el("button", {
@@ -2186,6 +2166,7 @@
     list.innerHTML = "";
     if (diffView) diffView.sidebarItems.clear();
     const files = filteredFiles();
+    updateCriticalPos();
     if (!files.length) {
       list.appendChild(el("div", { class: "side-empty", text: "No files match this filter." }));
       return;
@@ -2219,7 +2200,7 @@
           dir && el("div", { class: "file-dir", text: dir }),
         ]),
         el("div", { class: "file-badges" }, [
-          f.critical && el("span", { class: "critical-tag", title: "Touches a critical area", text: "Critical" }),
+          f.critical && el("span", { class: "critical-tag", title: "Critical: " + riskSummary(f), text: "Critical" }),
           f.findingCount > 0 && el("span", { class: "find-tag", title: plural(f.findingCount, "finding", "findings"), text: String(f.findingCount) }),
           cCount > 0 && el("span", { class: "cnt-tag", title: plural(cCount, "note", "notes"), text: String(cCount) }),
         ]),
@@ -2235,6 +2216,24 @@
     diffView.sidebarItems.forEach((btn, p) => {
       btn.classList.toggle("active", p === path);
     });
+    updateCriticalPos();
+  }
+
+  function riskSummary(file) {
+    return (file.risks || []).map((r) => (RISK_LABEL[r.tag] || r.tag) + " (" + r.why + ")").join(", ");
+  }
+
+  // Where the reader is among the critical files the filter leaves visible.
+  function updateCriticalPos() {
+    const pos = $("next-critical-pos");
+    if (!pos) return;
+    const files = filteredFiles();
+    const critical = files.filter((f) => f.critical);
+    const active = files[state.activeFileIdx];
+    const at = active && active.critical ? critical.indexOf(active) : -1;
+    let text = "";
+    if (critical.length) text = " · " + (at >= 0 ? (at + 1) + " of " + critical.length : plural(critical.length, "file", "files"));
+    if (pos.textContent !== text) pos.textContent = text;
   }
 
   function renderDiffContent() {
@@ -2535,7 +2534,7 @@
       comment: text,
     });
     state.composer = null;
-    noteAdded(c.tag);
+    autoSuggestChanges();
     refreshView();
   }
 
@@ -2561,6 +2560,8 @@
         b.setAttribute("aria-pressed", String(on));
       });
       setCardCollapsed(clean, false);
+      const idx = filteredFiles().findIndex((f) => f.path === clean);
+      if (idx >= 0) state.activeFileIdx = idx;
       renderFileTree();
       syncDiffFilter();
       setActiveSidebarFile(clean);
@@ -2593,14 +2594,24 @@
     }
   }
 
-  function setDirection(dir) {
-    state.direction = dir;
-    document.querySelectorAll(".route-group > button").forEach((b) => {
-      const on = b.dataset.direction === dir;
+  // Direction is not a separate input: it is the strongest course-changing tag
+  // on any note, including the overall note.
+  function reviewDirection() {
+    let best = state.noteTag || "";
+    for (const n of [...state.diffComments, ...state.docComments, ...state.visualPins]) {
+      if ((DIRECTION_RANK[n.tag] || 0) > (DIRECTION_RANK[best] || 0)) best = n.tag;
+    }
+    return best || "on-track";
+  }
+
+  function setNoteTag(tag) {
+    state.noteTag = state.noteTag === tag ? "" : tag;
+    document.querySelectorAll(".note-tags > button").forEach((b) => {
+      const on = b.dataset.tag === state.noteTag;
       b.classList.toggle("on", on);
       b.setAttribute("aria-pressed", String(on));
     });
-    if (dir !== "on-track") autoSuggestChanges();
+    if (state.noteTag) autoSuggestChanges();
     updateFooter();
   }
 
@@ -2610,8 +2621,8 @@
     const findings = Object.keys(state.findingDecisions).length;
     const initial = state.acInitial || {};
     const acs = new Set([...Object.keys(state.acStatus), ...Object.keys(initial)].filter((id) => state.acStatus[id] !== initial[id])).size;
-    const direction = state.direction !== "on-track" ? 1 : 0;
-    return { notes, choices, findings, acs, direction, total: notes + choices + findings + acs + direction };
+    const flag = state.noteTag ? 1 : 0;
+    return { notes, choices, findings, acs, flag, total: notes + choices + findings + acs + flag };
   }
 
   function stagedNoun(c) {
@@ -2624,7 +2635,7 @@
     if (c.choices) parts.push(plural(c.choices, "choice", "choices"));
     if (c.findings) parts.push(plural(c.findings, "finding decision", "finding decisions"));
     if (c.acs) parts.push(plural(c.acs, "criterion", "criteria"));
-    if (c.direction) parts.push("direction: " + (state.direction === "drift" ? "off scope" : "risky"));
+    if (c.flag) parts.push("flagged " + (state.noteTag === "drift" ? "off scope" : "risky"));
     return parts.join(" · ");
   }
 
@@ -2684,6 +2695,7 @@
       if (c.total === 0) disarmCancel();
       else $("cancel-btn").textContent = "Discard " + stagedNoun(c) + "?";
     }
+    updateChecklistLabel();
     updateHint();
   }
 
@@ -2700,7 +2712,7 @@
       const noteEl = $("overall-note");
       const payload = {
         verdict: state.verdict,
-        direction: state.direction,
+        direction: reviewDirection(),
         note: noteEl && typeof noteEl.value === "string" ? noteEl.value.trim() : "",
         diff: state.diffComments.map((c) => ({
           path: c.path,
@@ -2847,8 +2859,8 @@
       if (open) $("overall-note").focus();
     });
 
-    document.querySelectorAll(".route-group > button").forEach((b) => {
-      b.addEventListener("click", () => setDirection(b.dataset.direction));
+    document.querySelectorAll(".note-tags > button").forEach((b) => {
+      b.addEventListener("click", () => setNoteTag(b.dataset.tag));
     });
 
     document.querySelectorAll(".verdict-group > button").forEach((b) => {

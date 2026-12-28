@@ -31,14 +31,8 @@
         </div>
       </div>
       <div class="compass-right">
-        <span class="direction-label" id="direction-label">Direction</span>
-        <div class="seg route-group" role="group" aria-labelledby="direction-label">
-          <button type="button" class="on" data-direction="on-track" aria-pressed="true" title="The change stays on the stated goal">On track</button>
-          <button type="button" data-direction="drift" aria-pressed="false" title="The change drifts from the goal or grows its scope">Off scope</button>
-          <button type="button" data-direction="critical-path" aria-pressed="false" title="The change puts critical files at risk">Risky</button>
-        </div>
-        <button type="button" class="ghost-btn compact" id="compass-toggle" aria-expanded="false" aria-controls="compass-drawer" title="Show details: risks, project rules, acceptance criteria, findings (c)">
-          <span id="compass-toggle-label">Details</span>
+        <button type="button" class="ghost-btn compact" id="compass-toggle" aria-expanded="false" aria-controls="compass-drawer" title="Show the checklist: acceptance criteria, findings, project rules (c)">
+          <span id="compass-toggle-label">Checklist</span>
           <span class="kbd"><kbd>c</kbd></span>
           <span class="caret" aria-hidden="true">▾</span>
         </button>
@@ -60,8 +54,14 @@
           <button type="button" data-verdict="changes" title="Ask the agent to change something"><span class="long">Request changes</span><span class="short">Changes</span></button>
           <button type="button" data-verdict="comment" title="Send notes without approving or blocking"><span class="long">Comment only</span><span class="short">Comment</span></button>
         </div>
-        <button type="button" class="ghost-btn compact note-toggle" id="note-toggle" aria-expanded="false" aria-controls="overall-note">Overall note</button>
-        <input type="text" class="note-input" id="overall-note" placeholder="Note (optional)" aria-label="Note for the agent (optional)">
+        <button type="button" class="ghost-btn compact note-toggle" id="note-toggle" aria-expanded="false" aria-controls="note-field">Overall note</button>
+        <div class="note-field" id="note-field">
+          <input type="text" class="note-input" id="overall-note" placeholder="Note (optional)" aria-label="Note for the agent (optional)">
+          <div class="note-tags" role="group" aria-label="Flag the whole change">
+            <button type="button" class="tag-chip" data-tag="drift" aria-pressed="false" title="Flag the whole change: it drifts from the goal or grows its scope">Off scope</button>
+            <button type="button" class="tag-chip" data-tag="critical-path" aria-pressed="false" title="Flag the whole change: it puts critical files at risk">Risky</button>
+          </div>
+        </div>
       </div>
       <button type="button" class="primary-btn" id="send-btn" title="Send your review to the agent and close (Ctrl/⌘+Enter)">
         <span id="send-label">Approve &amp; send</span>
@@ -84,7 +84,7 @@
       <div class="shortcuts-grid">
         <div><kbd>⌃</kbd> <kbd>↩</kbd></div><div>Send the review and close</div>
         <div><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></div><div>Switch to Changes / Document / Visuals</div>
-        <div><kbd>c</kbd></div><div>Show or hide details (risks, rules, criteria, findings)</div>
+        <div><kbd>c</kbd></div><div>Show or hide the checklist (criteria, findings, project rules)</div>
         <div><kbd>f</kbd></div><div>Show or hide the side list</div>
         <div><kbd>t</kbd></div><div>Switch light / dark theme</div>
         <div><kbd>Esc</kbd></div><div>Close the open note or window</div>

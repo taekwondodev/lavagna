@@ -191,7 +191,7 @@ func TestRepoLavagnaJSONCompassLoadsAndFlagsCriticalPaths(t *testing.T) {
 		{Path: "internal/live/server.go", Status: "M", Adds: 10},
 		{Path: "README.md", Status: "M", Adds: 2},
 	}
-	c := review.BuildCompass(".", "", files, nil)
+	c := review.BuildCompass(".", "", files)
 	if !c.ConfigPresent || c.Source != ".lavagna.json" {
 		t.Fatalf("expected repo .lavagna.json to load: %+v", c)
 	}

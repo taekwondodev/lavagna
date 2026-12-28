@@ -2,25 +2,12 @@ package review
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
-
-	"github.com/taekwondodev/lavagna/internal/diagram"
 )
-
-var compassDocCandidates = []string{
-	"CONTEXT.md",
-	"ARCHITECTURE.md",
-	"docs/ARCHITECTURE.md",
-	"AGENTS.md",
-	"CLAUDE.md",
-	"README.md",
-}
 
 var dependencyFiles = map[string]bool{
 	"go.mod":            true,
@@ -39,9 +26,9 @@ var dependencyFiles = map[string]bool{
 	"requirements.txt":  true,
 }
 
-// BuildCompass constructs the Direction & Critical-Path guard from repo config,
-// standard project docs, and deterministic signals on the touched files.
-func BuildCompass(repoRoot, goal string, files []DiffFile, docPaths []string) Compass {
+// BuildCompass constructs the Direction & Critical-Path guard from the goal,
+// repo-root .lavagna.json, and deterministic risk reasons on the touched files.
+func BuildCompass(repoRoot, goal string, files []DiffFile) Compass {
 	c := Compass{
 		Goal:  strings.TrimSpace(goal),
 		Scope: "focused",
@@ -58,183 +45,31 @@ func BuildCompass(repoRoot, goal string, files []DiffFile, docPaths []string) Co
 			c.CriticalPaths = cfg.CriticalPaths
 			c.Source = ".lavagna.json"
 		}
-		c.CompassDocs = discoverCompassDocs(repoRoot)
-		if c.Direction == "" && len(c.CompassDocs) > 0 {
-			for _, d := range c.CompassDocs {
-				if d.Summary != "" {
-					c.Direction = d.Summary
-					c.Source = d.Path
-					break
-				}
-			}
-		}
 	}
 
-	areaMap := map[string]*ModuleChurn{}
-	signalSet := map[string]bool{}
-	var signals []string
-	addSignal := func(s string) {
-		if !signalSet[s] {
-			signalSet[s] = true
-			signals = append(signals, s)
-		}
-	}
-
+	areas := map[string]bool{}
 	for i := range files {
 		f := &files[i]
-		tags, critical := classifyPath(f.Path, cfg.CriticalPaths)
-		f.RiskTags = tags
-		f.Critical = critical
+		f.Risks = classifyPath(f.Path, cfg.CriticalPaths)
+		f.Critical = len(f.Risks) > 0
 
 		c.TotalFiles++
 		c.TotalAdds += f.Adds
 		c.TotalDels += f.Dels
-		if critical {
+		if f.Critical {
 			c.CriticalFiles++
 		}
-		for _, tag := range tags {
-			switch tag {
-			case "critical-path":
-				addSignal("Changes files listed as critical in .lavagna.json")
-			case "dependency":
-				addSignal("Changes dependencies or manifests")
-			case "security":
-				addSignal("Touches security or authentication code")
-			case "persistence":
-				addSignal("Touches stored data, schemas, or state")
-			case "contract":
-				addSignal("Touches entry points or public contracts")
-			}
-		}
-
-		area := moduleArea(f.Path)
-		mc := areaMap[area]
-		if mc == nil {
-			mc = &ModuleChurn{Area: area}
-			areaMap[area] = mc
-		}
-		mc.Files++
-		mc.Adds += f.Adds
-		mc.Dels += f.Dels
-		if critical {
-			mc.CriticalCount++
-		}
+		areas[moduleArea(f.Path)] = true
 	}
+	c.Areas = len(areas)
 
-	for _, dp := range docPaths {
-		tags, critical := classifyPath(dp, cfg.CriticalPaths)
-		if critical {
-			addSignal("Document in a critical area: " + dp)
-		}
-		for _, tag := range tags {
-			if tag == "security" {
-				addSignal("Touches security or authentication code")
-			}
-		}
-	}
-
-	blast := make([]ModuleChurn, 0, len(areaMap))
-	for _, mc := range areaMap {
-		blast = append(blast, *mc)
-	}
-	slices.SortFunc(blast, func(a, b ModuleChurn) int {
-		ca, cb := a.Adds+a.Dels, b.Adds+b.Dels
-		if ca != cb {
-			return cb - ca
-		}
-		return strings.Compare(a.Area, b.Area)
-	})
-	if len(blast) > 8 {
-		rest := ModuleChurn{Area: "other"}
-		for _, m := range blast[7:] {
-			rest.Files += m.Files
-			rest.Adds += m.Adds
-			rest.Dels += m.Dels
-			rest.CriticalCount += m.CriticalCount
-		}
-		blast = append(blast[:7], rest)
-	}
-	c.BlastRadius = blast
-
-	if len(areaMap) >= 5 || c.TotalFiles >= 12 {
-		addSignal("Wide change: " + itoa(len(areaMap)) + " areas, " + itoa(c.TotalFiles) + " files")
+	if c.Areas >= 5 || c.TotalFiles >= 12 {
 		c.Scope = "wide"
 	}
 	if c.CriticalFiles > 0 {
 		c.Scope = "critical"
 	}
-	c.Signals = signals
-	c.MapSVG = buildCompassMapSVG(c, files)
 	return c
-}
-
-// buildCompassMapSVG synthesizes a deterministic SVG impact and critical-path map
-// directly from local diff modules at zero LLM token cost.
-func buildCompassMapSVG(c Compass, files []DiffFile) string {
-	if len(c.BlastRadius) < 2 && c.CriticalFiles == 0 {
-		return ""
-	}
-	f := loadDiagramFont()
-	if f == nil {
-		return ""
-	}
-	// Track whether every file in an area is newly added.
-	allNew := map[string]bool{}
-	seenArea := map[string]bool{}
-	for _, df := range files {
-		area := moduleArea(df.Path)
-		if !seenArea[area] {
-			seenArea[area] = true
-			allNew[area] = df.Status == "A"
-		} else if df.Status != "A" {
-			allNew[area] = false
-		}
-	}
-
-	rootLabel := fmt.Sprintf("Changes (%d files)", c.TotalFiles)
-	if c.TotalFiles == 1 {
-		rootLabel = "Changes (1 file)"
-	}
-	spec := diagram.FlowSpec{
-		Title: "Impact map and critical areas",
-		Nodes: []diagram.FlowNode{
-			{Label: rootLabel, Tone: diagram.Neutral},
-		},
-	}
-	var criticalMembers []int
-	for _, m := range c.BlastRadius {
-		tone := diagram.Neutral
-		switch {
-		case m.CriticalCount > 0:
-			tone = diagram.Problem
-		case allNew[m.Area]:
-			tone = diagram.Change
-		case m.Adds+m.Dels >= 150:
-			tone = diagram.Risk
-		}
-		nodeIdx := len(spec.Nodes)
-		spec.Nodes = append(spec.Nodes, diagram.FlowNode{
-			Label: fmt.Sprintf("%s (%d)", m.Area, m.Files),
-			Tone:  tone,
-		})
-		spec.Edges = append(spec.Edges, diagram.FlowEdge{
-			From:  0,
-			To:    nodeIdx,
-			Label: fmt.Sprintf("+%d/-%d", m.Adds, m.Dels),
-			Tone:  tone,
-		})
-		if m.CriticalCount > 0 {
-			criticalMembers = append(criticalMembers, nodeIdx)
-		}
-	}
-	if len(criticalMembers) > 0 {
-		spec.Groups = append(spec.Groups, diagram.FlowGroup{
-			Label:   "Critical areas",
-			Tone:    diagram.Problem,
-			Members: criticalMembers,
-		})
-	}
-	return diagram.BuildFlow(spec).SVG(f)
 }
 
 func loadProjectConfig(p string) (ProjectConfig, bool) {
@@ -254,48 +89,10 @@ func loadProjectConfig(p string) (ProjectConfig, bool) {
 	return cfg, true
 }
 
-func discoverCompassDocs(root string) []CompassDoc {
-	var docs []CompassDoc
-	for _, rel := range compassDocCandidates {
-		p := filepath.Join(root, filepath.FromSlash(rel))
-		info, err := os.Stat(p)
-		if err != nil || info.IsDir() || info.Size() > 256<<10 {
-			continue
-		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		docs = append(docs, CompassDoc{
-			Path:    rel,
-			Summary: firstProseLine(string(b)),
-		})
-	}
-	return docs
-}
-
-func firstProseLine(md string) string {
-	inFence := false
-	for _, raw := range strings.Split(md, "\n") {
-		line := strings.TrimSpace(raw)
-		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
-			inFence = !inFence
-			continue
-		}
-		if inFence || line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "|") ||
-			strings.HasPrefix(line, "---") || strings.HasPrefix(line, "<!--") || strings.HasPrefix(line, "- ") {
-			continue
-		}
-		if runes := []rune(line); len(runes) > 180 {
-			line = string(runes[:177]) + "…"
-		}
-		return line
-	}
-	return ""
-}
-
-// classifyPath returns semantic risk tags and whether the file sits on a critical path.
-func classifyPath(filePath string, configuredGlobs []string) ([]string, bool) {
+// classifyPath returns why a file sits on a critical path; none means it does not.
+// Built-in heuristics other than dependency manifests skip test files, and so
+// do configured globs unless the glob itself names tests.
+func classifyPath(filePath string, configuredGlobs []string) []Risk {
 	clean := path.Clean(filepath.ToSlash(filePath))
 	lower := strings.ToLower(clean)
 	base := path.Base(lower)
@@ -305,50 +102,82 @@ func classifyPath(filePath string, configuredGlobs []string) ([]string, bool) {
 		strings.HasPrefix(lower, "tests/") ||
 		strings.HasPrefix(lower, "test/")
 
-	var tags []string
-	critical := false
-
+	var risks []Risk
 	for _, pat := range configuredGlobs {
+		if isTest && !globNamesTests(pat) {
+			continue
+		}
 		if matchGlob(pat, clean) {
-			tags = append(tags, "critical-path")
-			critical = true
+			risks = append(risks, Risk{Tag: "critical-path", Why: strings.TrimSpace(pat)})
 			break
 		}
 	}
 
 	if dependencyFiles[base] || strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt") {
-		tags = append(tags, "dependency")
-		critical = true
+		risks = append(risks, Risk{Tag: "dependency", Why: "manifest"})
 	}
 
-	if !isTest {
-		if base == "security.md" || containsAny(lower, "auth", "security", "crypto", "token", "perm", "policy", "sandbox", "gate") {
-			tags = append(tags, "security")
-			critical = true
-		}
-		if strings.HasSuffix(base, ".sql") || containsAny(lower, "schema", "migrat", "persist", "storage", "store/") {
-			tags = append(tags, "persistence")
-			critical = true
-		}
-		if clean == "main.go" || clean == "Makefile" ||
-			strings.HasPrefix(lower, "cmd/") || strings.HasPrefix(lower, "api/") ||
-			strings.HasPrefix(lower, "proto/") || strings.HasPrefix(lower, ".github/workflows/") ||
-			containsAny(base, "openapi", "swagger") {
-			tags = append(tags, "contract")
-			critical = true
-		}
+	if isTest {
+		return risks
 	}
-
-	return tags, critical
+	if base == "security.md" {
+		risks = append(risks, Risk{Tag: "security", Why: "security policy"})
+	} else if sub := firstContained(lower, "auth", "security", "crypto", "token", "perm", "policy", "sandbox", "gate"); sub != "" {
+		risks = append(risks, Risk{Tag: "security", Why: inPath(sub)})
+	}
+	if strings.HasSuffix(base, ".sql") {
+		risks = append(risks, Risk{Tag: "persistence", Why: "SQL file"})
+	} else if sub := firstContained(lower, "schema", "migrat", "persist", "storage", "store/"); sub != "" {
+		risks = append(risks, Risk{Tag: "persistence", Why: inPath(sub)})
+	}
+	if why := contractReason(clean, lower, base); why != "" {
+		risks = append(risks, Risk{Tag: "contract", Why: why})
+	}
+	return risks
 }
 
-func containsAny(s string, subs ...string) bool {
-	for _, sub := range subs {
-		if strings.Contains(s, sub) {
+func contractReason(clean, lower, base string) string {
+	switch {
+	case clean == "main.go" || clean == "Makefile":
+		return "entry point"
+	case strings.HasPrefix(lower, ".github/workflows/"):
+		return "CI workflow"
+	case strings.Contains(base, "openapi") || strings.Contains(base, "swagger"):
+		return "API spec"
+	}
+	for _, dir := range []string{"cmd/", "api/", "proto/"} {
+		if strings.HasPrefix(lower, dir) {
+			return "under " + dir
+		}
+	}
+	return ""
+}
+
+// globNamesTests reports whether a configured glob deliberately targets test files.
+func globNamesTests(pattern string) bool {
+	lower := strings.ToLower(filepath.ToSlash(pattern))
+	if strings.Contains(lower, "_test") || strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") {
+		return true
+	}
+	for _, seg := range strings.Split(lower, "/") {
+		if seg == "test" || seg == "tests" || seg == "__tests__" {
 			return true
 		}
 	}
 	return false
+}
+
+func inPath(sub string) string {
+	return "path has \"" + strings.TrimSuffix(sub, "/") + "\""
+}
+
+func firstContained(s string, subs ...string) string {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return sub
+		}
+	}
+	return ""
 }
 
 // matchGlob matches repo-relative slash paths against simple globs including ** and trailing /.
@@ -410,26 +239,4 @@ func moduleArea(p string) string {
 		return parts[0] + "/" + parts[1]
 	}
 	return parts[0]
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }
