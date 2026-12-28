@@ -890,15 +890,20 @@ func largeFileDiffBundle() *review.Bundle {
 	}
 	fmt.Fprintf(&b, "diff --git a/small.go b/small.go\n--- a/small.go\n+++ b/small.go\n@@ -1,3 +1,4 @@\n package small\n-func old() {}\n+func fresh() {}\n+func extra() {}\n")
 	files := review.ParseUnifiedDiff(b.String())
+	findings := []review.Finding{
+		{ID: "F-1", Severity: "consider", Path: "big.go", Line: 100, Title: "Keep helper pure"},
+	}
 	diff := &review.DiffView{Range: "main..large", Files: files}
+	review.AttachFindingCounts(diff, findings)
 	return &review.Bundle{
 		Payload: review.Payload{
-			Title:   "large-diff",
-			Repo:    "demo",
-			Branch:  "feat/perf",
-			Range:   "main..large",
-			Compass: review.BuildCompass("", "Optimize large diffs", files),
-			Diff:    diff,
+			Title:    "large-diff",
+			Repo:     "demo",
+			Branch:   "feat/perf",
+			Range:    "main..large",
+			Compass:  review.BuildCompass("", "Optimize large diffs", files),
+			Findings: findings,
+			Diff:     diff,
 		},
 		Frames: map[string]*review.FrameBundle{},
 		Assets: map[string]review.VisualAsset{},
@@ -932,10 +937,12 @@ func TestLargeDiffChunkingAndSurgicalUpdates(t *testing.T) {
 		t.Fatalf("chunk content-visibility = %q, want auto", chunkInfo.CV)
 	}
 
-	// Record DOM identity of both file tables so any full diff teardown is caught.
+	// Record DOM identity of both file tables, inline finding, and sidebar item so any full teardown is caught.
 	p.MustEval(`(() => {
 		window.__bigTable = document.querySelector('.diff-card[data-file="big.go"] .diff-table');
 		window.__smallTable = document.querySelector('.diff-card[data-file="small.go"] .diff-table');
+		window.__bigFinding = document.querySelector('.diff-card[data-file="big.go"] .finding-card[data-finding="F-1"]');
+		window.__bigSideItem = document.querySelector('#file-list .file-item[title="big.go"]');
 	})()`, nil)
 	assertTablesPreserved := func(step string, checkBig bool) {
 		t.Helper()
@@ -945,11 +952,45 @@ func TestLargeDiffChunkingAndSurgicalUpdates(t *testing.T) {
 			t.Fatalf("%s rebuilt existing diff table DOM instead of updating surgically", step)
 		}
 	}
+	assertFindingAndSidebarPreserved := func(step string) {
+		t.Helper()
+		var ok bool
+		p.MustEval(`window.__bigFinding && window.__bigFinding.isConnected && document.querySelector('.diff-card[data-file="big.go"] .finding-card[data-finding="F-1"]') === window.__bigFinding && window.__bigSideItem && window.__bigSideItem.isConnected && document.querySelector('#file-list .file-item[title="big.go"]') === window.__bigSideItem`, &ok)
+		if !ok {
+			t.Fatalf("%s rebuilt inline finding card or sidebar file item instead of updating in place", step)
+		}
+	}
+
+	// Scrolling through big.go (which has a wide line at L1200) keeps unified width and scrollHeight stable.
+	var scrollCheck struct {
+		UniqueWidths int
+		HeightDrift  int
+	}
+	p.MustEval(`(async () => {
+		const sc = document.getElementById('diff-scroll');
+		const chunks = document.querySelector('.diff-card[data-file="big.go"] .diff-chunks');
+		const widths = new Set();
+		const heights = [];
+		for (const y of [0, 8000, 16000, 24000, 32000, 0]) {
+			sc.scrollTop = y;
+			await new Promise((r) => requestAnimationFrame(r));
+			widths.add(Math.round(chunks.getBoundingClientRect().width));
+			heights.push(Math.round(sc.scrollHeight));
+		}
+		return {UniqueWidths: widths.size, HeightDrift: Math.max(...heights) - Math.min(...heights)};
+	})()`, &scrollCheck)
+	if scrollCheck.UniqueWidths != 1 {
+		t.Fatalf("unified diff width jumped %d times during scroll, want 1 stable width", scrollCheck.UniqueWidths)
+	}
+	if scrollCheck.HeightDrift > 4 {
+		t.Fatalf("scrollHeight drifted by %dpx across big.go chunks, want <= 4px", scrollCheck.HeightDrift)
+	}
 
 	// Scroll deep into the large file and verify sticky header + layout hold.
 	u.click(`.diff-card[data-file="big.go"] .dline[data-side="new"][data-line="1200"] td.code-cell`)
 	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
 	assertTablesPreserved("open composer deep in large file", true)
+	assertFindingAndSidebarPreserved("open composer deep in large file")
 	u.assertLayout("large file scrolled to line 1200 with composer")
 
 	// Shift+click extends range, tag chip switches and keeps textarea focus without rebuilding tables.
@@ -958,27 +999,35 @@ func TestLargeDiffChunkingAndSurgicalUpdates(t *testing.T) {
 	u.click(`.composer-box .tag-chip[data-tag="drift"]`)
 	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
 	assertTablesPreserved("range select and tag switch", true)
+	assertFindingAndSidebarPreserved("range select and tag switch")
 
 	p.Type("Deep chunk note")
 	u.click(".add-note-btn")
 	p.WaitFor(`document.querySelector('.comment-card .comment-body')?.textContent === 'Deep chunk note'`)
+	p.WaitFor(`document.querySelector('#file-list .file-item[title="big.go"] .cnt-tag')?.textContent === '1'`)
 	assertTablesPreserved("save note", true)
+	assertFindingAndSidebarPreserved("save note")
 
-	// Removing a note and restoring it with Undo preserves tables.
+	// Removing a note and restoring it with Undo preserves tables, findings, and sidebar item.
 	u.click(".comment-card .comment-del")
 	p.WaitFor(`document.querySelector('.comment-card') === null`)
+	p.WaitFor(`document.querySelector('#file-list .file-item[title="big.go"] .cnt-tag') === null`)
 	assertTablesPreserved("remove note", true)
+	assertFindingAndSidebarPreserved("remove note")
 	u.click("#toast-action")
 	p.WaitFor(`document.querySelector('.comment-card .comment-body')?.textContent === 'Deep chunk note'`)
+	p.WaitFor(`document.querySelector('#file-list .file-item[title="big.go"] .cnt-tag')?.textContent === '1'`)
 	assertTablesPreserved("undo removed note", true)
+	assertFindingAndSidebarPreserved("undo removed note")
 
-	// Esc discarding a draft preserves tables too.
+	// Esc discarding a draft preserves tables, findings, and sidebar item too.
 	u.click(`.diff-card[data-file="big.go"] .dline[data-side="new"][data-line="1205"] td.code-cell`)
 	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
 	p.Type("Temp draft")
 	p.Press("Escape", 0)
 	p.WaitFor(`document.querySelector('.composer-box') === null`)
 	assertTablesPreserved("discard draft with Esc", true)
+	assertFindingAndSidebarPreserved("discard draft with Esc")
 
 	// Keyboard nav, sidebar toggle, filter, and single-file collapse preserve untouched tables.
 	p.Press("f", 0)
@@ -1015,6 +1064,168 @@ func TestLargeDiffChunkingAndSurgicalUpdates(t *testing.T) {
 	r := u.result().result
 	if len(r.Diff) != 1 || r.Diff[0].Path != "big.go" || r.Diff[0].Lines != "1200-1202" || r.Diff[0].Tag != "drift" || r.Diff[0].Comment != "Deep chunk note" {
 		t.Fatalf("unexpected submitted diff note: %+v", r.Diff)
+	}
+}
+
+func TestChangesProgressiveMountAndCriticalJump(t *testing.T) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "diff --git a/a_first.go b/a_first.go\n--- a/a_first.go\n+++ b/a_first.go\n@@ -1,4 +1,5 @@\n package a\n+var ok = true\n func f() {}\n func g() {}\n func h() {}\n")
+	fmt.Fprintf(&b, "diff --git a/b_huge.go b/b_huge.go\n--- a/b_huge.go\n+++ b/b_huge.go\n@@ -1,400 +1,2400 @@\n")
+	for i := 1; i <= 400; i++ {
+		fmt.Fprintf(&b, " func base%d() int { return %d }\n", i, i)
+	}
+	for i := 401; i <= 2400; i++ {
+		if i == 1500 {
+			fmt.Fprintf(&b, "+var wide = %q\n", strings.Repeat("token_", 28))
+			continue
+		}
+		fmt.Fprintf(&b, "+func extra%d() int { return %d }\n", i, i)
+	}
+	fmt.Fprintf(&b, "diff --git a/internal/auth/z_crit.go b/internal/auth/z_crit.go\n--- a/internal/auth/z_crit.go\n+++ b/internal/auth/z_crit.go\n@@ -1,4 +1,6 @@\n package auth\n+func Verify() bool { return true }\n+func Guard() bool { return true }\n func a() {}\n func b() {}\n func c() {}\n")
+	fmt.Fprintf(&b, "diff --git a/y_spacer.go b/y_spacer.go\n--- a/y_spacer.go\n+++ b/y_spacer.go\n@@ -1,10 +1,130 @@\n")
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&b, " func sp%d() {}\n", i)
+	}
+	for i := 11; i <= 130; i++ {
+		fmt.Fprintf(&b, "+func spAdd%d() {}\n", i)
+	}
+	fmt.Fprintf(&b, "diff --git a/z_tail.go b/z_tail.go\n--- a/z_tail.go\n+++ b/z_tail.go\n@@ -1,3 +1,5 @@\n package tail\n+var end = true\n+var done = true\n func t1() {}\n func t2() {}\n")
+
+	files := review.ParseUnifiedDiff(b.String())
+	diff := &review.DiffView{Range: "main..perf", Files: files}
+	bundle := &review.Bundle{
+		Payload: review.Payload{
+			Title:   "progressive-critical",
+			Repo:    "demo",
+			Branch:  "feat/perf",
+			Range:   "main..perf",
+			Compass: review.BuildCompass("", "Verify progressive mount and critical jumps", files),
+			Diff:    diff,
+		},
+		Frames: map[string]*review.FrameBundle{},
+		Assets: map[string]review.VisualAsset{},
+	}
+
+	u := openUI(t, bundle, uiOptions{width: 1280, height: 820})
+	p := u.p
+
+	// Clicking Next critical file across >2000 rows mounts the target immediately and lands without smooth-scroll drift.
+	u.click("#next-critical-btn")
+	p.WaitFor(`document.querySelector('.diff-card[data-file="internal/auth/z_crit.go"] .diff-table') !== null`)
+	var jumpCheck struct {
+		ScrollTop int
+		AfterTop  int
+		BoxShadow string
+		BorderL   string
+	}
+	p.MustEval(`(async () => {
+		const sc = document.getElementById('diff-scroll');
+		const first = Math.round(sc.scrollTop);
+		await new Promise((r) => setTimeout(r, 80));
+		const after = Math.round(sc.scrollTop);
+		const cs = getComputedStyle(document.querySelector('.diff-card[data-file="internal/auth/z_crit.go"]'));
+		return {ScrollTop: first, AfterTop: after, BoxShadow: cs.boxShadow, BorderL: cs.borderLeftWidth};
+	})()`, &jumpCheck)
+	if jumpCheck.ScrollTop < 30000 || jumpCheck.ScrollTop != jumpCheck.AfterTop {
+		t.Fatalf("far critical jump did not land instantly: first=%d after=%d", jumpCheck.ScrollTop, jumpCheck.AfterTop)
+	}
+	if jumpCheck.BoxShadow != "none" || jumpCheck.BorderL != "3px" {
+		t.Fatalf("critical card accent = shadow:%q borderLeft:%q, want none / 3px", jumpCheck.BoxShadow, jumpCheck.BorderL)
+	}
+
+	// Switching Unified -> Split while anchored on z_crit.go keeps z_crit.go mounted at the top
+	// of the viewport and defers far off-screen cards with placeholders before idle drain finishes.
+	var splitCheck struct {
+		CritMounted    bool
+		AnchorDelta    int
+		FirstDeferred  bool
+		FirstMinHeight string
+		TailDeferred   bool
+		TailMinHeight  string
+	}
+	p.MustEval(`(() => {
+		document.querySelector('.diff-modes button[data-value="split"]').click();
+		const sc = document.getElementById('diff-scroll');
+		const crit = document.querySelector('.diff-card[data-file="internal/auth/z_crit.go"]');
+		const first = document.querySelector('.diff-card[data-file="a_first.go"]');
+		const tail = document.querySelector('.diff-card[data-file="z_tail.go"]');
+		return {
+			CritMounted: crit.querySelector('.diff-table.split') !== null,
+			AnchorDelta: Math.abs(Math.round(crit.offsetTop - sc.scrollTop)),
+			FirstDeferred: first.querySelector('.diff-table-wrap') === null,
+			FirstMinHeight: first.querySelector('.diff-card-body').style.minHeight,
+			TailDeferred: tail.querySelector('.diff-table-wrap') === null,
+			TailMinHeight: tail.querySelector('.diff-card-body').style.minHeight,
+		};
+	})()`, &splitCheck)
+	if !splitCheck.CritMounted {
+		t.Fatal("pressing Split while on z_crit.go did not mount z_crit.go immediately")
+	}
+	if splitCheck.AnchorDelta > 30 {
+		t.Fatalf("Split switch lost anchor on z_crit.go: offsetTop-scrollTop=%dpx, want <= 30px", splitCheck.AnchorDelta)
+	}
+	if !splitCheck.FirstDeferred || splitCheck.FirstMinHeight == "" || !splitCheck.TailDeferred || splitCheck.TailMinHeight == "" {
+		t.Fatalf("Split switch did not defer far off-screen cards with placeholders: %+v", splitCheck)
+	}
+	// Background idle drain completes so all 5 cards are mounted for native Cmd+F.
+	p.WaitFor(`document.querySelectorAll('.diff-card .diff-table-wrap').length === 5`)
+
+	// Switch back to Unified and verify Collapse all -> Expand all defers far off-screen cards and drains them.
+	p.Press("s", 0)
+	p.WaitFor(`document.querySelectorAll('.diff-card .diff-table.unified').length >= 1`)
+	var expandCheck struct {
+		CritMounted   bool
+		TailDeferred  bool
+		TailMinHeight string
+	}
+	p.MustEval(`(() => {
+		const btns = [...document.querySelectorAll('.pane-toolbar .toolbar-right button')];
+		const toggle = btns[btns.length - 1];
+		toggle.click(); // Collapse all
+		toggle.click(); // Expand all
+		const crit = document.querySelector('.diff-card[data-file="internal/auth/z_crit.go"]');
+		const tail = document.querySelector('.diff-card[data-file="z_tail.go"]');
+		return {
+			CritMounted: crit.querySelector('.diff-table-wrap') !== null,
+			TailDeferred: tail.querySelector('.diff-table-wrap') === null,
+			TailMinHeight: tail.querySelector('.diff-card-body').style.minHeight,
+		};
+	})()`, &expandCheck)
+	if !expandCheck.CritMounted || !expandCheck.TailDeferred || expandCheck.TailMinHeight == "" {
+		t.Fatalf("Expand all did not mount viewport card and defer far off-screen card: %+v", expandCheck)
+	}
+	p.WaitFor(`document.querySelectorAll('.diff-card .diff-table-wrap').length === 5`)
+
+	// Scrolling back up through b_huge.go after jumping to the bottom keeps scrollHeight steady and width stable.
+	var upCheck struct {
+		HeightDrift  int
+		UniqueWidths int
+	}
+	p.MustEval(`(async () => {
+		const sc = document.getElementById('diff-scroll');
+		const card = document.querySelector('.diff-card[data-file="b_huge.go"]');
+		const start = sc.scrollTop;
+		const heights = [];
+		const widths = new Set();
+		for (let i = 1; i <= 12; i++) {
+			sc.scrollTop = Math.max(0, start - i * 3500);
+			await new Promise((r) => requestAnimationFrame(r));
+			heights.push(Math.round(sc.scrollHeight));
+			const chunks = card.querySelector('.diff-chunks');
+			if (chunks) widths.add(Math.round(chunks.getBoundingClientRect().width));
+		}
+		return {HeightDrift: Math.max(...heights) - Math.min(...heights), UniqueWidths: widths.size};
+	})()`, &upCheck)
+	if upCheck.HeightDrift > 4 {
+		t.Fatalf("scrollHeight drifted by %dpx scrolling up after critical jump, want <= 4px", upCheck.HeightDrift)
+	}
+	if upCheck.UniqueWidths != 1 {
+		t.Fatalf("b_huge.go unified width jumped %d times during scroll, want 1", upCheck.UniqueWidths)
+	}
+
+	u.click("#send-btn")
+	if r := u.result().result; r.Verdict != "approve" {
+		t.Fatalf("verdict = %q, want approve", r.Verdict)
 	}
 }
 

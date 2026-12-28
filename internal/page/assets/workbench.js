@@ -72,6 +72,7 @@
     verdictTouched: false,
     noteTag: "", // tag on the overall note: "" | drift | critical-path
     diffComments: [], // {id, path, side, startLine, endLine, tag, comment}
+    diffCommentsVersion: 0,
     docComments: [], // {id, file, startLine, endLine, quote, tag, comment}
     choices: {},
     visualPins: [], // {id, target, x, y, tag, comment, crop}
@@ -573,7 +574,7 @@
         syncDiffAnnotations();
         if (state.composer) {
           const rec = diffView.cards.get(state.composer.path);
-          if (rec) focusComposer(rec.body);
+          if (rec) focusComposer(rec.composerRow || rec.body);
         }
       } else if (key === "docs") {
         if (!docsView || docsView.docIdx !== state.activeDocIdx) {
@@ -597,8 +598,13 @@
   function syncTabByKind(kind) {
     if (kind === "composer" && diffView) {
       syncDiffAnnotations();
-      if (state.fileFacet === "commented") syncDiffFilter();
-      renderFileTree();
+      if (state.fileFacet === "commented") {
+        const files = filteredFiles();
+        renderFileTree(files);
+        syncDiffFilter(files);
+      } else {
+        syncSidebarNoteCounts();
+      }
     } else if (kind === "docComposer" && docsView) {
       syncDocAnnotations();
     } else if (kind === "pinComposer" && visualsView) {
@@ -610,11 +616,16 @@
   function refreshView() {
     if (state.activeTab === "diff" && diffView) {
       syncDiffAnnotations();
-      if (state.fileFacet === "commented") syncDiffFilter();
-      renderFileTree();
+      if (state.fileFacet === "commented") {
+        const files = filteredFiles();
+        renderFileTree(files);
+        syncDiffFilter(files);
+      } else {
+        syncSidebarNoteCounts();
+      }
       if (state.composer) {
         const rec = diffView.cards.get(state.composer.path);
-        if (rec) focusComposer(rec.body);
+        if (rec) focusComposer(rec.composerRow || rec.body);
       }
     } else if (state.activeTab === "docs" && docsView) {
       if (docsView.docIdx !== state.activeDocIdx) {
@@ -750,11 +761,13 @@
     const idx = list.indexOf(item);
     if (idx < 0) return;
     list.splice(idx, 1);
+    if (listName === "diffComments") state.diffCommentsVersion++;
     const ownerKind = LIST_TO_COMPOSER[listName];
     if (ownerKind) syncTabByKind(ownerKind);
     refreshView();
     showToast("Note removed", () => {
       state[listName].splice(Math.min(idx, state[listName].length), 0, item);
+      if (listName === "diffComments") state.diffCommentsVersion++;
       if (ownerKind) syncTabByKind(ownerKind);
       refreshView();
     });
@@ -1784,14 +1797,22 @@
   // ---------- Changes (diff) ----------
 
   const DIFF_CHUNK_ROWS = 80;
+  const DIFF_ROW_H = 20;
+  const DIFF_HUNK_H = 28;
+  const DIFF_SYNC_ROW_BUDGET = 2000;
 
   function filteredFiles() {
     const files = state.payload.diff?.files || [];
     const q = state.fileFilter.trim().toLowerCase();
+    let commentedPaths = null;
+    if (state.fileFacet === "commented") {
+      commentedPaths = new Set();
+      for (const c of state.diffComments) commentedPaths.add(c.path);
+    }
     return files.filter((f) => {
       if (q && !f.path.toLowerCase().includes(q)) return false;
       if (state.fileFacet === "critical" && !f.critical) return false;
-      if (state.fileFacet === "commented" && !state.diffComments.some((c) => c.path === f.path)) return false;
+      if (commentedPaths && !commentedPaths.has(f.path)) return false;
       if (state.fileFacet === "findings" && !(f.findingCount > 0)) return false;
       return true;
     });
@@ -1811,8 +1832,9 @@
       value: state.fileFilter,
       oninput: (e) => {
         state.fileFilter = e.target.value;
-        renderFileTree();
-        syncDiffFilter();
+        const vis = filteredFiles();
+        renderFileTree(vis);
+        syncDiffFilter(vis);
       },
     });
 
@@ -1882,6 +1904,11 @@
       diffModeSeg,
       pills,
       emptyNode: null,
+      mountQueue: [],
+      mountTimer: 0,
+      mountTimerKind: "",
+      scrollRaf: 0,
+      lastScrollAt: 0,
     };
 
     // One delegated click handler for all diff lines instead of per-cell closures.
@@ -1901,6 +1928,19 @@
       if (path && side && lineNum) onLineClick(e, path, side, lineNum);
     });
 
+    // While off-screen cards are still queued, mount any card the reader scrolls near
+    // and pause background off-screen draining until scrolling settles.
+    scroll.addEventListener("scroll", () => {
+      if (!diffView || !diffView.mountQueue.length) return;
+      diffView.lastScrollAt = performance.now();
+      if (diffView.scrollRaf) return;
+      diffView.scrollRaf = requestAnimationFrame(() => {
+        if (!diffView) return;
+        diffView.scrollRaf = 0;
+        mountQueuedNearViewport();
+      });
+    }, { passive: true });
+
     const frag = document.createDocumentFragment();
     files.forEach((file) => {
       const rec = createDiffCard(file);
@@ -1909,11 +1949,12 @@
     });
     scroll.appendChild(frag);
 
-    renderFileTree();
-    syncDiffFilter();
+    const vis = filteredFiles();
+    renderFileTree(vis);
+    syncDiffFilter(vis, true);
     if (state.composer) {
       const rec = diffView.cards.get(state.composer.path);
-      if (rec) focusComposer(rec.body);
+      if (rec) focusComposer(rec.composerRow || rec.body);
     }
   }
 
@@ -1933,13 +1974,193 @@
             b.classList.toggle("on", on);
             b.setAttribute("aria-pressed", String(on));
           });
-          renderFileTree();
-          syncDiffFilter();
+          const vis = filteredFiles();
+          renderFileTree(vis);
+          syncDiffFilter(vis);
         } else {
           renderWorkspace();
         }
       },
     });
+  }
+
+  function cancelMountQueue() {
+    if (!diffView) return;
+    if (diffView.mountTimer) {
+      if (diffView.mountTimerKind === "idle" && typeof cancelIdleCallback === "function") {
+        cancelIdleCallback(diffView.mountTimer);
+      } else {
+        clearTimeout(diffView.mountTimer);
+      }
+      diffView.mountTimer = 0;
+      diffView.mountTimerKind = "";
+    }
+    if (diffView.scrollRaf) {
+      cancelAnimationFrame(diffView.scrollRaf);
+      diffView.scrollRaf = 0;
+    }
+    diffView.mountQueue.length = 0;
+  }
+
+  function unmountCardBody(rec, keepPlaceholder) {
+    if (rec.rendered) {
+      rec.body.innerHTML = "";
+      rec.rendered = false;
+      rec.renderedMode = "";
+      rec.rowIndex = null;
+      rec.findingsMounted = false;
+      rec.commentVersion = -1;
+      rec.commentRows = [];
+      rec.composerRow = null;
+      rec.selectedEls = [];
+      rec.inlineChunks.clear();
+    }
+    rec.body.style.minHeight = keepPlaceholder ? estimateCardBodyH(rec, state.diffMode) + "px" : "";
+  }
+
+  function ensureCardMounted(rec) {
+    if (!diffView || !rec || rec.card.hidden || state.collapsedFiles.has(rec.file.path)) return false;
+    if (rec.rendered && rec.renderedMode === state.diffMode) return true;
+    const idx = diffView.mountQueue.indexOf(rec);
+    if (idx >= 0) diffView.mountQueue.splice(idx, 1);
+    mountCardBody(rec);
+    return true;
+  }
+
+  function mountCardPreservingScroll(rec) {
+    const sc = diffView && diffView.scroll;
+    const above = sc && sc.scrollTop > 0 && (rec.card.offsetTop + rec.card.offsetHeight) <= sc.scrollTop;
+    const beforeH = above ? rec.card.offsetHeight : 0;
+    mountCardBody(rec);
+    if (above) {
+      const delta = rec.card.offsetHeight - beforeH;
+      if (delta) sc.scrollTop += delta;
+    }
+  }
+
+  function mountQueuedNearViewport() {
+    if (!diffView || !diffView.mountQueue.length) return;
+    const sc = diffView.scroll;
+    const top = sc.scrollTop - 800;
+    const bottom = sc.scrollTop + (sc.clientHeight || 900) + 1200;
+    const remaining = [];
+    for (const rec of diffView.mountQueue) {
+      if (rec.card.hidden || state.collapsedFiles.has(rec.file.path) || (rec.rendered && rec.renderedMode === state.diffMode)) {
+        continue;
+      }
+      const cTop = rec.card.offsetTop;
+      const cBottom = cTop + rec.card.offsetHeight;
+      if (cBottom >= top && cTop <= bottom) {
+        mountCardPreservingScroll(rec);
+      } else {
+        remaining.push(rec);
+      }
+    }
+    diffView.mountQueue = remaining;
+    if (!remaining.length) cancelMountQueue();
+  }
+
+  function kickMountQueue(delayMs) {
+    if (!diffView || !diffView.mountQueue.length || diffView.mountTimer) return;
+    if (delayMs > 0 || typeof requestIdleCallback !== "function") {
+      diffView.mountTimerKind = "timeout";
+      diffView.mountTimer = setTimeout(() => drainMountQueue(null), delayMs > 0 ? delayMs : 16);
+    } else {
+      diffView.mountTimerKind = "idle";
+      diffView.mountTimer = requestIdleCallback(drainMountQueue, { timeout: 120 });
+    }
+  }
+
+  function drainMountQueue(deadline) {
+    if (!diffView) return;
+    diffView.mountTimer = 0;
+    diffView.mountTimerKind = "";
+    const sinceScroll = performance.now() - diffView.lastScrollAt;
+    if (diffView.lastScrollAt && sinceScroll < 180) {
+      kickMountQueue(Math.ceil(180 - sinceScroll));
+      return;
+    }
+    const t0 = performance.now();
+    while (diffView.mountQueue.length) {
+      const rec = diffView.mountQueue.shift();
+      if (rec.card.hidden || state.collapsedFiles.has(rec.file.path)) continue;
+      if (rec.rendered && rec.renderedMode === state.diffMode) continue;
+      mountCardPreservingScroll(rec);
+      const elapsed = performance.now() - t0;
+      if (elapsed >= 8 || (deadline && !deadline.didTimeout && deadline.timeRemaining() < 2)) break;
+    }
+    if (diffView.mountQueue.length) kickMountQueue(0);
+  }
+
+  function scheduleDiffMount(initialLayout) {
+    if (!diffView) return;
+    cancelMountQueue();
+    const pending = [];
+    let totalPendingRows = 0;
+    diffView.cards.forEach((rec) => {
+      if (rec.card.hidden || state.collapsedFiles.has(rec.file.path)) return;
+      if (rec.rendered && rec.renderedMode === state.diffMode) return;
+      rec.body.style.minHeight = estimateCardBodyH(rec, state.diffMode) + "px";
+      pending.push(rec);
+      totalPendingRows += rec.rowEstimate;
+    });
+    if (!pending.length) return;
+
+    // Small and medium diffs mount in full immediately.
+    if (totalPendingRows <= DIFF_SYNC_ROW_BUDGET) {
+      for (const rec of pending) mountCardBody(rec);
+      return;
+    }
+
+    const sc = diffView.scroll;
+    const viewTop = initialLayout ? 0 : sc.scrollTop;
+    const viewH = (initialLayout ? window.innerHeight : sc.clientHeight) || 900;
+    const nearTop = viewTop - 400;
+    const nearBottom = viewTop + viewH + 800;
+
+    const immediate = [];
+    const deferred = [];
+    let estY = 14;
+
+    for (const rec of pending) {
+      let cTop, cBottom;
+      if (initialLayout) {
+        cTop = estY;
+        cBottom = cTop + 46 + estimateCardBodyH(rec, state.diffMode);
+        estY = cBottom + 14;
+      } else {
+        cTop = rec.card.offsetTop;
+        cBottom = cTop + rec.card.offsetHeight;
+      }
+      const inView = cBottom >= nearTop && cTop <= nearBottom;
+      const isComposer = state.composer && state.composer.path === rec.file.path;
+      if (inView || isComposer) {
+        immediate.push(rec);
+      } else {
+        const dist = cTop < viewTop ? viewTop - cBottom : cTop - (viewTop + viewH);
+        deferred.push({ rec, dist: Math.max(0, dist) });
+      }
+    }
+
+    for (const rec of immediate) mountCardBody(rec);
+    if (deferred.length) {
+      deferred.sort((a, b) => a.dist - b.dist);
+      diffView.mountQueue = deferred.map((d) => d.rec);
+      kickMountQueue();
+    }
+  }
+
+  function findViewportAnchorCard() {
+    if (!diffView) return null;
+    const top = diffView.scroll.scrollTop;
+    let best = null;
+    diffView.cards.forEach((rec) => {
+      if (rec.card.hidden) return;
+      const cTop = rec.card.offsetTop;
+      if (cTop <= top + 24) best = rec;
+      else if (!best) best = rec;
+    });
+    return best ? { rec: best, offset: top - best.card.offsetTop } : null;
   }
 
   function setDiffMode(mode) {
@@ -1951,20 +2172,26 @@
       b.classList.toggle("on", on);
       b.setAttribute("aria-pressed", String(on));
     });
-    const prevTop = diffView.scroll.scrollTop;
+    cancelMountQueue();
+    const anchor = findViewportAnchorCard();
     diffView.cards.forEach((rec) => {
-      if (rec.rendered) {
-        rec.rendered = false;
-        rec.body.innerHTML = "";
-        if (!rec.card.hidden && !state.collapsedFiles.has(rec.file.path)) {
-          mountCardBody(rec);
-        }
-      }
+      const keepPlaceholder = !rec.card.hidden && !state.collapsedFiles.has(rec.file.path);
+      if (rec.rendered || keepPlaceholder) unmountCardBody(rec, keepPlaceholder);
     });
-    diffView.scroll.scrollTop = prevTop;
+    if (anchor) {
+      ensureCardMounted(anchor.rec);
+      diffView.scroll.scrollTop = Math.max(0, anchor.rec.card.offsetTop + anchor.offset);
+    }
+    scheduleDiffMount(false);
+    if (anchor) {
+      diffView.scroll.scrollTop = Math.max(0, anchor.rec.card.offsetTop + anchor.offset);
+    }
     if (state.composer) {
       const rec = diffView.cards.get(state.composer.path);
-      if (rec) focusComposer(rec.body);
+      if (rec) {
+        ensureCardMounted(rec);
+        focusComposer(rec.composerRow || rec.body);
+      }
     }
   }
 
@@ -1981,10 +2208,17 @@
     if (allCollapsed) state.collapsedFiles.clear();
     else files.forEach((f) => state.collapsedFiles.add(f.path));
     if (!diffView) { renderWorkspace(); return; }
-    diffView.cards.forEach((rec) => {
-      const collapsed = state.collapsedFiles.has(rec.file.path);
-      applyCardCollapsed(rec, collapsed);
-    });
+    cancelMountQueue();
+    if (!allCollapsed) {
+      diffView.cards.forEach((rec) => applyCardCollapsed(rec, true));
+    } else {
+      diffView.cards.forEach((rec) => {
+        rec.collapseBtn.setAttribute("aria-expanded", "true");
+        rec.collapseBtn.textContent = "Collapse";
+        rec.body.hidden = false;
+      });
+      scheduleDiffMount(false);
+    }
     updateCollapseAllBtn();
   }
 
@@ -2001,16 +2235,12 @@
     rec.collapseBtn.setAttribute("aria-expanded", String(!collapsed));
     rec.collapseBtn.textContent = collapsed ? "Expand" : "Collapse";
     if (collapsed) {
-      if (rec.rendered) {
-        rec.body.innerHTML = "";
-        rec.rendered = false;
-        rec.rowIndex = null;
-      }
+      unmountCardBody(rec, false);
       rec.body.hidden = true;
     } else {
       rec.body.hidden = false;
       if (!rec.card.hidden && (!rec.rendered || rec.renderedMode !== state.diffMode)) {
-        mountCardBody(rec);
+        ensureCardMounted(rec);
       }
     }
   }
@@ -2058,26 +2288,130 @@
     const body = el("div", { class: "diff-card-body" });
     body.hidden = collapsed;
     card.appendChild(body);
-    return { file, card, body, collapseBtn, rendered: false, renderedMode: "", rowIndex: null };
+    let rowEstimate = 0;
+    for (const h of file.hunks || []) rowEstimate += (h.lines || []).length;
+    return {
+      file,
+      card,
+      body,
+      collapseBtn,
+      rendered: false,
+      renderedMode: "",
+      rowIndex: null,
+      rowEstimate,
+      metrics: null,
+      findingsMounted: false,
+      commentVersion: -1,
+      commentRows: [],
+      composerRow: null,
+      selectedEls: [],
+      inlineChunks: new Map(),
+    };
   }
 
-  function maxFileLine(file) {
-    let max = 0;
-    for (const h of file.hunks || []) {
-      for (const l of h.lines || []) {
-        if (l.oldLine > max) max = l.oldLine;
-        if (l.newLine > max) max = l.newLine;
+  function lineDisplayCols(html) {
+    if (!html) return 0;
+    let cols = 0;
+    const n = html.length;
+    for (let i = 0; i < n; i++) {
+      const ch = html.charCodeAt(i);
+      if (ch === 60) { // '<'
+        const end = html.indexOf(">", i + 1);
+        if (end < 0) break;
+        i = end;
+        continue;
+      }
+      if (ch === 38) { // '&'
+        const semi = html.indexOf(";", i + 1);
+        if (semi > i && semi - i <= 8) i = semi;
+        cols++;
+        continue;
+      }
+      if (ch === 9) { // '\t'
+        cols += 4 - (cols & 3);
+      } else {
+        cols++;
       }
     }
-    return max;
+    return cols;
+  }
+
+  function ensureFileMetrics(rec) {
+    if (rec.metrics) return rec.metrics;
+    const file = rec.file;
+    let maxLine = 0;
+    let maxCols = 0;
+    let unifiedRows = 0;
+    let splitRows = 0;
+    const hunks = file.hunks || [];
+    for (const h of hunks) {
+      const lines = h.lines || [];
+      unifiedRows += lines.length;
+      let i = 0;
+      while (i < lines.length) {
+        const l = lines[i];
+        if (l.oldLine > maxLine) maxLine = l.oldLine;
+        if (l.newLine > maxLine) maxLine = l.newLine;
+        const cols = lineDisplayCols(l.html);
+        if (cols > maxCols) maxCols = cols;
+        if (l.kind === "ctx") {
+          splitRows++;
+          i++;
+          continue;
+        }
+        let dels = 0;
+        let adds = 0;
+        while (i < lines.length && lines[i].kind === "del") {
+          const d = lines[i];
+          if (d.oldLine > maxLine) maxLine = d.oldLine;
+          const c = lineDisplayCols(d.html);
+          if (c > maxCols) maxCols = c;
+          dels++;
+          i++;
+        }
+        while (i < lines.length && lines[i].kind === "add") {
+          const a = lines[i];
+          if (a.newLine > maxLine) maxLine = a.newLine;
+          const c = lineDisplayCols(a.html);
+          if (c > maxCols) maxCols = c;
+          adds++;
+          i++;
+        }
+        splitRows += dels > adds ? dels : adds;
+      }
+    }
+    rec.metrics = {
+      maxLine,
+      maxCols,
+      unifiedRows,
+      splitRows,
+      estUnifiedH: hunks.length ? hunks.length * DIFF_HUNK_H + unifiedRows * DIFF_ROW_H : 58,
+      estSplitH: hunks.length ? hunks.length * DIFF_HUNK_H + splitRows * DIFF_ROW_H : 58,
+    };
+    return rec.metrics;
+  }
+
+  function estimateCardBodyH(rec, mode) {
+    const file = rec.file;
+    if (file.binary || file.truncated || !file.hunks || !file.hunks.length) return 58;
+    if (rec.metrics) return mode === "split" ? rec.metrics.estSplitH : rec.metrics.estUnifiedH;
+    const rows = mode === "split" ? Math.ceil(rec.rowEstimate * 0.75) : rec.rowEstimate;
+    return file.hunks.length * DIFF_HUNK_H + rows * DIFF_ROW_H;
   }
 
   function mountCardBody(rec) {
     const file = rec.file;
     rec.body.innerHTML = "";
+    rec.body.style.minHeight = "";
     rec.rendered = true;
     rec.renderedMode = state.diffMode;
     rec.rowIndex = null;
+    rec.findingsMounted = false;
+    rec.commentVersion = -1;
+    rec.commentRows = [];
+    rec.composerRow = null;
+    rec.selectedEls = [];
+    rec.inlineChunks.clear();
 
     if (file.binary) {
       rec.body.appendChild(el("div", { class: "empty-state inline" }, [
@@ -2107,17 +2441,30 @@
       rec.body.appendChild(el("div", { class: "doc-inline-slot file-findings" }, fileTopFindings.map((f) => renderFindingCard(f, false))));
     }
 
+    const m = ensureFileMetrics(rec);
     const wrap = el("div", { class: "diff-table-wrap" });
-    const digits = String(maxFileLine(file) || 1).length;
+    const digits = String(m.maxLine || 1).length;
     wrap.style.setProperty("--ln-w", Math.max(48, 32 + digits * 8) + "px");
+    if (state.diffMode !== "split") {
+      wrap.style.setProperty("--max-cols", String(m.maxCols));
+    }
     wrap.innerHTML = state.diffMode === "split" ? buildSplitChunksHTML(file) : buildUnifiedChunksHTML(file);
     rec.body.appendChild(wrap);
-    syncCardAnnotations(file.path);
+
+    const hasInlineFindings = fileFindings.length > fileTopFindings.length;
+    const hasComments = state.diffComments.some((c) => c.path === file.path);
+    const hasComposer = state.composer && state.composer.path === file.path;
+    if (hasInlineFindings || hasComments || hasComposer) {
+      syncCardAnnotations(file.path);
+    } else {
+      rec.findingsMounted = true;
+      rec.commentVersion = state.diffCommentsVersion;
+    }
   }
 
-  function syncDiffFilter() {
+  function syncDiffFilter(filesArg, initialLayout) {
     if (!diffView) return;
-    const files = filteredFiles();
+    const files = filesArg || filteredFiles();
     const visible = new Set(files.map((f) => f.path));
 
     if (diffView.emptyNode) {
@@ -2128,12 +2475,12 @@
     diffView.cards.forEach((rec, path) => {
       const show = visible.has(path);
       rec.card.hidden = !show;
-      if (show && !state.collapsedFiles.has(path) && (!rec.rendered || rec.renderedMode !== state.diffMode)) {
-        mountCardBody(rec);
-      }
     });
 
-    if (!files.length) {
+    if (files.length) {
+      scheduleDiffMount(Boolean(initialLayout));
+    } else {
+      cancelMountQueue();
       const node = (state.payload.diff.files || []).length === 0
         ? emptyState("No changes in this range", "There is nothing to read here. You can still approve and send, or cancel the review.")
         : emptyState("No files match this filter", "Clear the filter to see every changed file.", el("button", {
@@ -2150,8 +2497,9 @@
                 b.classList.toggle("on", on);
                 b.setAttribute("aria-pressed", String(on));
               });
-              renderFileTree();
-              syncDiffFilter();
+              const vis = filteredFiles();
+              renderFileTree(vis);
+              syncDiffFilter(vis);
             },
           }));
       diffView.emptyNode = node;
@@ -2160,13 +2508,13 @@
     updateHint();
   }
 
-  function renderFileTree() {
+  function renderFileTree(filesArg) {
     const list = $("file-list");
     if (!list) return;
     list.innerHTML = "";
     if (diffView) diffView.sidebarItems.clear();
-    const files = filteredFiles();
-    updateCriticalPos();
+    const files = filesArg || filteredFiles();
+    updateCriticalPos(files);
     if (!files.length) {
       list.appendChild(el("div", { class: "side-empty", text: "No files match this filter." }));
       return;
@@ -2181,6 +2529,12 @@
       const base = slash >= 0 ? f.path.slice(slash + 1) : f.path;
       const dir = slash >= 0 ? f.path.slice(0, slash) : "";
       const cCount = commentCounts.get(f.path) || 0;
+      const cntTag = cCount > 0 ? el("span", { class: "cnt-tag", title: plural(cCount, "note", "notes"), text: String(cCount) }) : null;
+      const badges = el("div", { class: "file-badges" }, [
+        f.critical && el("span", { class: "critical-tag", title: "Critical: " + riskSummary(f), text: "Critical" }),
+        f.findingCount > 0 && el("span", { class: "find-tag", title: plural(f.findingCount, "finding", "findings"), text: String(f.findingCount) }),
+        cntTag,
+      ]);
 
       const btn = el("button", {
         type: "button",
@@ -2199,24 +2553,45 @@
           el("div", { class: "file-base", text: base }),
           dir && el("div", { class: "file-dir", text: dir }),
         ]),
-        el("div", { class: "file-badges" }, [
-          f.critical && el("span", { class: "critical-tag", title: "Critical: " + riskSummary(f), text: "Critical" }),
-          f.findingCount > 0 && el("span", { class: "find-tag", title: plural(f.findingCount, "finding", "findings"), text: String(f.findingCount) }),
-          cCount > 0 && el("span", { class: "cnt-tag", title: plural(cCount, "note", "notes"), text: String(cCount) }),
-        ]),
+        badges,
       ]);
-      if (diffView) diffView.sidebarItems.set(f.path, btn);
+      if (diffView) diffView.sidebarItems.set(f.path, { btn, badges, cntTag });
       frag.appendChild(btn);
     });
     list.appendChild(frag);
   }
 
-  function setActiveSidebarFile(path) {
+  function syncSidebarNoteCounts() {
     if (!diffView) return;
-    diffView.sidebarItems.forEach((btn, p) => {
-      btn.classList.toggle("active", p === path);
+    const commentCounts = new Map();
+    for (const c of state.diffComments) {
+      commentCounts.set(c.path, (commentCounts.get(c.path) || 0) + 1);
+    }
+    diffView.sidebarItems.forEach((entry, path) => {
+      const n = commentCounts.get(path) || 0;
+      if (n > 0) {
+        const text = String(n);
+        const title = plural(n, "note", "notes");
+        if (entry.cntTag) {
+          if (entry.cntTag.textContent !== text) entry.cntTag.textContent = text;
+          if (entry.cntTag.title !== title) entry.cntTag.title = title;
+        } else {
+          entry.cntTag = el("span", { class: "cnt-tag", title, text });
+          entry.badges.appendChild(entry.cntTag);
+        }
+      } else if (entry.cntTag) {
+        entry.cntTag.remove();
+        entry.cntTag = null;
+      }
     });
-    updateCriticalPos();
+  }
+
+  function setActiveSidebarFile(path, filesArg) {
+    if (!diffView) return;
+    diffView.sidebarItems.forEach((entry, p) => {
+      entry.btn.classList.toggle("active", p === path);
+    });
+    updateCriticalPos(filesArg);
   }
 
   function riskSummary(file) {
@@ -2224,10 +2599,10 @@
   }
 
   // Where the reader is among the critical files the filter leaves visible.
-  function updateCriticalPos() {
+  function updateCriticalPos(filesArg) {
     const pos = $("next-critical-pos");
     if (!pos) return;
-    const files = filteredFiles();
+    const files = filesArg || filteredFiles();
     const critical = files.filter((f) => f.critical);
     const active = files[state.activeFileIdx];
     const at = active && active.critical ? critical.indexOf(active) : -1;
@@ -2252,7 +2627,7 @@
     syncDiffAnnotations();
     if (diffView) {
       const rec = diffView.cards.get(path);
-      if (rec) focusComposer(rec.body);
+      if (rec) focusComposer(rec.composerRow || rec.body);
     }
     updateFooter();
   }
@@ -2267,7 +2642,7 @@
       if (!rows.length) return;
       chunks.push(
         '<div class="diff-chunk" style="contain-intrinsic-block-size: auto ' + estH + 'px">' +
-        '<table class="diff-table unified"><tbody>' + rows.join("") + "</tbody></table></div>"
+        '<table class="diff-table unified"><colgroup><col class="col-ln"><col class="col-ln"><col></colgroup><tbody>' + rows.join("") + "</tbody></table></div>"
       );
       rows = [];
       rowCount = 0;
@@ -2278,7 +2653,7 @@
       if (rowCount >= DIFF_CHUNK_ROWS) flush();
       rows.push('<tr class="hunk-row"><td colspan="3">' + escHTML(hunk.header) + "</td></tr>");
       rowCount++;
-      estH += 28;
+      estH += DIFF_HUNK_H;
 
       for (const line of hunk.lines) {
         if (rowCount >= DIFF_CHUNK_ROWS) flush();
@@ -2297,7 +2672,7 @@
           '<td class="code-cell clickable"><span class="sigil">' + sigil + "</span><span>" + (line.html || "") + "</span></td></tr>"
         );
         rowCount++;
-        estH += 21;
+        estH += DIFF_ROW_H;
       }
     }
     flush();
@@ -2314,7 +2689,7 @@
       if (!rows.length) return;
       chunks.push(
         '<div class="diff-chunk" style="contain-intrinsic-block-size: auto ' + estH + 'px">' +
-        '<table class="diff-table split"><tbody>' + rows.join("") + "</tbody></table></div>"
+        '<table class="diff-table split"><colgroup><col class="col-ln"><col class="col-code"><col class="col-ln"><col class="col-code"></colgroup><tbody>' + rows.join("") + "</tbody></table></div>"
       );
       rows = [];
       rowCount = 0;
@@ -2325,7 +2700,7 @@
       if (rowCount >= DIFF_CHUNK_ROWS) flush();
       rows.push('<tr class="hunk-row"><td colspan="4">' + escHTML(hunk.header) + "</td></tr>");
       rowCount++;
-      estH += 28;
+      estH += DIFF_HUNK_H;
 
       for (const [left, right] of pairHunkLines(hunk.lines)) {
         if (rowCount >= DIFF_CHUNK_ROWS) flush();
@@ -2357,7 +2732,7 @@
 
         rows.push('<tr class="dline">' + lHtml + rHtml + "</tr>");
         rowCount++;
-        estH += 21;
+        estH += DIFF_ROW_H;
       }
     }
     flush();
@@ -2395,6 +2770,8 @@
       dirty.add(state.composer.path);
       if (state.collapsedFiles.has(state.composer.path)) {
         setCardCollapsed(state.composer.path, false);
+      } else {
+        ensureCardMounted(diffView.cards.get(state.composer.path));
       }
     }
     for (const path of dirty) syncCardAnnotations(path);
@@ -2405,25 +2782,60 @@
     const rows = new Map();
     const cells = new Map();
     if (rec.renderedMode === "split") {
-      rec.body.querySelectorAll("td[data-side][data-line]").forEach((td) => {
+      const tds = rec.body.querySelectorAll("td[data-side][data-line]");
+      for (let i = 0; i < tds.length; i++) {
+        const td = tds[i];
         const key = td.dataset.side + ":" + td.dataset.line;
         let list = cells.get(key);
         if (!list) { list = []; cells.set(key, list); }
         list.push(td);
         if (td.classList.contains("code-cell") && !rows.has(key)) rows.set(key, td.parentElement);
-      });
+      }
     } else {
-      rec.body.querySelectorAll("tr.dline[data-side][data-line]").forEach((tr) => {
-        const key = tr.dataset.side + ":" + tr.dataset.line;
+      const trs = rec.body.getElementsByClassName("dline");
+      for (let i = 0; i < trs.length; i++) {
+        const tr = trs[i];
+        const side = tr.dataset.side;
+        const line = tr.dataset.line;
+        if (!side || !line) continue;
+        const key = side + ":" + line;
         if (!rows.has(key)) rows.set(key, tr);
-      });
+      }
     }
     rec.rowIndex = { rows, cells };
     return rec.rowIndex;
   }
 
-  function findDiffAnchorRow(rec, side, lineNum) {
-    return ensureRowIndex(rec).rows.get(side + ":" + lineNum) || null;
+  function insertInlineRow(rec, anchorTr, node, extraClass) {
+    const colspan = rec.renderedMode === "split" ? 4 : 3;
+    const row = el("tr", { class: "inline-row " + extraClass }, [el("td", { colspan }, [node])]);
+    let after = anchorTr;
+    while (after.nextElementSibling && after.nextElementSibling.classList.contains("inline-row")) {
+      after = after.nextElementSibling;
+    }
+    after.after(row);
+    const chunk = anchorTr.closest(".diff-chunk");
+    if (chunk) {
+      const n = (rec.inlineChunks.get(chunk) || 0) + 1;
+      rec.inlineChunks.set(chunk, n);
+      if (n === 1) chunk.classList.add("has-inline");
+    }
+    return row;
+  }
+
+  function removeInlineRow(rec, row) {
+    if (!row) return;
+    const chunk = row.closest(".diff-chunk");
+    row.remove();
+    if (chunk) {
+      const n = (rec.inlineChunks.get(chunk) || 1) - 1;
+      if (n <= 0) {
+        rec.inlineChunks.delete(chunk);
+        chunk.classList.remove("has-inline");
+      } else {
+        rec.inlineChunks.set(chunk, n);
+      }
+    }
   }
 
   function syncCardAnnotations(path) {
@@ -2431,88 +2843,103 @@
     const rec = diffView.cards.get(path);
     if (!rec || !rec.rendered) return;
 
-    rec.body.querySelectorAll(".selected").forEach((n) => n.classList.remove("selected"));
-    rec.body.querySelectorAll("tr.inline-row").forEach((r) => r.remove());
-    rec.body.querySelectorAll(".diff-chunk.has-inline").forEach((ch) => ch.classList.remove("has-inline"));
-
-    const fileFindings = (diffView.findingsByPath[path] || []).filter((f) => f.line > 0);
-    const fileComments = state.diffComments.filter((c) => c.path === path);
+    const fileFindings = !rec.findingsMounted
+      ? (diffView.findingsByPath[path] || []).filter((f) => f.line > 0)
+      : [];
+    const commentsStale = rec.commentVersion !== state.diffCommentsVersion;
+    const fileComments = commentsStale ? state.diffComments.filter((c) => c.path === path) : null;
     const comp = state.composer && state.composer.path === path ? state.composer : null;
-    if (!fileFindings.length && !fileComments.length && !comp) {
-      diffView.annotatedPaths.delete(path);
+
+    // Clear previous composer selection and box in O(1) without scanning the card.
+    if (rec.selectedEls.length) {
+      for (let i = 0; i < rec.selectedEls.length; i++) rec.selectedEls[i].classList.remove("selected");
+      rec.selectedEls.length = 0;
+    }
+    if (rec.composerRow) {
+      removeInlineRow(rec, rec.composerRow);
+      rec.composerRow = null;
+    }
+
+    const needFindings = !rec.findingsMounted && fileFindings.length > 0;
+    const needComments = commentsStale && (rec.commentRows.length > 0 || fileComments.length > 0);
+    if (!needFindings && !needComments && !comp) {
+      rec.findingsMounted = true;
+      if (commentsStale) rec.commentVersion = state.diffCommentsVersion;
+      if (!rec.commentRows.length) diffView.annotatedPaths.delete(path);
       return;
     }
 
     const idx = ensureRowIndex(rec);
-    const colspan = rec.renderedMode === "split" ? 4 : 3;
-    const byRow = new Map();
-    const pushItem = (side, lineNum, node) => {
-      if (!lineNum) return;
-      const tr = idx.rows.get(side + ":" + lineNum);
-      if (!tr) return;
-      let list = byRow.get(tr);
-      if (!list) { list = []; byRow.set(tr, list); }
-      list.push(node);
-    };
 
-    fileFindings.forEach((f) => pushItem("new", f.line, renderFindingCard(f, false)));
+    if (needFindings) {
+      for (const f of fileFindings) {
+        const tr = idx.rows.get("new:" + f.line);
+        if (tr) insertInlineRow(rec, tr, renderFindingCard(f, false), "finding-row");
+      }
+    }
+    rec.findingsMounted = true;
 
-    let hasUserAnnotation = false;
-    fileComments.forEach((c) => {
-      hasUserAnnotation = true;
-      const range = (c.startLine === c.endLine ? "L" + c.startLine : "L" + c.startLine + "–" + c.endLine) + " (" + sideName(c.side) + ")";
-      pushItem(c.side, c.endLine, noteCard(c, range, () => removeWithUndo("diffComments", c)));
-    });
+    if (commentsStale) {
+      for (let i = 0; i < rec.commentRows.length; i++) removeInlineRow(rec, rec.commentRows[i]);
+      rec.commentRows.length = 0;
+      for (const c of fileComments) {
+        const tr = idx.rows.get(c.side + ":" + c.endLine);
+        if (!tr) continue;
+        const range = (c.startLine === c.endLine ? "L" + c.startLine : "L" + c.startLine + "–" + c.endLine) + " (" + sideName(c.side) + ")";
+        rec.commentRows.push(insertInlineRow(rec, tr, noteCard(c, range, () => removeWithUndo("diffComments", c)), "comment-row"));
+      }
+      rec.commentVersion = state.diffCommentsVersion;
+    }
 
     if (comp) {
-      hasUserAnnotation = true;
       const s = Math.min(comp.startLine, comp.endLine);
       const e = Math.max(comp.startLine, comp.endLine);
       for (let ln = s; ln <= e; ln++) {
         const key = comp.side + ":" + ln;
         if (rec.renderedMode === "split") {
           const tds = idx.cells.get(key);
-          if (tds) tds.forEach((td) => td.classList.add("selected"));
+          if (tds) {
+            for (let i = 0; i < tds.length; i++) {
+              tds[i].classList.add("selected");
+              rec.selectedEls.push(tds[i]);
+            }
+          }
         } else {
           const tr = idx.rows.get(key);
-          if (tr) tr.classList.add("selected");
+          if (tr) {
+            tr.classList.add("selected");
+            rec.selectedEls.push(tr);
+          }
         }
       }
-      pushItem(comp.side, e, composerBox({
-        title: (s === e ? "Note on line " + s : "Note on lines " + s + "–" + e) + " (" + sideName(comp.side) + ")",
-        subtitle: "Shift+click another line to cover a range",
-        tag: comp.tag,
-        text: comp.text,
-        placeholder: "What should the agent change or answer here?",
-        onTag: (t) => {
-          comp.tag = t;
-          const box = rec.body.querySelector(".composer-box");
-          if (box) {
-            box.querySelectorAll(".tag-chip").forEach((b) => {
-              const on = b.dataset.tag === t;
-              b.classList.toggle("on", on);
-              b.setAttribute("aria-pressed", String(on));
-            });
-          }
-          focusComposer(rec.body);
-        },
-        onInput: (val) => { comp.text = val; },
-        onSave: saveComposer,
-        onDiscard: () => discardComposer("composer"),
-      }));
+      const anchorTr = idx.rows.get(comp.side + ":" + e);
+      if (anchorTr) {
+        rec.composerRow = insertInlineRow(rec, anchorTr, composerBox({
+          title: (s === e ? "Note on line " + s : "Note on lines " + s + "–" + e) + " (" + sideName(comp.side) + ")",
+          subtitle: "Shift+click another line to cover a range",
+          tag: comp.tag,
+          text: comp.text,
+          placeholder: "What should the agent change or answer here?",
+          onTag: (t) => {
+            comp.tag = t;
+            const box = rec.composerRow && rec.composerRow.querySelector(".composer-box");
+            if (box) {
+              box.querySelectorAll(".tag-chip").forEach((b) => {
+                const on = b.dataset.tag === t;
+                b.classList.toggle("on", on);
+                b.setAttribute("aria-pressed", String(on));
+              });
+            }
+            focusComposer(rec.composerRow || rec.body);
+          },
+          onInput: (val) => { comp.text = val; },
+          onSave: saveComposer,
+          onDiscard: () => discardComposer("composer"),
+        }), "composer-row");
+      }
     }
 
-    byRow.forEach((nodes, tr) => {
-      const frag = document.createDocumentFragment();
-      nodes.forEach((node) => {
-        frag.appendChild(el("tr", { class: "inline-row" }, [el("td", { colspan }, [node])]));
-      });
-      tr.after(frag);
-      const chunk = tr.closest(".diff-chunk");
-      if (chunk) chunk.classList.add("has-inline");
-    });
-
-    if (hasUserAnnotation) diffView.annotatedPaths.add(path);
+    if (rec.commentRows.length || comp) diffView.annotatedPaths.add(path);
     else diffView.annotatedPaths.delete(path);
   }
 
@@ -2533,15 +2960,23 @@
       tag: c.tag || "fix",
       comment: text,
     });
+    state.diffCommentsVersion++;
     state.composer = null;
     autoSuggestChanges();
     refreshView();
   }
 
   function scrollToFile(path, instant) {
-    const card = diffView?.cards.get(path)?.card || document.querySelector('.diff-card[data-file="' + CSS.escape(path) + '"]');
-    const still = instant || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (card) card.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "start" });
+    const rec = diffView?.cards.get(path);
+    const card = rec?.card || document.querySelector('.diff-card[data-file="' + CSS.escape(path) + '"]');
+    if (!card) return;
+    if (rec) ensureCardMounted(rec);
+    let still = instant || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!still && diffView) {
+      const dist = Math.abs(card.offsetTop - diffView.scroll.scrollTop);
+      if (dist > (diffView.scroll.clientHeight || 800) * 2) still = true;
+    }
+    card.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "start" });
   }
 
   function jumpToFile(path) {
@@ -2560,11 +2995,12 @@
         b.setAttribute("aria-pressed", String(on));
       });
       setCardCollapsed(clean, false);
-      const idx = filteredFiles().findIndex((f) => f.path === clean);
+      const vis = filteredFiles();
+      const idx = vis.findIndex((f) => f.path === clean);
       if (idx >= 0) state.activeFileIdx = idx;
-      renderFileTree();
-      syncDiffFilter();
-      setActiveSidebarFile(clean);
+      renderFileTree(vis);
+      syncDiffFilter(vis);
+      setActiveSidebarFile(clean, vis);
     }
     if (switched) requestAnimationFrame(() => scrollToFile(clean));
     else scrollToFile(clean);
@@ -2578,7 +3014,7 @@
       const idx = (start + step) % files.length;
       if (pred(files[idx])) {
         state.activeFileIdx = idx;
-        setActiveSidebarFile(files[idx].path);
+        setActiveSidebarFile(files[idx].path, files);
         if (state.collapsedFiles.has(files[idx].path)) setCardCollapsed(files[idx].path, false);
         scrollToFile(files[idx].path, instant);
         return;
@@ -2805,6 +3241,7 @@
     $("footer").hidden = true;
     $("tabs").hidden = true;
     $("cancel-btn").hidden = true;
+    cancelMountQueue();
     tabPanes.clear();
     diffView = null;
     docsView = null;
@@ -2927,7 +3364,7 @@
         if (!files.length) return;
         const delta = e.key === "j" ? 1 : -1;
         state.activeFileIdx = (state.activeFileIdx + delta + files.length) % files.length;
-        setActiveSidebarFile(files[state.activeFileIdx].path);
+        setActiveSidebarFile(files[state.activeFileIdx].path, files);
         if (state.collapsedFiles.has(files[state.activeFileIdx].path)) {
           setCardCollapsed(files[state.activeFileIdx].path, false);
         }

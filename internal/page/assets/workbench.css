@@ -625,16 +625,12 @@ kbd {
 
 .diff-scroll {
   flex: 1;
+  position: relative;
   overflow-y: auto;
   /* No top padding: sticky file headers pin to the padding edge, and content
-     would show through above them. The first card gets the gap instead. */
+     would show through above them. Each card gets top margin instead. */
   padding: 0 18px 40px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
 }
-.diff-scroll > * { flex-shrink: 0; }
-.diff-scroll > :first-child { margin-top: 14px; }
 
 .empty-state {
   margin: 40px auto;
@@ -655,6 +651,7 @@ kbd {
 
 /* Diff File Card */
 .diff-card {
+  margin-top: 14px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -663,7 +660,7 @@ kbd {
 .diff-card[hidden] { display: none; }
 .diff-card.is-critical {
   border-color: var(--warn-line);
-  box-shadow: inset 3px 0 0 var(--warn-line);
+  border-left: 3px solid var(--warn-line);
 }
 
 .diff-card-head {
@@ -721,31 +718,42 @@ kbd {
 .diff-table-wrap { overflow-x: auto; container-type: inline-size; }
 
 /* Chunked diff tables let the browser skip layout and paint for off-screen rows
-   while keeping native Cmd+F, sticky file headers, and inline scroll widths intact. */
+   while keeping native Cmd+F, sticky file headers, and stable scroll widths. */
 .diff-chunks {
+  font-family: var(--mono);
+  font-size: 13px;
   min-width: 100%;
-  width: max-content;
+  width: max(100%, calc(var(--ln-w, 48px) * 2 + var(--max-cols, 0) * 1ch + 44px));
 }
-.diff-chunks.split-chunks { width: 100%; }
+.diff-chunks.split-chunks {
+  min-width: 100%;
+  width: 100%;
+}
 .diff-chunk {
   width: 100%;
   content-visibility: auto;
-  contain-intrinsic-block-size: auto 1680px;
+  contain-intrinsic-block-size: auto 1600px;
 }
 .diff-chunk.has-inline { content-visibility: visible; }
 
 .diff-table {
   width: 100%;
-  border-collapse: collapse;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
   font-family: var(--mono);
   font-size: 13px;
-  line-height: 1.55;
+  line-height: 20px;
   tab-size: 4;
 }
+.diff-table col.col-ln { width: var(--ln-w, 48px); }
+.diff-table.split col.col-code { width: calc(50% - var(--ln-w, 48px)); }
 
 .hunk-row td {
   background: var(--hunk-bg);
   color: var(--hunk-ink);
+  height: 28px;
+  line-height: 20px;
   padding: 3px 12px;
   font-size: 12.5px;
   border-top: 1px solid var(--line);
@@ -809,8 +817,7 @@ kbd {
 .add .sigil { color: var(--add-ink); }
 .del .sigil { color: var(--del-ink); }
 
-.diff-table.split { table-layout: fixed; }
-.diff-table.split .code-cell { width: 50%; white-space: pre-wrap; word-break: break-word; }
+.diff-table.split .code-cell { white-space: pre-wrap; word-break: break-word; }
 .diff-table.split .split-sep { border-left: 1px solid var(--line); }
 .diff-table.split td.empty-cell { background: var(--surface-2); }
 
@@ -1760,7 +1767,7 @@ kbd {
   .tabs { order: 4; flex-basis: 100%; }
   .tabs > button { flex: 1; justify-content: center; }
   .diff-scroll { padding: 0 10px 32px; }
-  .diff-scroll > :first-child { margin-top: 10px; }
+  .diff-card { margin-top: 10px; }
   .vis-stage-scroll { padding: 12px 10px 32px; }
 }
 
