@@ -528,11 +528,12 @@
           if (rec) focusComposer(rec.composerRow || rec.body);
         }
       } else if (key === "docs") {
-        if (!docsView || docsView.docIdx !== state.activeDocIdx) {
+        if (!docsView) {
           renderDocsView(pane);
         } else {
           syncSidebarDOM(docsView.sidebar, docsView.sideToggleBtn, "contents");
-          syncDocAnnotations();
+          if (docsView.docIdx !== state.activeDocIdx) activateDoc(state.activeDocIdx);
+          else syncDocAnnotations();
           if (state.docComposer) focusComposer(docsView.body);
         }
       } else if (key === "visuals" && visualsView) {
@@ -580,12 +581,11 @@
       }
     } else if (state.activeTab === "docs" && docsView) {
       if (docsView.docIdx !== state.activeDocIdx) {
-        const pane = tabPanes.get("docs");
-        if (pane) renderDocsView(pane);
+        activateDoc(state.activeDocIdx);
       } else {
         syncDocAnnotations();
-        if (state.docComposer) focusComposer(docsView.body);
       }
+      if (state.docComposer) focusComposer(docsView.body);
     } else if (state.activeTab === "visuals" && visualsView) {
       syncVisualsStageIfNeeded();
       syncVisualsAnnotations();
@@ -1468,8 +1468,8 @@
     hideSelectionPopover();
     pane.innerHTML = "";
     const docs = state.payload.docs || [];
-    const doc = docs[state.activeDocIdx] || docs[0];
-    if (!doc) { docsView = null; return; }
+    if (!docs.length) { docsView = null; return; }
+    if (state.activeDocIdx < 0 || state.activeDocIdx >= docs.length) state.activeDocIdx = 0;
 
     const layout = el("div", { class: "split-layout" });
     const sidebar = el("aside", { class: "side-panel padded" + (state.sidebarOpen ? "" : " collapsed"), id: "doc-sidebar" });
@@ -1483,25 +1483,12 @@
       ]));
     }
 
-    if (doc.toc && doc.toc.length) {
-      const tocList = el("div", { class: "stack" });
-      doc.toc.forEach((entry) => {
-        tocList.appendChild(el("button", {
-          type: "button",
-          class: "toc-item lvl-" + entry.level,
-          text: entry.text,
-          title: entry.text + " (line " + entry.line + ")",
-          onclick: () => {
-            const target = document.getElementById(entry.id);
-            if (target) target.scrollIntoView({ block: "start" });
-          },
-        }));
-      });
-      sidebar.appendChild(el("div", {}, [
-        el("div", { class: "doc-section-title", text: "Contents" }),
-        tocList,
-      ]));
-    }
+    const tocList = el("div", { class: "stack" });
+    const tocSection = el("div", { hidden: true }, [
+      el("div", { class: "doc-section-title", text: "Contents" }),
+      tocList,
+    ]);
+    sidebar.appendChild(tocSection);
 
     const annTitle = el("div", { class: "doc-section-title" });
     const annList = el("div", { class: "stack" });
@@ -1510,16 +1497,46 @@
 
     const main = el("div", { class: "main-pane" });
     const sideToggleBtn = sideToggle("contents");
+    const lineCountHint = el("span", { class: "side-hint" });
     main.appendChild(el("div", { class: "pane-toolbar" }, [
       el("div", { class: "toolbar-left" }, [
         sideToggleBtn,
         el("span", { class: "side-hint", text: "Select text to comment on it" }),
       ]),
-      el("div", { class: "toolbar-right" }, [
-        el("span", { class: "side-hint", text: plural(doc.lines, "line", "lines") }),
-      ]),
+      el("div", { class: "toolbar-right" }, [lineCountHint]),
     ]));
+    layout.appendChild(main);
+    pane.appendChild(layout);
 
+    docsView = {
+      pane,
+      doc: null,
+      docIdx: -1,
+      active: null,
+      sidebar,
+      sideToggleBtn,
+      docSwitcher,
+      switcherItems: new Map(),
+      tocSection,
+      tocList,
+      annTitle,
+      annList,
+      main,
+      lineCountHint,
+      metaCounts: null,
+      scroll: null,
+      body: null,
+      blocksByStart: null,
+      annotatedLines: null,
+      docCache: new Map(),
+    };
+
+    buildDocSwitcher();
+    activateDoc(state.activeDocIdx);
+    if (state.docComposer) focusComposer(docsView.body);
+  }
+
+  function createDocRecord(doc, idx) {
     const scroll = el("div", { class: "doc-scroll", id: "doc-scroll" });
     const sheet = el("article", { class: "doc-sheet" });
     const metaCounts = el("span");
@@ -1527,33 +1544,98 @@
       el("span", { class: "doc-sheet-path", text: doc.path }),
       metaCounts,
     ]));
-
     const body = el("div", { class: "md-body", id: "md-body", html: doc.html });
     sheet.appendChild(body);
     scroll.appendChild(sheet);
-    main.appendChild(scroll);
-    layout.appendChild(main);
-    pane.appendChild(layout);
+    scroll.addEventListener("scroll", () => {
+      if (state.selPopover) hideSelectionPopover();
+    }, { passive: true });
 
-    docsView = {
-      pane,
+    const rec = {
       doc,
-      docIdx: state.activeDocIdx,
-      sidebar,
-      sideToggleBtn,
-      docSwitcher,
-      annTitle,
-      annList,
-      metaCounts,
+      idx,
       scroll,
+      metaCounts,
       body,
       blocksByStart: new Map(),
+      decisionsById: new Map(),
       annotatedLines: new Set(),
+      scrollTop: 0,
     };
+    enhanceDocBody(rec);
+    return rec;
+  }
 
-    enhanceDocBody(body, doc);
+  function activateDoc(idx) {
+    if (!docsView) return;
+    const docs = state.payload.docs || [];
+    const doc = docs[idx] || docs[0];
+    if (!doc) return;
+    const normIdx = docs[idx] ? idx : 0;
+    hideSelectionPopover();
+
+    if (docsView.active && docsView.active.idx !== normIdx) {
+      docsView.active.scrollTop = docsView.active.scroll.scrollTop;
+      const chunks = docsView.active.body.querySelectorAll(".md-chunk");
+      if (chunks.length) {
+        const padTop = parseFloat(getComputedStyle(chunks[0]).paddingTop) || 0;
+        const heights = Array.from(chunks, (ch) => Math.round(ch.offsetHeight - padTop));
+        for (let i = 0; i < chunks.length; i++) {
+          if (heights[i] > 0) {
+            const val = "auto " + heights[i] + "px";
+            if (chunks[i].style.containIntrinsicBlockSize !== val) {
+              chunks[i].style.containIntrinsicBlockSize = val;
+            }
+          }
+        }
+      }
+      docsView.active.scroll.remove();
+    }
+
+    let rec = docsView.docCache.get(normIdx);
+    if (!rec) {
+      rec = createDocRecord(doc, normIdx);
+      docsView.docCache.set(normIdx, rec);
+    }
+    if (!rec.scroll.isConnected) {
+      docsView.main.appendChild(rec.scroll);
+    }
+    rec.scroll.scrollTop = rec.scrollTop;
+
+    docsView.active = rec;
+    docsView.doc = rec.doc;
+    docsView.docIdx = normIdx;
+    docsView.metaCounts = rec.metaCounts;
+    docsView.scroll = rec.scroll;
+    docsView.body = rec.body;
+    docsView.blocksByStart = rec.blocksByStart;
+    docsView.annotatedLines = rec.annotatedLines;
+    docsView.lineCountHint.textContent = plural(doc.lines, "line", "lines");
+
+    renderDocTOC(rec);
     syncDocAnnotations();
-    if (state.docComposer) focusComposer(body);
+  }
+
+  function renderDocTOC(rec) {
+    if (!docsView) return;
+    const toc = rec.doc.toc || [];
+    docsView.tocList.innerHTML = "";
+    docsView.tocSection.hidden = toc.length === 0;
+    if (!toc.length) return;
+    const frag = document.createDocumentFragment();
+    toc.forEach((entry) => {
+      frag.appendChild(el("button", {
+        type: "button",
+        class: "toc-item lvl-" + entry.level,
+        text: entry.text,
+        title: entry.text + " (line " + entry.line + ")",
+        onclick: () => {
+          const target = rec.body.querySelector("#" + CSS.escape(entry.id));
+          if (target) target.scrollIntoView({ block: "start" });
+        },
+      }));
+    });
+    docsView.tocList.appendChild(frag);
   }
 
   function formatLines(s, e) {
@@ -1561,24 +1643,23 @@
     return s === e || !e ? "L" + s : "L" + s + "–" + e;
   }
 
-  function renderDocSwitcher() {
+  function buildDocSwitcher() {
     if (!docsView || !docsView.docSwitcher) return;
     const docs = state.payload.docs || [];
-    const counts = new Map();
-    for (const c of state.docComments) counts.set(c.file, (counts.get(c.file) || 0) + 1);
     docsView.docSwitcher.innerHTML = "";
+    docsView.switcherItems.clear();
     const frag = document.createDocumentFragment();
     docs.forEach((d, idx) => {
-      const cnt = counts.get(d.path) || 0;
-      frag.appendChild(el("button", {
+      const btn = el("button", {
         type: "button",
         class: "file-item" + (idx === state.activeDocIdx ? " active" : ""),
         onclick: () => {
           if (idx === state.activeDocIdx) return;
           const draft = state.docComposer;
           state.docComposer = null;
+          if (draft) syncDocAnnotations();
           state.activeDocIdx = idx;
-          renderDocsView(docsView.pane);
+          activateDoc(idx);
           updateFooter();
           if (draft && (draft.text || "").trim()) offerDraftUndo({ kind: "docComposer", draft });
         },
@@ -1588,22 +1669,50 @@
           el("div", { class: "file-base", text: d.title }),
           el("div", { class: "file-dir", text: d.path }),
         ]),
-        cnt > 0 ? el("span", { class: "cnt-tag", title: plural(cnt, "note", "notes"), text: String(cnt) }) : null,
-      ]));
+      ]);
+      docsView.switcherItems.set(d.path, { btn, cntTag: null, idx, path: d.path });
+      frag.appendChild(btn);
     });
     docsView.docSwitcher.appendChild(frag);
+    syncDocSwitcher();
+  }
+
+  function syncDocSwitcher() {
+    if (!docsView || !docsView.docSwitcher) return;
+    const counts = new Map();
+    for (const c of state.docComments) counts.set(c.file, (counts.get(c.file) || 0) + 1);
+    docsView.switcherItems.forEach((entry) => {
+      entry.btn.classList.toggle("active", entry.idx === state.activeDocIdx);
+      const cnt = counts.get(entry.path) || 0;
+      if (cnt > 0) {
+        const text = String(cnt);
+        const title = plural(cnt, "note", "notes");
+        if (entry.cntTag) {
+          if (entry.cntTag.textContent !== text) entry.cntTag.textContent = text;
+          if (entry.cntTag.title !== title) entry.cntTag.title = title;
+        } else {
+          entry.cntTag = el("span", { class: "cnt-tag", title, text });
+          entry.btn.appendChild(entry.cntTag);
+        }
+      } else if (entry.cntTag) {
+        entry.cntTag.remove();
+        entry.cntTag = null;
+      }
+    });
   }
 
   function renderDocSidebarMeta() {
-    if (!docsView) return;
+    if (!docsView || !docsView.doc) return;
     const doc = docsView.doc;
     const docAnns = state.docComments.filter((c) => c.file === doc.path);
     const metaParts = [plural(doc.lines, "line", "lines")];
     if ((doc.decisions || []).length) metaParts.push(plural(doc.decisions.length, "decision", "decisions"));
     metaParts.push(plural(docAnns.length, "note", "notes"));
-    docsView.metaCounts.textContent = metaParts.join(" · ");
+    const metaText = metaParts.join(" · ");
+    if (docsView.metaCounts.textContent !== metaText) docsView.metaCounts.textContent = metaText;
 
-    docsView.annTitle.textContent = "Your notes (" + docAnns.length + ")";
+    const titleText = "Your notes (" + docAnns.length + ")";
+    if (docsView.annTitle.textContent !== titleText) docsView.annTitle.textContent = titleText;
     docsView.annList.innerHTML = "";
     if (docAnns.length === 0) {
       docsView.annList.appendChild(el("div", { class: "side-empty", text: "Select text, or hover a paragraph and click +, to add a note." }));
@@ -1632,22 +1741,68 @@
     docsView.annList.appendChild(frag);
   }
 
-  function enhanceDocBody(body, doc) {
+  function estimateDocNodeH(node) {
+    const tag = node.tagName;
+    if (tag === "H1") return 48;
+    if (tag === "H2") return 64;
+    if (tag === "H3" || tag === "H4" || tag === "H5" || tag === "H6") return 48;
+    if (tag === "HR") return 49;
+    if (node.classList.contains("md-decision")) {
+      return 62 + node.getElementsByClassName("md-opt-btn").length * 68;
+    }
+    if (node.classList.contains("diagram")) {
+      const svg = node.querySelector("svg");
+      const h = svg ? Number(svg.getAttribute("height") || 0) : 0;
+      return (h > 0 ? h : 160) + 40;
+    }
+    if (node.classList.contains("md-code")) {
+      const pre = node.querySelector("pre");
+      const lines = pre ? (pre.textContent || "").split("\n").length : 3;
+      return 52 + lines * 20;
+    }
+    if (node.classList.contains("md-table")) {
+      return 36 + node.getElementsByTagName("tr").length * 38;
+    }
+    if (tag === "UL" || tag === "OL") {
+      return 16 + node.getElementsByTagName("li").length * 30;
+    }
+    if (node.classList.contains("md-callout") || tag === "BLOCKQUOTE") {
+      const len = (node.textContent || "").length;
+      return 44 + Math.max(1, Math.ceil(len / 75)) * 25;
+    }
+    const len = (node.textContent || "").length;
+    return 14 + Math.max(1, Math.ceil(len / 84)) * 26;
+  }
+
+  function enhanceDocBody(rec) {
+    const { body, doc, blocksByStart, decisionsById } = rec;
     body.querySelectorAll(".md-opt-btn").forEach((btn) => {
       const decID = btn.dataset.decision;
       const optID = btn.dataset.option;
-      if (state.choices[decID] === optID) btn.classList.add("on");
-      btn.setAttribute("aria-pressed", String(state.choices[decID] === optID));
-      btn.addEventListener("click", () => {
-        if (state.choices[decID] === optID) delete state.choices[decID];
-        else state.choices[decID] = optID;
-        body.querySelectorAll('.md-opt-btn[data-decision="' + CSS.escape(decID) + '"]').forEach((b) => {
-          const on = state.choices[decID] === b.dataset.option;
-          b.classList.toggle("on", on);
-          b.setAttribute("aria-pressed", String(on));
-        });
-        updateFooter();
-      });
+      const on = state.choices[decID] === optID;
+      if (on) btn.classList.add("on");
+      btn.setAttribute("aria-pressed", String(on));
+      let group = decisionsById.get(decID);
+      if (!group) { group = []; decisionsById.set(decID, group); }
+      group.push(btn);
+    });
+
+    body.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest(".md-opt-btn") : null;
+      if (!btn || !body.contains(btn)) return;
+      const decID = btn.dataset.decision;
+      const optID = btn.dataset.option;
+      if (state.choices[decID] === optID) delete state.choices[decID];
+      else state.choices[decID] = optID;
+      const group = decisionsById.get(decID) || [];
+      for (let i = 0; i < group.length; i++) {
+        const b = group[i];
+        const on = state.choices[decID] === b.dataset.option;
+        if (b.classList.contains("on") !== on) b.classList.toggle("on", on);
+        const pressed = String(on);
+        if (b.getAttribute("aria-pressed") !== pressed) b.setAttribute("aria-pressed", pressed);
+      }
+      updateFooter();
     });
 
     const blocks = [...body.querySelectorAll(".md-block")];
@@ -1655,8 +1810,8 @@
       const sLine = Number(blk.dataset.lineStart || 0);
       const eLine = Number(blk.dataset.lineEnd || sLine);
       if (!sLine) return;
-      let list = docsView.blocksByStart.get(sLine);
-      if (!list) { list = []; docsView.blocksByStart.set(sLine, list); }
+      let list = blocksByStart.get(sLine);
+      if (!list) { list = []; blocksByStart.set(sLine, list); }
       list.push(blk);
 
       blk.prepend(el("button", {
@@ -1679,23 +1834,29 @@
       const frag = document.createDocumentFragment();
       for (let i = 0; i < children.length; i += DOC_CHUNK_BLOCKS) {
         const slice = children.slice(i, i + DOC_CHUNK_BLOCKS);
+        let estH = 0;
+        for (let k = 0; k < slice.length; k++) estH += estimateDocNodeH(slice[k]);
         const chunk = el("div", { class: "md-chunk" });
-        chunk.style.containIntrinsicBlockSize = "auto " + (slice.length * 48) + "px";
+        chunk.style.containIntrinsicBlockSize = "auto " + Math.max(120, Math.round(estH)) + "px";
         slice.forEach((node) => chunk.appendChild(node));
         frag.appendChild(chunk);
       }
       body.appendChild(frag);
     }
 
-    body.addEventListener("mouseup", () => {
+    body.addEventListener("mouseup", (ev) => {
+      if (ev.target && ev.target.closest && ev.target.closest(".md-decision, button, .composer-box, .comment-card")) {
+        if (state.selPopover) hideSelectionPopover();
+        return;
+      }
       setTimeout(() => inspectDocSelection(body, doc), 10);
     });
   }
 
   function syncDocAnnotations() {
-    if (!docsView) return;
+    if (!docsView || !docsView.doc) return;
     const doc = docsView.doc;
-    renderDocSwitcher();
+    syncDocSwitcher();
     renderDocSidebarMeta();
 
     const dirty = new Set(docsView.annotatedLines);
@@ -3111,12 +3272,12 @@
     return parts.join(" · ");
   }
 
-  function nextHint() {
+  function nextHint(counts) {
     if (activeComposerKind()) {
       return "Type your note · Ctrl/⌘+Enter to add · Esc to cancel";
     }
     if (state.selPopover) return "Click Comment to annotate the selected text";
-    const c = stagedCounts();
+    const c = counts || stagedCounts();
     if (c.total > 0) {
       const breakdown = c.total === c.notes ? "" : " (" + stagedBreakdown(c) + ")";
       return stagedNoun(c) + " ready" + breakdown + ". Check the verdict, then send.";
@@ -3143,10 +3304,10 @@
     return "Read the changes. Click a line to comment, or approve and send.";
   }
 
-  function updateHint() {
+  function updateHint(counts) {
     const h = $("next-hint");
     if (!h || !state.payload) return;
-    const text = nextHint();
+    const text = nextHint(counts);
     if (h.textContent !== text) h.textContent = text;
   }
 
@@ -3154,21 +3315,32 @@
     if (!state.payload) return;
     document.querySelectorAll(".verdict-group > button").forEach((b) => {
       const on = b.dataset.verdict === state.verdict;
-      b.classList.toggle("on", on);
-      b.setAttribute("aria-pressed", String(on));
+      if (b.classList.contains("on") !== on) b.classList.toggle("on", on);
+      const pressed = String(on);
+      if (b.getAttribute("aria-pressed") !== pressed) b.setAttribute("aria-pressed", pressed);
     });
     const c = stagedCounts();
-    $("send-label").textContent = SEND_LABEL[state.verdict] || SEND_LABEL.approve;
+    const labelText = SEND_LABEL[state.verdict] || SEND_LABEL.approve;
+    const sendLabel = $("send-label");
+    if (sendLabel.textContent !== labelText) sendLabel.textContent = labelText;
     const badge = $("send-badge");
-    badge.hidden = c.total === 0;
-    badge.textContent = String(c.total);
-    $("send-btn").setAttribute("aria-label", (SEND_LABEL[state.verdict] || "") + (c.total ? " (" + stagedNoun(c) + ")" : ""));
+    const hideBadge = c.total === 0;
+    if (badge.hidden !== hideBadge) badge.hidden = hideBadge;
+    const badgeText = String(c.total);
+    if (badge.textContent !== badgeText) badge.textContent = badgeText;
+    const aria = (SEND_LABEL[state.verdict] || "") + (c.total ? " (" + stagedNoun(c) + ")" : "");
+    const sendBtn = $("send-btn");
+    if (sendBtn.getAttribute("aria-label") !== aria) sendBtn.setAttribute("aria-label", aria);
     if (state.cancelArmed) {
       if (c.total === 0) disarmCancel();
-      else $("cancel-btn").textContent = "Discard " + stagedNoun(c) + "?";
+      else {
+        const cancelText = "Discard " + stagedNoun(c) + "?";
+        const cancelBtn = $("cancel-btn");
+        if (cancelBtn.textContent !== cancelText) cancelBtn.textContent = cancelText;
+      }
     }
     updateChecklistLabel();
-    updateHint();
+    updateHint(c);
   }
 
   // ---------- Send and cancel ----------

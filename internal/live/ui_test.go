@@ -1718,3 +1718,209 @@ func TestVisualFlipAndScrollOptimization(t *testing.T) {
 		}
 	})
 }
+
+func makeRichSpecDoc(id, path, title, decPrefix string) review.DocView {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\n", title)
+	for i := 1; i <= 60; i++ {
+		fmt.Fprintf(&b, "## Section %d\n\n", i)
+		fmt.Fprintf(&b, "Paragraph %d describes architecture boundaries, invariants, and lifecycle guarantees for %s.\n\n", i, title)
+		if i%6 == 0 {
+			d := i / 6
+			fmt.Fprintf(&b, "### Decision %d {id=\"%s-%d\"}\n", d, decPrefix, d)
+			fmt.Fprintf(&b, "- [opt-a] Option A %d {recommended} — Minimal stateless approach\n", d)
+			fmt.Fprintf(&b, "- [opt-b] Option B %d — Adds local cache layer\n", d)
+			fmt.Fprintf(&b, "- [opt-c] Option C %d — Defers to next milestone\n", d)
+			fmt.Fprintf(&b, "- [opt-d] Option D %d — Full boundary rewrite\n\n", d)
+		}
+		if i%15 == 0 {
+			fmt.Fprintf(&b, "```mermaid\nflowchart LR\n  A%d[Step %d] -->|next| B%d[Done +]\n```\n\n", i, i, i)
+		}
+		if i%10 == 0 {
+			fmt.Fprintf(&b, "| Key | Value |\n| --- | --- |\n| K%d | V%d |\n| M%d | N%d |\n\n", i, i, i, i)
+			fmt.Fprintf(&b, "```\nfunc step%d() error {\n\treturn nil\n}\n```\n\n", i)
+		}
+	}
+	return review.RenderMarkdown(id, path, b.String())
+}
+
+func TestSpecScrollOptionsAndMultiDocPreservation(t *testing.T) {
+	docA := makeRichSpecDoc("doc-1", "docs/spec-a.md", "Spec A", "dec-a")
+	docB := makeRichSpecDoc("doc-2", "docs/spec-b.md", "Spec B", "dec-b")
+	bundle := &review.Bundle{
+		Payload: review.Payload{
+			Title: "Specs",
+			Docs:  []review.DocView{docA, docB},
+		},
+		Frames: map[string]*review.FrameBundle{},
+		Assets: map[string]review.VisualAsset{},
+	}
+
+	u := openUI(t, bundle, uiOptions{width: 1280, height: 820})
+	p := u.p
+	p.WaitFor(`document.querySelectorAll('#md-body .md-chunk').length >= 6`)
+
+	// AC-2: scroll/hover CSS properties and decision/code containment.
+	var cssCheck struct {
+		ScrollWillChange string
+		AddBtnWillChange string
+		DecOverflow      string
+		DecContain       string
+		CodeOverflow     string
+		OptTransition    string
+	}
+	p.MustEval(`(() => {
+		const sc = document.getElementById('doc-scroll');
+		const addBtn = document.querySelector('#md-body .block-add-btn');
+		const dec = document.querySelector('#md-body .md-decision');
+		const code = document.querySelector('#md-body .md-code');
+		const opt = document.querySelector('#md-body .md-opt-btn');
+		return {
+			ScrollWillChange: getComputedStyle(sc).willChange,
+			AddBtnWillChange: getComputedStyle(addBtn).willChange,
+			DecOverflow: getComputedStyle(dec).overflow,
+			DecContain: getComputedStyle(dec).contain,
+			CodeOverflow: getComputedStyle(code).overflow,
+			OptTransition: getComputedStyle(opt).transitionDuration,
+		};
+	})()`, &cssCheck)
+	if !strings.Contains(cssCheck.ScrollWillChange, "scroll-position") ||
+		!strings.Contains(cssCheck.AddBtnWillChange, "opacity") ||
+		cssCheck.DecOverflow != "clip" ||
+		!strings.Contains(cssCheck.DecContain, "layout") ||
+		!strings.Contains(cssCheck.DecContain, "style") ||
+		cssCheck.CodeOverflow != "clip" ||
+		cssCheck.OptTransition != "0s" {
+		t.Fatalf("unexpected spec scroll/option CSS: %+v", cssCheck)
+	}
+
+	// AC-2: improved chunk height estimation keeps scrollHeight drift bounded while scrolling through a long rich spec.
+	var driftPx int
+	p.MustEval(`(async () => {
+		const sc = document.getElementById('doc-scroll');
+		const heights = [];
+		for (let y = 0; y <= 14000; y += 2000) {
+			sc.scrollTop = y;
+			await new Promise((r) => requestAnimationFrame(r));
+			heights.push(Math.round(sc.scrollHeight));
+		}
+		sc.scrollTop = 0;
+		await new Promise((r) => requestAnimationFrame(r));
+		return Math.max(...heights) - Math.min(...heights);
+	})()`, &driftPx)
+	if driftPx > 1800 {
+		t.Fatalf("spec chunk scrollHeight drifted by %dpx, want <= 1800px", driftPx)
+	}
+
+	// AC-2: scrolling #doc-scroll dismisses an open #sel-popover instead of leaving it stranded.
+	p.MustEval(`(() => {
+		const para = document.querySelector('#md-body p.md-block');
+		const tn = [...para.childNodes].find((n) => n.nodeType === 3 && n.textContent.includes('architecture'));
+		const range = document.createRange();
+		const idx = tn.textContent.indexOf('architecture');
+		range.setStart(tn, idx);
+		range.setEnd(tn, idx + 'architecture'.length);
+		const sel = getSelection();
+		sel.removeAllRanges();
+		sel.addRange(range);
+		document.getElementById('md-body').dispatchEvent(new MouseEvent('mouseup', {bubbles: true}));
+	})()`, nil)
+	p.WaitFor(`document.getElementById('sel-popover') !== null`)
+	p.MustEval(`(() => {
+		const sc = document.getElementById('doc-scroll');
+		sc.scrollTop = 300;
+		sc.dispatchEvent(new Event('scroll'));
+	})()`, nil)
+	p.WaitFor(`document.getElementById('sel-popover') === null`)
+
+	// AC-1: option clicks do not animate transform and do not mutate #footer when staged counts/verdict are unchanged.
+	p.MustEval(recordMotion, nil)
+	u.motion()
+	u.click(`.md-opt-btn[data-decision="dec-a-1"][data-option="opt-a"]`)
+	p.WaitFor(`document.querySelector('.md-opt-btn[data-decision="dec-a-1"][data-option="opt-a"]').classList.contains('on')`)
+	p.MustEval(`(() => {
+		window.__footerMutations = 0;
+		window.__footerObs = new MutationObserver((list) => { window.__footerMutations += list.length; });
+		window.__footerObs.observe(document.getElementById('footer'), {subtree: true, childList: true, characterData: true, attributes: true});
+	})()`, nil)
+	u.click(`.md-opt-btn[data-decision="dec-a-1"][data-option="opt-b"]`)
+	u.click(`.md-opt-btn[data-decision="dec-a-1"][data-option="opt-a"]`)
+	if got := u.motion(); len(got) > 0 {
+		t.Fatalf("clicking decision option triggered motion: %v", got)
+	}
+	var footerMuts int
+	p.MustEval(`(() => { window.__footerObs.disconnect(); return window.__footerMutations; })()`, &footerMuts)
+	if footerMuts != 0 {
+		t.Fatalf("switching between options mutated #footer %d times when count/verdict did not change, want 0", footerMuts)
+	}
+
+	// AC-3: multi-document switching preserves #md-body, Mermaid SVG, scrollTop, switcher buttons, and unique TOC IDs.
+	p.MustEval(`(() => {
+		document.getElementById('doc-scroll').scrollTop = 1800;
+		window.__docABody = document.getElementById('md-body');
+		window.__docASvg = document.querySelector('#md-body svg');
+		window.__docSwitchBtns = [...document.querySelectorAll('#doc-sidebar .file-item')];
+	})()`, nil)
+
+	// Open a written draft on Spec A, switch to Spec B, verify Undo returns to Spec A with preserved DOM and draft.
+	u.click(`#md-body p.md-block .block-add-btn`)
+	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
+	p.Type("Draft on Spec A")
+	p.MustEval(`document.getElementById('doc-scroll').scrollTop = 1800`, nil)
+
+	u.click(`#doc-sidebar .file-item:nth-child(2)`)
+	p.WaitFor(`document.querySelector('.doc-sheet-path')?.textContent === 'docs/spec-b.md'`)
+	u.wantText("#toast-text", "Draft discarded")
+
+	var docBCheck struct {
+		SwitchPreserved bool
+		UniqueHeadingID int
+	}
+	p.MustEval(`({
+		SwitchPreserved: [...document.querySelectorAll('#doc-sidebar .file-item')].every((b, i) => b === window.__docSwitchBtns[i] && b.isConnected),
+		UniqueHeadingID: document.querySelectorAll('#md-h-section-1').length,
+	})`, &docBCheck)
+	if !docBCheck.SwitchPreserved || docBCheck.UniqueHeadingID != 1 {
+		t.Fatalf("unexpected multi-doc state on Spec B: %+v", docBCheck)
+	}
+
+	// Jump via TOC in Spec B and pick an option on Spec B.
+	u.click(`#doc-sidebar .toc-item:last-child`)
+	p.WaitFor(`document.getElementById('doc-scroll').scrollTop > 0`)
+	u.click(`.md-opt-btn[data-decision="dec-b-1"][data-option="opt-b"]`)
+	p.WaitFor(`document.querySelector('.md-opt-btn[data-decision="dec-b-1"][data-option="opt-b"]').classList.contains('on')`)
+
+	// Undo discarded draft returns to Spec A with exact preserved #md-body and Mermaid SVG.
+	u.click("#toast-action")
+	p.WaitFor(`document.querySelector('.doc-sheet-path')?.textContent === 'docs/spec-a.md' && document.querySelector('.composer-box textarea')?.value === 'Draft on Spec A'`)
+	p.Press("Escape", 0)
+	p.WaitFor(`document.querySelector('.composer-box') === null`)
+
+	// Switch Spec A (scrollTop=1800) -> Spec B -> Spec A and confirm scrollTop + DOM identity survive intact.
+	p.MustEval(`document.getElementById('doc-scroll').scrollTop = 1800`, nil)
+	u.click(`#doc-sidebar .file-item:nth-child(2)`)
+	p.WaitFor(`document.querySelector('.doc-sheet-path')?.textContent === 'docs/spec-b.md'`)
+	u.click(`#doc-sidebar .file-item:nth-child(1)`)
+	p.WaitFor(`document.querySelector('.doc-sheet-path')?.textContent === 'docs/spec-a.md'`)
+
+	var docARestore struct {
+		BodyPreserved bool
+		SvgPreserved  bool
+		ScrollTop     int
+	}
+	p.MustEval(`({
+		BodyPreserved: document.getElementById('md-body') === window.__docABody && window.__docABody.isConnected,
+		SvgPreserved: document.querySelector('#md-body svg') === window.__docASvg && window.__docASvg.isConnected,
+		ScrollTop: Math.round(document.getElementById('doc-scroll').scrollTop),
+	})`, &docARestore)
+	if !docARestore.BodyPreserved || !docARestore.SvgPreserved || docARestore.ScrollTop != 1800 {
+		t.Fatalf("Spec A DOM or scrollTop not preserved across multi-doc switch: %+v", docARestore)
+	}
+	u.assertLayout("multi-doc spec after switches")
+
+	u.click("#send-btn")
+	r := u.result().result
+	if r.Choices["dec-a-1"] != "opt-a" || r.Choices["dec-b-1"] != "opt-b" {
+		t.Fatalf("unexpected submitted choices: %+v", r.Choices)
+	}
+}
