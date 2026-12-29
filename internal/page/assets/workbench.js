@@ -7,7 +7,6 @@
     { id: "question", label: "Question" },
     { id: "remove", label: "Remove" },
     { id: "drift", label: "Off scope" },
-    { id: "critical-path", label: "Risky" },
   ];
 
   const SEND_LABEL = {
@@ -17,7 +16,7 @@
   };
 
   const RISK_LABEL = {
-    "critical-path": "Project rule",
+    "critical-path": "Critical path",
     dependency: "Dependencies",
     security: "Security",
     persistence: "Data / schema",
@@ -25,12 +24,9 @@
   };
 
   const RISK_TITLE = {
-    "critical-path": "Listed under critical_paths in .lavagna.json",
+    "critical-path": "Listed under critical_paths in docs/agents/review-rules.json",
   };
   const RISK_TITLE_BUILTIN = "Flagged by a built-in check on the file path";
-
-  // Note tags that change course, strongest last.
-  const DIRECTION_RANK = { drift: 1, "critical-path": 2 };
 
   const STATUS_LABEL = { A: "Added", M: "Modified", D: "Deleted", R: "Renamed" };
 
@@ -70,7 +66,6 @@
     collapsedFiles: new Set(),
     verdict: "approve",
     verdictTouched: false,
-    noteTag: "", // tag on the overall note: "" | drift | critical-path
     diffComments: [], // {id, path, side, startLine, endLine, tag, comment}
     diffCommentsVersion: 0,
     docComments: [], // {id, file, startLine, endLine, quote, tag, comment}
@@ -214,7 +209,7 @@
       if (window.innerWidth <= 820) state.sidebarOpen = false;
 
       renderChrome();
-      renderCompass();
+      renderChecklist();
       renderWorkspace();
       $("footer").hidden = false;
       updateFooter();
@@ -235,6 +230,16 @@
 
   function renderChrome() {
     const p = state.payload;
+    const titleEl = $("brand-title");
+    if (p.titleExplicit && p.title) {
+      titleEl.textContent = p.title;
+      titleEl.title = p.title;
+      titleEl.hidden = false;
+    } else {
+      titleEl.textContent = "";
+      titleEl.hidden = true;
+    }
+
     const meta = [];
     if (p.repo) meta.push(p.repo);
     if (p.branch) meta.push(p.branch);
@@ -283,24 +288,7 @@
     updateFooter();
   }
 
-  // ---------- Overview (Compass) and Checklist ----------
-
-  // Only diffs get a summary sentence: in Document and Visuals it would just
-  // restate the tab.
-  function overviewSentence() {
-    const p = state.payload;
-    const c = p.compass || {};
-    if (!p.diff) return null;
-    const total = c.totalFiles || (p.diff.files || []).length;
-    if (total === 0) return { text: "No changes in this range", tone: "" };
-    if (c.criticalFiles > 0) {
-      return { text: plural(c.criticalFiles, "file touches", "files touch") + " critical areas", tone: "warn" };
-    }
-    if (c.scope === "wide") {
-      return { text: "Wide change · " + plural(c.areas || 0, "area", "areas") + ", " + plural(total, "file", "files"), tone: "" };
-    }
-    return { text: "Small change · " + plural(total, "file", "files"), tone: "" };
-  }
+  // ---------- Checklist ----------
 
   function diffFileByPath(path) {
     const clean = String(path || "").replace(/^\.\//, "");
@@ -317,12 +305,9 @@
   }
 
   function checklistHasContent() {
-    const c = state.payload.compass || {};
     return Boolean(
       (state.payload.acs || []).length ||
-      state.checklistFindings.length ||
-      (c.invariants || []).length ||
-      (c.avoid || []).length
+      state.checklistFindings.length
     );
   }
 
@@ -334,61 +319,38 @@
   }
 
   function updateChecklistLabel() {
-    if ($("compass-toggle").hidden) return;
+    if ($("checklist-toggle").hidden) return;
     const n = checklistRemaining();
     const text = n > 0 ? "Checklist · " + n + " to check" : "Checklist";
-    const label = $("compass-toggle-label");
+    const label = $("checklist-toggle-label");
     if (label.textContent !== text) label.textContent = text;
   }
 
-  function renderCompass() {
-    const p = state.payload;
-    const c = p.compass || {};
-    const bar = $("compass");
-    const goal = c.goal || c.direction || "";
+  function renderChecklist() {
     const has = checklistHasContent();
-    $("compass-toggle").hidden = !has;
-    bar.hidden = !goal && !has;
-    if (bar.hidden) return;
-
-    const s = overviewSentence();
-    const sentence = $("compass-sentence");
-    sentence.hidden = !s;
-    sentence.textContent = s ? s.text : "";
-    bar.dataset.tone = s ? s.tone : "";
-    bar.classList.toggle("no-sentence", !s);
-
-    const goalEl = $("compass-goal");
-    if (goal) {
-      const from = !c.goal && c.source ? " (from " + c.source + ")" : "";
-      goalEl.textContent = "Goal" + from + ": " + goal;
-      goalEl.title = goal;
-      goalEl.hidden = false;
-    } else {
-      goalEl.hidden = true;
+    $("checklist-toggle").hidden = !has;
+    if (!has) {
+      $("checklist-drawer").hidden = true;
+      return;
     }
-
-    if (has) {
-      updateChecklistLabel();
-      renderCompassDrawer();
-    }
+    updateChecklistLabel();
+    renderChecklistDrawer();
   }
 
   function toggleDrawer(instant) {
-    const drawer = $("compass-drawer");
-    if ($("compass-toggle").hidden) return;
+    const drawer = $("checklist-drawer");
+    if ($("checklist-toggle").hidden) return;
     const open = drawer.hidden;
     drawer.classList.toggle("instant", Boolean(instant));
     drawer.hidden = !open;
-    $("compass-toggle").setAttribute("aria-expanded", String(open));
+    $("checklist-toggle").setAttribute("aria-expanded", String(open));
   }
 
-  // The Checklist holds only what the reader must check: criteria, findings
-  // that Changes cannot show inline, and the project's own rules.
-  function renderCompassDrawer() {
+  // The Checklist holds only what the reader must check: criteria and findings
+  // that Changes cannot show inline.
+  function renderChecklistDrawer() {
     const p = state.payload;
-    const c = p.compass || {};
-    const drawer = $("compass-drawer");
+    const drawer = $("checklist-drawer");
     drawer.innerHTML = "";
 
     if (p.acs && p.acs.length) {
@@ -435,17 +397,6 @@
         el("h3", { text: "Findings (" + state.checklistFindings.length + ")" }),
         el("p", { class: "card-sub", text: "Issues an automated review raised outside the changed lines. Decide what the agent should do with each." }),
         deck,
-      ]));
-    }
-
-    const rules = [];
-    (c.invariants || []).forEach((inv) => rules.push(el("li", {}, [el("span", { class: "label", text: "Must hold: " }), inv])));
-    (c.avoid || []).forEach((av) => rules.push(el("li", {}, [el("span", { class: "label", text: "Avoid: " }), av])));
-    if (rules.length) {
-      drawer.appendChild(el("div", { class: "drawer-card" }, [
-        el("h3", { text: "Project rules" }),
-        el("p", { class: "card-sub", text: "From .lavagna.json. Check that the change keeps them." }),
-        el("ul", { class: "drawer-list" }, rules),
       ]));
     }
   }
@@ -1745,7 +1696,6 @@
     const pop = el("div", { class: "sel-popover", id: "sel-popover", role: "toolbar", "aria-label": "Comment on selection" }, [
       btn("Comment", "fix", "lead"),
       btn("Off scope", "drift"),
-      btn("Risky", "critical-path"),
       btn("Question", "question"),
     ]);
     document.body.appendChild(pop);
@@ -3022,33 +2972,12 @@
     }
   }
 
-  // ---------- Verdict, direction, footer ----------
+  // ---------- Verdict and footer ----------
 
   function autoSuggestChanges() {
     if (!state.verdictTouched && state.verdict !== "changes") {
       state.verdict = "changes";
     }
-  }
-
-  // Direction is not a separate input: it is the strongest course-changing tag
-  // on any note, including the overall note.
-  function reviewDirection() {
-    let best = state.noteTag || "";
-    for (const n of [...state.diffComments, ...state.docComments, ...state.visualPins]) {
-      if ((DIRECTION_RANK[n.tag] || 0) > (DIRECTION_RANK[best] || 0)) best = n.tag;
-    }
-    return best || "on-track";
-  }
-
-  function setNoteTag(tag) {
-    state.noteTag = state.noteTag === tag ? "" : tag;
-    document.querySelectorAll(".note-tags > button").forEach((b) => {
-      const on = b.dataset.tag === state.noteTag;
-      b.classList.toggle("on", on);
-      b.setAttribute("aria-pressed", String(on));
-    });
-    if (state.noteTag) autoSuggestChanges();
-    updateFooter();
   }
 
   function stagedCounts() {
@@ -3057,8 +2986,7 @@
     const findings = Object.keys(state.findingDecisions).length;
     const initial = state.acInitial || {};
     const acs = new Set([...Object.keys(state.acStatus), ...Object.keys(initial)].filter((id) => state.acStatus[id] !== initial[id])).size;
-    const flag = state.noteTag ? 1 : 0;
-    return { notes, choices, findings, acs, flag, total: notes + choices + findings + acs + flag };
+    return { notes, choices, findings, acs, total: notes + choices + findings + acs };
   }
 
   function stagedNoun(c) {
@@ -3071,7 +2999,6 @@
     if (c.choices) parts.push(plural(c.choices, "choice", "choices"));
     if (c.findings) parts.push(plural(c.findings, "finding decision", "finding decisions"));
     if (c.acs) parts.push(plural(c.acs, "criterion", "criteria"));
-    if (c.flag) parts.push("flagged " + (state.noteTag === "drift" ? "off scope" : "risky"));
     return parts.join(" · ");
   }
 
@@ -3148,7 +3075,6 @@
       const noteEl = $("overall-note");
       const payload = {
         verdict: state.verdict,
-        direction: reviewDirection(),
         note: noteEl && typeof noteEl.value === "string" ? noteEl.value.trim() : "",
         diff: state.diffComments.map((c) => ({
           path: c.path,
@@ -3237,7 +3163,8 @@
   function showDoneScreen(title, subtitle, cancelled) {
     hideToast();
     hideSelectionPopover();
-    $("compass").hidden = true;
+    $("checklist-toggle").hidden = true;
+    $("checklist-drawer").hidden = true;
     $("footer").hidden = true;
     $("tabs").hidden = true;
     $("cancel-btn").hidden = true;
@@ -3280,7 +3207,7 @@
     $("cancel-btn").addEventListener("click", onCancelClick);
     $("cancel-btn").addEventListener("blur", disarmCancel);
     $("send-btn").addEventListener("click", submitReview);
-    $("compass-toggle").addEventListener("click", (e) => toggleDrawer(e.detail === 0));
+    $("checklist-toggle").addEventListener("click", (e) => toggleDrawer(e.detail === 0));
     $("toast-action").addEventListener("click", undoLast);
     document.addEventListener("keydown", () => { lastInput = "key"; }, true);
     document.addEventListener("pointerdown", (e) => {
@@ -3294,10 +3221,6 @@
       footer.classList.toggle("note-open", open);
       $("note-toggle").setAttribute("aria-expanded", String(open));
       if (open) $("overall-note").focus();
-    });
-
-    document.querySelectorAll(".note-tags > button").forEach((b) => {
-      b.addEventListener("click", () => setNoteTag(b.dataset.tag));
     });
 
     document.querySelectorAll(".verdict-group > button").forEach((b) => {

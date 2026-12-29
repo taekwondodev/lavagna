@@ -16,7 +16,7 @@ const helpText = `lavagna review [flags] [target...]   git diff (default), .md s
 lavagna spec   [flags] [file.md...]  annotate Markdown spec/ADR/grilling (or stdin)
 lavagna view   [flags] <path...>     visual/UI canvas (images, SVG, HTML, or dir)
 
-Flags: --base REF | --diff | --goal TEXT | --ac TEXT (repeatable) | --findings FILE | --title TEXT | --within DUR
+Flags: --base REF | --diff | --ac TEXT (repeatable) | --findings FILE | --title TEXT | --within DUR
 Output: one compact JSON line on stdout (verdict + annotated items only).
 `
 
@@ -110,13 +110,6 @@ func runReview(mode review.Mode, args []string) int {
 				return live.Usage(os.Stdout, "--base requires a git ref or range")
 			}
 			req.Base = val
-			continue
-		}
-		if val, ok := takeFlag(args, &i, "--goal"); ok {
-			if val == "" {
-				return live.Usage(os.Stdout, "--goal requires text")
-			}
-			req.Goal = val
 			continue
 		}
 		if val, ok := takeFlag(args, &i, "--ac"); ok {

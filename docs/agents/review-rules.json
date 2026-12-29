@@ -1,5 +1,15 @@
 {
   "checks": [
     "go vet ./..."
+  ],
+  "critical_paths": [
+    "main.go",
+    "internal/live/**",
+    "internal/review/git.go",
+    "internal/review/visual.go",
+    "internal/review/markdown.go",
+    "internal/rex/**",
+    "SECURITY.md",
+    "scripts/measure-context.py"
   ]
 }

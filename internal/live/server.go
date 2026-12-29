@@ -237,16 +237,15 @@ func (s *reviewServer) handleCrop(w http.ResponseWriter, r *http.Request) {
 }
 
 type submitBody struct {
-	Verdict   string                            `json:"verdict"`
-	Direction string                            `json:"direction"`
-	Note      string                            `json:"note"`
-	Diff      []review.DiffComment              `json:"diff"`
-	Doc       []review.DocComment               `json:"doc"`
-	Choices   map[string]string                 `json:"choices"`
-	Visual    []review.VisualPin                `json:"visual"`
-	Pick      string                            `json:"pick"`
-	Findings  map[string]review.FindingDecision `json:"findings"`
-	ACs       map[string]string                 `json:"acs"`
+	Verdict  string                            `json:"verdict"`
+	Note     string                            `json:"note"`
+	Diff     []review.DiffComment              `json:"diff"`
+	Doc      []review.DocComment               `json:"doc"`
+	Choices  map[string]string                 `json:"choices"`
+	Visual   []review.VisualPin                `json:"visual"`
+	Pick     string                            `json:"pick"`
+	Findings map[string]review.FindingDecision `json:"findings"`
+	ACs      map[string]string                 `json:"acs"`
 }
 
 func (s *reviewServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
@@ -269,12 +268,6 @@ func (s *reviewServer) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	case "approve", "changes", "comment":
 	default:
 		refuse(w, http.StatusBadRequest, "invalid verdict")
-		return
-	}
-	switch in.Direction {
-	case "", "on-track", "drift", "critical-path":
-	default:
-		refuse(w, http.StatusBadRequest, "invalid direction")
 		return
 	}
 
@@ -366,10 +359,6 @@ func buildCompactResult(in submitBody, visual []review.VisualPin) review.Result 
 		Verdict: in.Verdict,
 		Note:    strings.TrimSpace(in.Note),
 		Pick:    strings.TrimSpace(in.Pick),
-	}
-	// Omit default "on-track" to save tokens; emit only explicit drift/critical-path alerts.
-	if in.Direction == "drift" || in.Direction == "critical-path" {
-		res.Direction = in.Direction
 	}
 	for _, c := range in.Diff {
 		c.Comment = strings.TrimSpace(c.Comment)

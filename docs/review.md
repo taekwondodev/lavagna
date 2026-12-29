@@ -14,12 +14,13 @@ lavagna view before.png after.png      # Visual comparison canvas
 lavagna view ./prototype-dir           # Sandboxed HTML prototype + viewport presets
 ```
 
-`lavagna` requires no session environment variables and no `close` command. Press `Ctrl/⌘+Enter` (or click the send button: **Approve & send**, **Request changes & send**, or **Send comments**) to send the compact JSON batch and terminate the process cleanly. Click **Cancel review** (or press `Ctrl+C` in the terminal) to emit `{"lavagna":"cancelled"}`; when notes, choices, or decisions are staged, the button first asks **Discard N notes?** (or **Discard N items?** when choices, decisions, or an overall-note flag are included) and needs a second click; Esc or clicking anywhere else keeps your work. Acceptance-criterion statuses loaded with `--findings` do not count as staged work. Pass `--within 10m` when running inside a bounded shell tool timeout to emit `{"lavagna":"timeout"}` cleanly instead of being killed.
+`lavagna` requires no session environment variables and no `close` command. Press `Ctrl/⌘+Enter` (or click the send button: **Approve & send**, **Request changes & send**, or **Send comments**) to send the compact JSON batch and terminate the process cleanly. Click **Cancel review** (or press `Ctrl+C` in the terminal) to emit `{"lavagna":"cancelled"}`; when notes, choices, or decisions are staged, the button first asks **Discard N notes?** (or **Discard N items?** when choices or decisions are included) and needs a second click; Esc or clicking anywhere else keeps your work. Acceptance-criterion statuses loaded with `--findings` do not count as staged work. Pass `--within 10m` when running inside a bounded shell tool timeout to emit `{"lavagna":"timeout"}` cleanly instead of being killed.
 
 ## Guided workbench
 
 The workbench is English-only and assumes no prior knowledge:
 
+- Passing `--title TEXT` shows that title in the topbar alongside the repository metadata as well as in the browser tab.
 - A **next-step hint** above the footer always says what to do now (for example *Read the changes. Click a line to comment, or approve and send.*).
 - Hovering a diff line shows a gutter `+`; hovering a Markdown block shows `+`; hovering an image shows a crosshair with *Click to pin a comment* (HTML pages need **Pin on page** turned on first; Slider mode takes no pins).
 - Shortcut hints (`kbd`) sit next to their buttons and tabs on wide windows and hide below 560px and on touch screens; icon buttons (theme, help) show their shortcut in the tooltip. `?` opens the full shortcut sheet. Below 560px the overall note folds behind **Overall note**.
@@ -27,26 +28,14 @@ The workbench is English-only and assumes no prior knowledge:
 - Removing a note or discarding a written draft shows a 5-second **Undo** toast. Only one draft is open at a time: opening another note, on any tab, closes the current draft with the same Undo, which brings it back on its own tab. Several removals stack, and Undo restores them newest first.
 - The theme follows the system `prefers-color-scheme`; `t` switches it for the current run only. Nothing is stored in the browser.
 
-Frequent actions stay within one or two clicks: approve with no notes (1, or `Ctrl/⌘+Enter`), comment on a line (2), comment on a range (3: line, `Shift`+line, **Add note**), comment on selected spec text (2), pick a decision option (1), pin a note on an image (2), flag the whole change (1), triage a finding (1), mark an acceptance criterion (2, via **Checklist**), and jump to the next critical file (1, or `n`).
+Frequent actions stay within one or two clicks: approve with no notes (1, or `Ctrl/⌘+Enter`), comment on a line (2), comment on a range (3: line, `Shift`+line, **Add note**), comment on selected spec text (2), pick a decision option (1), pin a note on an image (2), triage a finding (1), mark an acceptance criterion (2, via **Checklist**), and jump to the next critical file (1, or `n`).
 
-## Direction & Critical-Path Guard
+## Critical-Path Guard & Checklist
 
-The **Compass** guard appears in the UI as the **Overview** line under the top bar, shown only when the run has a goal or a checklist. On Changes it summarizes the diff in one sentence (for example *2 files touch critical areas*); it always shows the goal (`--goal`, the findings `goal`, or `.lavagna.json` `direction`). **Checklist** (`c`) opens the drawer with what the reader must check: acceptance criteria, findings that Changes cannot show inline (no diff file, or a line outside the hunks), and project rules (**Must hold** / **Avoid**). Its label counts the criteria and findings still waiting for a decision. It helps prevent session-to-session direction drift and accidental critical-path regressions:
-
-- **Zero-config:** detects the Git root and flags changed files touching dependencies, security/auth, persistence/schema, or public entrypoints/contracts. Each critical file says why on its card (for example **Security · path has "auth"** or **Public API · entry point**); **Next critical file** shows where you are (*· 2 of 5*). Built-in checks other than dependency manifests skip test files.
-- **Optional `.lavagna.json` at repo root:**
-
-```json
-{
-  "direction": "Keep lavagna lean, zero-dep, and one-shot",
-  "invariants": ["Zero external Go dependencies", "Loopback-only trust boundary"],
-  "critical_paths": ["main.go", "internal/live/**", "SECURITY.md"],
-  "avoid": ["Do not re-introduce multi-round state or custom DSLs"]
-}
-```
-
-  Each `critical_paths` match shows as **Project rule** followed by the matching glob. Globs skip test files (`_test.go`, `.test.`, `.spec.`, top-level `test/` or `tests/`) unless the glob itself names tests, for example `internal/live/*_test.go`.
-- **Direction flag:** tag any note with **Fix**, **Question**, **Remove**, **Off scope** (`"drift"`), or **Risky** (`"critical-path"`); the overall note takes **Off scope** or **Risky** to flag the whole change. `direction` is the strongest flag on any note (`critical-path` over `drift`). JSON values are unchanged.
+- **Zero-config critical paths:** detects the Git root and flags changed files touching dependencies, security/auth, persistence/schema, or public entrypoints/contracts. Each critical file says why on its card (for example **Security · path has "auth"** or **Public API · entry point**); **Next critical file** (`n`) jumps between them and shows where you are (*· 2 of 5*). Built-in checks other than dependency manifests skip test files.
+- **Optional `docs/agents/review-rules.json` `critical_paths`:** when a repository declares a `"critical_paths"` string array in `docs/agents/review-rules.json`, each matching file shows as **Critical path** followed by the matching glob. Globs skip test files (`_test.go`, `.test.`, `.spec.`, top-level `test/` or `tests/`) unless the glob itself names tests, for example `internal/live/*_test.go`. When the file is absent, built-in heuristics still run standalone.
+- **Checklist (`c`):** appears in the topbar only when acceptance criteria (`--ac` or `--findings`) or unanchored findings (no diff file, or a line outside the hunks) are present. Its label counts the criteria and findings still waiting for a decision.
+- **Note tags:** tag any note with **Fix** (default, omitted in JSON), **Question**, **Remove**, or **Off scope** (`"drift"`).
 
 ## Markdown specs, diagrams, and grilling
 
@@ -73,7 +62,7 @@ The **Compass** guard appears in the UI as the **Overview** line under the top b
 | `n` | Next critical file |
 | `s` | Toggle Unified / Side by side diff |
 | `f` | Toggle sidebar (file tree / contents / visual list) |
-| `c` | Toggle the Checklist (criteria, findings, project rules) |
+| `c` | Toggle the Checklist (criteria and findings) |
 | `/` | Focus file filter |
 | `Click` / `Shift+Click` | Comment on a diff line or line range |
 | `t` | Toggle Light / Dark theme for this run |
@@ -85,7 +74,7 @@ The **Compass** guard appears in the UI as the **Overview** line under the top b
 
 ## Output JSON
 
-`lavagna` prints one compact JSON line to `stdout`, omitting empty fields and default tags (`"fix"`, `"on-track"`):
+`lavagna` prints one compact JSON line to `stdout`, omitting empty fields and the default `"fix"` tag:
 
 ```json
 {"lavagna":"review","verdict":"approve"}
@@ -97,8 +86,7 @@ With annotations, findings, ACs, grilling choices, or visual pins:
 {
   "lavagna": "review",
   "verdict": "changes",
-  "direction": "critical-path",
-  "diff": [{"path": "main.go", "side": "new", "lines": "12-15", "tag": "critical-path", "comment": "Keep entrypoint thin"}],
+  "diff": [{"path": "main.go", "side": "new", "lines": "12-15", "comment": "Keep entrypoint thin"}],
   "doc": [{"file": "docs/spec.md", "lines": "8", "quote": "persists state", "tag": "drift", "comment": "Keep one-shot"}],
   "choices": {"storage": "oneshot"},
   "visual": [{"target": "after.png", "x": 0.5, "y": 0.4, "comment": "Align button", "crop": "/tmp/lavagna-crops-.../pin-1.png"}],

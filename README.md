@@ -26,17 +26,16 @@ All commands are **one-shot**: open in Rex/browser, inspect and annotate, press 
 
 - `--base REF`: Git base ref or range (`main`, `HEAD~2`, `main..HEAD`).
 - `--diff`: Include the Git diff tab alongside explicit spec or visual targets.
-- `--goal TEXT`: 1-line session goal pinned in the Overview line (Compass).
 - `--ac TEXT`: Acceptance criterion for the checklist (repeatable).
-- `--findings FILE`: Structured JSON findings file (`{goal, acs, findings, consider, smell, rule_proposals}` or an array of findings).
-- `--title TEXT`: Override the workbench title.
+- `--findings FILE`: Structured JSON findings file (`{acs, findings, consider, smell, rule_proposals}` or an array of findings).
+- `--title TEXT`: Title shown in the topbar and browser tab.
 - `--within DURATION`: Exit cleanly with `{"lavagna":"timeout"}` after `DURATION` (e.g. `10m`).
 
 ## Documentation
 
 | Need | Start here |
 | --- | --- |
-| Workflows, shortcuts, `.lavagna.json`, diagrams, and JSON output | [Review workbench](docs/review.md) |
+| Workflows, shortcuts, critical-path rules, diagrams, and JSON output | [Review workbench](docs/review.md) |
 | Use lavagna from a coding agent | [Lavagna skill](skills/lavagna/SKILL.md) |
 | Domain vocabulary | [Domain context](CONTEXT.md) |
 | Component map and isolation boundaries | [Architecture](docs/ARCHITECTURE.md) |

@@ -37,7 +37,7 @@ func sampleBundle() *review.Bundle {
 		"+    println(\"hello\")",
 		"+}",
 	}, "\n"))
-	compass := review.BuildCompass("", "Keep main lean", files)
+	review.AnnotateCriticalPaths("", files)
 	findings := []review.Finding{
 		{ID: "F-1", Severity: "hard", Path: "main.go", Line: 3, Title: "Avoid println in production"},
 	}
@@ -45,14 +45,14 @@ func sampleBundle() *review.Bundle {
 	review.AttachFindingCounts(diff, findings)
 	return &review.Bundle{
 		Payload: review.Payload{
-			Title:    "demo",
-			Repo:     "demo",
-			Branch:   "feat/test",
-			Range:    "working tree",
-			Compass:  compass,
-			ACs:      []review.ACItem{{ID: "AC-1", Text: "Zero deps"}},
-			Findings: findings,
-			Diff:     diff,
+			Title:         "demo",
+			TitleExplicit: true,
+			Repo:          "demo",
+			Branch:        "feat/test",
+			Range:         "working tree",
+			ACs:           []review.ACItem{{ID: "AC-1", Text: "Zero deps"}},
+			Findings:      findings,
+			Diff:          diff,
 		},
 		Frames: map[string]*review.FrameBundle{},
 		Assets: map[string]review.VisualAsset{},
@@ -130,7 +130,7 @@ func TestServerSecurityAndCompactResult(t *testing.T) {
 	}
 
 	// Valid submit with spoofed crop path strips spoofed crop and removes unreferenced cropDir
-	req = httptest.NewRequest("POST", srv.pageURL()+"submit", strings.NewReader(`{"verdict":"approve","direction":"on-track","visual":[{"target":"a.png","x":0.5,"y":0.5,"comment":"hi","crop":"/etc/passwd"}]}`))
+	req = httptest.NewRequest("POST", srv.pageURL()+"submit", strings.NewReader(`{"verdict":"approve","visual":[{"target":"a.png","x":0.5,"y":0.5,"comment":"hi","crop":"/etc/passwd"}]}`))
 	req.Header.Set("Origin", "http://127.0.0.1:12345")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Lavagna-Token", srv.token)
@@ -149,7 +149,7 @@ func TestServerSecurityAndCompactResult(t *testing.T) {
 
 	// Minimal approve omits defaults (compact token economy!)
 	srv2 := newReviewServer("127.0.0.1:12345", sampleBundle())
-	req = httptest.NewRequest("POST", srv2.pageURL()+"submit", strings.NewReader(`{"verdict":"approve","direction":"on-track"}`))
+	req = httptest.NewRequest("POST", srv2.pageURL()+"submit", strings.NewReader(`{"verdict":"approve"}`))
 	req.Header.Set("Origin", "http://127.0.0.1:12345")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Lavagna-Token", srv2.token)
@@ -207,8 +207,8 @@ func TestDiffWorkbenchEndToEndInBrowser(t *testing.T) {
 	p := b.Open(srv.pageURL(), 1280, 820)
 	p.WaitFor(`document.querySelector('#app')?.dataset.state === 'ready'`)
 
-	// Verify the Overview warns about critical files and the diff card rendered
-	p.WaitFor(`document.querySelector('#compass')?.dataset.tone === 'warn'`)
+	// Verify the critical diff card and explicit topbar title rendered
+	p.WaitFor(`!document.querySelector('#brand-title').hidden && document.querySelector('#brand-title').textContent === 'demo'`)
 	p.WaitFor(`document.querySelector('.diff-card.is-critical') !== null`)
 
 	// Toggle Side by side; verify the diff pane is never duplicated
@@ -237,25 +237,22 @@ func TestDiffWorkbenchEndToEndInBrowser(t *testing.T) {
 	})()`, nil)
 	p.WaitFor(`document.querySelector('.composer-box textarea') !== null`)
 
-	// Select the Risky tag, enter a comment, and save
+	// Select the Off scope tag, enter a comment, and save
 	p.MustEval(`(() => {
-		document.querySelector('.tag-chip[data-tag="critical-path"]').click();
+		document.querySelector('.tag-chip[data-tag="drift"]').click();
 		const ta = document.querySelector('.composer-box textarea');
 		ta.value = 'Avoid side effects in main';
 		ta.dispatchEvent(new Event('input', {bubbles: true}));
 		document.querySelector('.composer-box .add-note-btn').click();
 	})()`, nil)
-	p.WaitFor(`document.querySelector('.comment-card[data-tag="critical-path"]') !== null`)
+	p.WaitFor(`document.querySelector('.comment-card[data-tag="drift"]') !== null`)
 
 	// Triage inline finding F-1 as waive
 	p.MustEval(`document.querySelector('.finding-card[data-finding="F-1"] .mini-pill[data-value="waive"]').click()`, nil)
 
-	// Flag the whole change as off scope: the inline Risky note still wins.
-	p.MustEval(`document.querySelector('.note-tags > button[data-tag="drift"]').click()`, nil)
-
-	// Open the Checklist (no Impact map any more) and mark AC-1 pass
-	p.MustEval(`document.querySelector('#compass-toggle').click()`, nil)
-	p.WaitFor(`!document.querySelector('#compass-drawer').hidden && document.querySelector('#compass-drawer svg') === null`)
+	// Open the Checklist from the topbar and mark AC-1 pass
+	p.MustEval(`document.querySelector('#checklist-toggle').click()`, nil)
+	p.WaitFor(`!document.querySelector('#checklist-drawer').hidden && document.querySelector('#checklist-drawer svg') === null`)
 	p.MustEval(`document.querySelector('.ac-row[data-ac="AC-1"] .mini-pill[data-value="pass"]').click()`, nil)
 
 	// Submit via primary button
@@ -268,10 +265,10 @@ func TestDiffWorkbenchEndToEndInBrowser(t *testing.T) {
 			t.Fatal("unexpected cancel")
 		}
 		r := out.result
-		if r.Verdict != "changes" || r.Direction != "critical-path" {
-			t.Fatalf("unexpected verdict/direction: %+v", r)
+		if r.Verdict != "changes" {
+			t.Fatalf("unexpected verdict: %+v", r)
 		}
-		if len(r.Diff) != 1 || r.Diff[0].Path != "main.go" || r.Diff[0].Lines != "2-3" || r.Diff[0].Tag != "critical-path" {
+		if len(r.Diff) != 1 || r.Diff[0].Path != "main.go" || r.Diff[0].Lines != "2-3" || r.Diff[0].Tag != "drift" {
 			t.Fatalf("unexpected diff comments: %+v", r.Diff)
 		}
 		if r.Findings["F-1"].Decision != "waive" {
@@ -310,9 +307,8 @@ func TestSpecAnnotationAndGrillingDecisionsInBrowser(t *testing.T) {
 	doc := review.RenderMarkdown("doc-1", "docs/spec.md", md)
 	bundle := &review.Bundle{
 		Payload: review.Payload{
-			Title:   doc.Title,
-			Compass: review.Compass{Direction: "Keep lavagna lean", Scope: "focused"},
-			Docs:    []review.DocView{doc},
+			Title: doc.Title,
+			Docs:  []review.DocView{doc},
 		},
 		Frames: map[string]*review.FrameBundle{},
 		Assets: map[string]review.VisualAsset{},
@@ -366,8 +362,8 @@ func TestSpecAnnotationAndGrillingDecisionsInBrowser(t *testing.T) {
 	select {
 	case out := <-srv.resultCh:
 		r := out.result
-		if r.Verdict != "changes" || r.Direction != "drift" {
-			t.Fatalf("unexpected verdict/direction: %+v", r)
+		if r.Verdict != "changes" {
+			t.Fatalf("unexpected verdict: %+v", r)
 		}
 		if r.Choices["model"] != "oneshot" {
 			t.Fatalf("expected choice model=oneshot, got %+v", r.Choices)
@@ -599,12 +595,12 @@ func TestMarkdownAndDiffXSSSanitizationInBrowser(t *testing.T) {
 		"```",
 	}, "\n")
 	doc := review.RenderMarkdown("doc-xss", "docs/xss.md", md)
+	review.AnnotateCriticalPaths("", files)
 	bundle := &review.Bundle{
 		Payload: review.Payload{
-			Title:   "xss-check",
-			Compass: review.BuildCompass("", "Verify escaping", files),
-			Diff:    &review.DiffView{Range: "working tree", Files: files},
-			Docs:    []review.DocView{doc},
+			Title: "xss-check",
+			Diff:  &review.DiffView{Range: "working tree", Files: files},
+			Docs:  []review.DocView{doc},
 		},
 		Frames: map[string]*review.FrameBundle{},
 		Assets: map[string]review.VisualAsset{},

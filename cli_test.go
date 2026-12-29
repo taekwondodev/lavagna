@@ -106,10 +106,13 @@ func TestHelpIsCompactAndZeroCeremony(t *testing.T) {
 		t.Fatalf("--help failed: %v\n%s", err, out)
 	}
 	s := string(out)
-	for _, want := range []string{"lavagna review", "lavagna spec", "lavagna view", "--base", "--goal", "--findings"} {
+	for _, want := range []string{"lavagna review", "lavagna spec", "lavagna view", "--base", "--ac", "--findings", "--title"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("help missing %q:\n%s", want, s)
 		}
+	}
+	if strings.Contains(s, "--goal") {
+		t.Fatalf("help should not advertise removed --goal flag:\n%s", s)
 	}
 	if len(s) > 600 {
 		t.Fatalf("help text too verbose (%d bytes); keep it ultra-compact:\n%s", len(s), s)

@@ -26,74 +26,47 @@ var dependencyFiles = map[string]bool{
 	"requirements.txt":  true,
 }
 
-// BuildCompass constructs the Direction & Critical-Path guard from the goal,
-// repo-root .lavagna.json, and deterministic risk reasons on the touched files.
-func BuildCompass(repoRoot, goal string, files []DiffFile) Compass {
-	c := Compass{
-		Goal:  strings.TrimSpace(goal),
-		Scope: "focused",
+// AnnotateCriticalPaths marks each touched file with deterministic risk reasons
+// from optional docs/agents/review-rules.json critical_paths and built-in heuristics.
+func AnnotateCriticalPaths(repoRoot string, files []DiffFile) {
+	if len(files) == 0 {
+		return
 	}
-
-	var cfg ProjectConfig
+	var configuredGlobs []string
 	if repoRoot != "" {
-		if loaded, ok := loadProjectConfig(filepath.Join(repoRoot, ".lavagna.json")); ok {
-			cfg = loaded
-			c.ConfigPresent = true
-			c.Direction = strings.TrimSpace(cfg.Direction)
-			c.Invariants = cfg.Invariants
-			c.Avoid = cfg.Avoid
-			c.CriticalPaths = cfg.CriticalPaths
-			c.Source = ".lavagna.json"
-		}
+		configuredGlobs = loadCriticalPathGlobs(filepath.Join(repoRoot, "docs", "agents", "review-rules.json"))
 	}
-
-	areas := map[string]bool{}
 	for i := range files {
 		f := &files[i]
-		f.Risks = classifyPath(f.Path, cfg.CriticalPaths)
+		f.Risks = classifyPath(f.Path, configuredGlobs)
 		f.Critical = len(f.Risks) > 0
-
-		c.TotalFiles++
-		c.TotalAdds += f.Adds
-		c.TotalDels += f.Dels
-		if f.Critical {
-			c.CriticalFiles++
-		}
-		areas[moduleArea(f.Path)] = true
 	}
-	c.Areas = len(areas)
-
-	if c.Areas >= 5 || c.TotalFiles >= 12 {
-		c.Scope = "wide"
-	}
-	if c.CriticalFiles > 0 {
-		c.Scope = "critical"
-	}
-	return c
 }
 
-func loadProjectConfig(p string) (ProjectConfig, bool) {
+func loadCriticalPathGlobs(p string) []string {
 	f, err := os.Open(p)
 	if err != nil {
-		return ProjectConfig{}, false
+		return nil
 	}
 	defer f.Close()
 	b, err := io.ReadAll(io.LimitReader(f, (128<<10)+1))
 	if err != nil || len(b) > 128<<10 {
-		return ProjectConfig{}, false
+		return nil
 	}
-	var cfg ProjectConfig
-	if err := json.Unmarshal(b, &cfg); err != nil {
-		return ProjectConfig{}, false
+	var rules struct {
+		CriticalPaths []string `json:"critical_paths"`
 	}
-	return cfg, true
+	if err := json.Unmarshal(b, &rules); err != nil {
+		return nil
+	}
+	return rules.CriticalPaths
 }
 
 // classifyPath returns why a file sits on a critical path; none means it does not.
 // Built-in heuristics other than dependency manifests skip test files, and so
 // do configured globs unless the glob itself names tests.
 func classifyPath(filePath string, configuredGlobs []string) []Risk {
-	clean := path.Clean(filepath.ToSlash(filePath))
+	clean := normalizeRelPath(filePath)
 	lower := strings.ToLower(clean)
 	base := path.Base(lower)
 	isTest := strings.HasSuffix(base, "_test.go") ||
@@ -134,6 +107,14 @@ func classifyPath(filePath string, configuredGlobs []string) []Risk {
 		risks = append(risks, Risk{Tag: "contract", Why: why})
 	}
 	return risks
+}
+
+func normalizeRelPath(p string) string {
+	clean := path.Clean(filepath.ToSlash(strings.TrimSpace(p)))
+	for strings.HasPrefix(clean, "./") {
+		clean = clean[2:]
+	}
+	return clean
 }
 
 func contractReason(clean, lower, base string) string {
@@ -183,6 +164,9 @@ func firstContained(s string, subs ...string) string {
 // matchGlob matches repo-relative slash paths against simple globs including ** and trailing /.
 func matchGlob(pattern, target string) bool {
 	pattern = strings.TrimSpace(filepath.ToSlash(pattern))
+	for strings.HasPrefix(pattern, "./") {
+		pattern = pattern[2:]
+	}
 	if pattern == "" {
 		return false
 	}
@@ -206,7 +190,6 @@ func matchGlob(pattern, target string) bool {
 				if suf == "" {
 					return true
 				}
-				// Match suffix against target tail or basename
 				if ok, _ := path.Match(suf, rem); ok {
 					return true
 				}
@@ -227,16 +210,4 @@ func matchGlob(pattern, target string) bool {
 		}
 	}
 	return false
-}
-
-func moduleArea(p string) string {
-	clean := path.Clean(filepath.ToSlash(p))
-	parts := strings.Split(clean, "/")
-	if len(parts) == 1 {
-		return "(root)"
-	}
-	if len(parts) >= 2 && (parts[0] == "internal" || parts[0] == "pkg" || parts[0] == "cmd" || parts[0] == "src" || parts[0] == "packages" || parts[0] == "apps" || parts[0] == "docs") {
-		return parts[0] + "/" + parts[1]
-	}
-	return parts[0]
 }

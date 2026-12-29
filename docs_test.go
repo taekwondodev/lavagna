@@ -185,20 +185,24 @@ func TestCheckMarkdownLinksCatchesBrokenTargetsAndAnchors(t *testing.T) {
 	}
 }
 
-func TestRepoLavagnaJSONCompassLoadsAndFlagsCriticalPaths(t *testing.T) {
+func TestRepoReviewRulesCriticalPathsLoadAndFlag(t *testing.T) {
 	files := []review.DiffFile{
 		{Path: "main.go", Status: "M", Adds: 5},
 		{Path: "internal/live/server.go", Status: "M", Adds: 10},
+		{Path: "internal/live/server_test.go", Status: "M", Adds: 4},
 		{Path: "README.md", Status: "M", Adds: 2},
 	}
-	c := review.BuildCompass(".", "", files)
-	if !c.ConfigPresent || c.Source != ".lavagna.json" {
-		t.Fatalf("expected repo .lavagna.json to load: %+v", c)
-	}
-	if c.Direction == "" || len(c.Invariants) == 0 || len(c.Avoid) == 0 || len(c.CriticalPaths) == 0 {
-		t.Fatalf("expected populated .lavagna.json fields: %+v", c)
-	}
-	if !files[0].Critical || !files[1].Critical || files[2].Critical {
+	review.AnnotateCriticalPaths(".", files)
+	if !files[0].Critical || !files[1].Critical || files[2].Critical || files[3].Critical {
 		t.Fatalf("unexpected critical-path classification for lavagna repo: %+v", files)
+	}
+	var sawRule bool
+	for _, r := range files[1].Risks {
+		if r.Tag == "critical-path" && r.Why == "internal/live/**" {
+			sawRule = true
+		}
+	}
+	if !sawRule {
+		t.Fatalf("expected internal/live/server.go to match review-rules.json glob, got %+v", files[1].Risks)
 	}
 }

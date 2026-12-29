@@ -39,7 +39,7 @@ Browser tests use [`internal/cdptest`](../internal/cdptest) to drive headless Ch
 | [`AGENTS.md`](../AGENTS.md) | Repository-wide agent instructions and reading triggers |
 | [`Architecture`](ARCHITECTURE.md) | Component responsibilities and boundaries |
 | [`README.md`](../README.md) | Introduction, installation, and quick command reference |
-| [`Review workbench`](review.md) | Commands, Compass/critical-path guard, Markdown, Visual canvas, shortcuts, and JSON schema |
+| [`Review workbench`](review.md) | Commands, critical-path guard, Markdown, Visual canvas, shortcuts, and JSON schema |
 | [`Security`](../SECURITY.md) | Security policy, scope, and vulnerability reporting |
 | `docs/DEVELOPMENT.md` | Contributor setup, verification, and documentation ownership |
 | `docs/agents/` | Project-specific tracker, labels, delivery, and domain conventions |

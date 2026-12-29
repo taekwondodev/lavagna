@@ -11,34 +11,32 @@ import (
 
 // LoadFindings reads an optional structured findings JSON file
 // and merges any CLI-supplied acceptance criteria.
-func LoadFindings(filePath string, cliACs []string) ([]ACItem, []Finding, string, error) {
+func LoadFindings(filePath string, cliACs []string) ([]ACItem, []Finding, error) {
 	var (
 		acs      []ACItem
 		findings []Finding
-		goal     string
 	)
 
 	if filePath != "" {
 		f, err := os.Open(filePath)
 		if err != nil {
-			return nil, nil, "", fmt.Errorf("findings file: %w", err)
+			return nil, nil, fmt.Errorf("findings file: %w", err)
 		}
 		defer f.Close()
 		b, err := io.ReadAll(io.LimitReader(f, MaxFindingsByte+1))
 		if err != nil {
-			return nil, nil, "", fmt.Errorf("findings file: %w", err)
+			return nil, nil, fmt.Errorf("findings file: %w", err)
 		}
 		if len(b) > MaxFindingsByte {
-			return nil, nil, "", fmt.Errorf("findings file exceeds %d bytes", MaxFindingsByte)
+			return nil, nil, fmt.Errorf("findings file exceeds %d bytes", MaxFindingsByte)
 		}
 		trimmed := bytes.TrimSpace(b)
 		if len(trimmed) > 0 && trimmed[0] == '[' {
 			if err := json.Unmarshal(trimmed, &findings); err != nil {
-				return nil, nil, "", fmt.Errorf("findings json: %w", err)
+				return nil, nil, fmt.Errorf("findings json: %w", err)
 			}
 		} else if len(trimmed) > 0 {
 			var doc struct {
-				Goal     string            `json:"goal"`
 				ACs      []json.RawMessage `json:"acs"`
 				Criteria []json.RawMessage `json:"acceptance_criteria"`
 				Findings []Finding         `json:"findings"`
@@ -47,9 +45,8 @@ func LoadFindings(filePath string, cliACs []string) ([]ACItem, []Finding, string
 				Rules    []Finding         `json:"rule_proposals"`
 			}
 			if err := json.Unmarshal(trimmed, &doc); err != nil {
-				return nil, nil, "", fmt.Errorf("findings json: %w", err)
+				return nil, nil, fmt.Errorf("findings json: %w", err)
 			}
-			goal = strings.TrimSpace(doc.Goal)
 			rawACs := append(doc.ACs, doc.Criteria...)
 			for i, raw := range rawACs {
 				var s string
@@ -116,7 +113,7 @@ func LoadFindings(filePath string, cliACs []string) ([]ACItem, []Finding, string
 		nextAC++
 	}
 
-	return acs, findings, goal, nil
+	return acs, findings, nil
 }
 
 // AttachFindingCounts updates each DiffFile's FindingCount from path-matched findings.

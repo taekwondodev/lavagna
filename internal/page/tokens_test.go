@@ -238,7 +238,7 @@ func TestWorkbenchCopyIsEnglish(t *testing.T) {
 	if !strings.Contains(string(html), `<html lang="en">`) {
 		t.Error(`workbench.html must declare <html lang="en">`)
 	}
-	files := []string{"workbench.html", "assets/workbench.js", "assets/workbench.css", "../review/compass.go", "../review/markdown.go",
+	files := []string{"workbench.html", "assets/workbench.js", "assets/workbench.css", "../review/critical.go", "../review/markdown.go",
 		"../diagram/svg.go", "../diagram/flow.go", "../diagram/sequence.go"}
 	for _, f := range files {
 		b, err := os.ReadFile(f)

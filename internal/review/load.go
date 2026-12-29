@@ -91,13 +91,9 @@ func Load(req Request) (*Bundle, error) {
 		}
 	}
 
-	acs, findings, fileGoal, err := LoadFindings(req.FindingsPath, req.ACs)
+	acs, findings, err := LoadFindings(req.FindingsPath, req.ACs)
 	if err != nil {
 		return nil, err
-	}
-	goal := strings.TrimSpace(req.Goal)
-	if goal == "" {
-		goal = fileGoal
 	}
 
 	bundle := &Bundle{
@@ -140,14 +136,12 @@ func Load(req Request) (*Bundle, error) {
 		bundle.Assets = assets
 	}
 
-	var diffFiles []DiffFile
 	if bundle.Payload.Diff != nil {
-		diffFiles = bundle.Payload.Diff.Files
+		AnnotateCriticalPaths(gitInfo.Root, bundle.Payload.Diff.Files)
 	}
-	// BuildCompass sets Critical and Risks in place: diffFiles shares Payload.Diff.Files' backing array.
-	bundle.Payload.Compass = BuildCompass(gitInfo.Root, goal, diffFiles)
 	bundle.Payload.ACs = acs
 	bundle.Payload.Findings = findings
+	bundle.Payload.TitleExplicit = strings.TrimSpace(req.Title) != ""
 	bundle.Payload.Title = buildTitle(req.Title, bundle.Payload)
 
 	return bundle, nil
@@ -168,12 +162,12 @@ func buildTitle(explicit string, p Payload) string {
 	if len(p.Docs) == 1 {
 		parts = append(parts, p.Docs[0].Title)
 	} else if len(p.Docs) > 1 {
-		parts = append(parts, fmt.Sprintf("%d documenti", len(p.Docs)))
+		parts = append(parts, fmt.Sprintf("%d documents", len(p.Docs)))
 	}
 	if len(p.Visuals) == 1 {
 		parts = append(parts, p.Visuals[0].Name)
 	} else if len(p.Visuals) > 1 {
-		parts = append(parts, fmt.Sprintf("%d visual", len(p.Visuals)))
+		parts = append(parts, fmt.Sprintf("%d visuals", len(p.Visuals)))
 	}
 	if len(parts) == 0 {
 		return "Lavagna Review"

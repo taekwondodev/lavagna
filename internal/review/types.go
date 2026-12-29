@@ -25,7 +25,6 @@ type Request struct {
 	Targets      []string
 	Base         string
 	ForceDiff    bool
-	Goal         string
 	ACs          []string
 	FindingsPath string
 	Title        string
@@ -58,47 +57,22 @@ type VisualAsset struct {
 
 // Payload is serialized to /s/{cap}/data for the workbench UI.
 type Payload struct {
-	Title    string       `json:"title"`
-	Repo     string       `json:"repo,omitempty"`
-	Branch   string       `json:"branch,omitempty"`
-	Range    string       `json:"range,omitempty"`
-	Compass  Compass      `json:"compass"`
-	ACs      []ACItem     `json:"acs,omitempty"`
-	Findings []Finding    `json:"findings,omitempty"`
-	Diff     *DiffView    `json:"diff,omitempty"`
-	Docs     []DocView    `json:"docs,omitempty"`
-	Visuals  []VisualItem `json:"visuals,omitempty"`
-}
-
-// Compass powers the Overview bar and its Checklist.
-type Compass struct {
-	Direction     string   `json:"direction,omitempty"`
-	Goal          string   `json:"goal,omitempty"`
-	Source        string   `json:"source,omitempty"`
-	ConfigPresent bool     `json:"configPresent,omitempty"`
-	Invariants    []string `json:"invariants,omitempty"`
-	Avoid         []string `json:"avoid,omitempty"`
-	CriticalPaths []string `json:"criticalPaths,omitempty"`
-	CriticalFiles int      `json:"criticalFiles"`
-	TotalFiles    int      `json:"totalFiles"`
-	TotalAdds     int      `json:"totalAdds"`
-	TotalDels     int      `json:"totalDels"`
-	Areas         int      `json:"areas"`
-	Scope         string   `json:"scope"` // "focused", "wide", "critical"
+	Title         string       `json:"title"`
+	TitleExplicit bool         `json:"titleExplicit,omitempty"`
+	Repo          string       `json:"repo,omitempty"`
+	Branch        string       `json:"branch,omitempty"`
+	Range         string       `json:"range,omitempty"`
+	ACs           []ACItem     `json:"acs,omitempty"`
+	Findings      []Finding    `json:"findings,omitempty"`
+	Diff          *DiffView    `json:"diff,omitempty"`
+	Docs          []DocView    `json:"docs,omitempty"`
+	Visuals       []VisualItem `json:"visuals,omitempty"`
 }
 
 // Risk says why a changed file sits on a critical path.
 type Risk struct {
 	Tag string `json:"tag"` // critical-path, dependency, security, persistence, contract
 	Why string `json:"why"`
-}
-
-// ProjectConfig is the optional repo-root .lavagna.json schema.
-type ProjectConfig struct {
-	Direction     string   `json:"direction,omitempty"`
-	Invariants    []string `json:"invariants,omitempty"`
-	CriticalPaths []string `json:"critical_paths,omitempty"`
-	Avoid         []string `json:"avoid,omitempty"`
 }
 
 type ACItem struct {
@@ -198,24 +172,23 @@ type VisualItem struct {
 
 // Result is the ultra-compact JSON emitted to stdout on submit.
 type Result struct {
-	Lavagna   string                     `json:"lavagna"`
-	Verdict   string                     `json:"verdict,omitempty"`
-	Direction string                     `json:"direction,omitempty"`
-	Note      string                     `json:"note,omitempty"`
-	Diff      []DiffComment              `json:"diff,omitempty"`
-	Doc       []DocComment               `json:"doc,omitempty"`
-	Choices   map[string]string          `json:"choices,omitempty"`
-	Visual    []VisualPin                `json:"visual,omitempty"`
-	Pick      string                     `json:"pick,omitempty"`
-	Findings  map[string]FindingDecision `json:"findings,omitempty"`
-	ACs       map[string]string          `json:"acs,omitempty"`
+	Lavagna  string                     `json:"lavagna"`
+	Verdict  string                     `json:"verdict,omitempty"`
+	Note     string                     `json:"note,omitempty"`
+	Diff     []DiffComment              `json:"diff,omitempty"`
+	Doc      []DocComment               `json:"doc,omitempty"`
+	Choices  map[string]string          `json:"choices,omitempty"`
+	Visual   []VisualPin                `json:"visual,omitempty"`
+	Pick     string                     `json:"pick,omitempty"`
+	Findings map[string]FindingDecision `json:"findings,omitempty"`
+	ACs      map[string]string          `json:"acs,omitempty"`
 }
 
 type DiffComment struct {
 	Path    string `json:"path"`
 	Side    string `json:"side,omitempty"` // new, old
 	Lines   string `json:"lines"`
-	Tag     string `json:"tag,omitempty"` // fix, drift, critical-path, question, remove
+	Tag     string `json:"tag,omitempty"` // fix, drift, question, remove
 	Comment string `json:"comment"`
 }
 

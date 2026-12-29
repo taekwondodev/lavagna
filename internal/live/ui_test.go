@@ -17,7 +17,7 @@ import (
 	"github.com/taekwondodev/lavagna/internal/review"
 )
 
-const longGoal = "Keep lavagna lean, zero-dependency and one-shot: every review returns one compact JSON line, never persists state, and stays readable inside a narrow Rex split as well as a full browser window."
+const longTitle = "Keep lavagna lean, zero-dependency, and readable in narrow Rex splits"
 
 // bigDiffBundle has 18 files, two of them in critical areas, each with a
 // hunk taller than its card header, so squashed cards are easy to detect.
@@ -44,9 +44,9 @@ func bigDiffBundle() *review.Bundle {
 		}
 	}
 	files := review.ParseUnifiedDiff(b.String())
-	compass := review.BuildCompass("", longGoal, files)
-	// A second reason, as a .lavagna.json listing main.go would add, so card
-	// headers carry two risk pills.
+	review.AnnotateCriticalPaths("", files)
+	// A second reason, as docs/agents/review-rules.json listing main.go would add,
+	// so card headers carry two risk pills.
 	files[0].Risks = append(files[0].Risks, review.Risk{Tag: "critical-path", Why: "main.go"})
 	findings := []review.Finding{
 		{ID: "F-1", Severity: "hard", Path: "main.go", Line: 3, Title: "Avoid println in production"},
@@ -59,14 +59,14 @@ func bigDiffBundle() *review.Bundle {
 	review.AttachFindingCounts(diff, findings)
 	return &review.Bundle{
 		Payload: review.Payload{
-			Title:    "demo",
-			Repo:     "demo",
-			Branch:   "feat/ui",
-			Range:    "main..feature",
-			Compass:  compass,
-			ACs:      []review.ACItem{{ID: "AC-1", Text: "Zero deps"}},
-			Findings: findings,
-			Diff:     diff,
+			Title:         longTitle,
+			TitleExplicit: true,
+			Repo:          "demo",
+			Branch:        "feat/ui",
+			Range:         "main..feature",
+			ACs:           []review.ACItem{{ID: "AC-1", Text: "Zero deps"}},
+			Findings:      findings,
+			Diff:          diff,
 		},
 		Frames: map[string]*review.FrameBundle{},
 		Assets: map[string]review.VisualAsset{},
@@ -95,9 +95,8 @@ func specBundle() *review.Bundle {
 	doc := review.RenderMarkdown("doc-1", "docs/spec.md", md)
 	return &review.Bundle{
 		Payload: review.Payload{
-			Title:   doc.Title,
-			Compass: review.Compass{Direction: longGoal, Scope: "focused"},
-			Docs:    []review.DocView{doc},
+			Title: doc.Title,
+			Docs:  []review.DocView{doc},
 		},
 		Frames: map[string]*review.FrameBundle{},
 		Assets: map[string]review.VisualAsset{},
@@ -207,7 +206,7 @@ func (u *uiRun) shot(name string) {
 
 // layoutProblems reports visible layout defects: horizontal page overflow,
 // primary controls or an open note draft off-screen or covered, clipped button labels, more than one
-// primary button, a goal longer than two lines, squashed diff cards, and text
+// primary button, a wrapped topbar title, squashed diff cards, and text
 // below the minimum size.
 const layoutProblems = `(() => {
 	const out = [];
@@ -219,7 +218,7 @@ const layoutProblems = `(() => {
 		const cs = getComputedStyle(el);
 		return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
 	};
-	const controls = ['#send-btn', '.verdict-group > button', '#cancel-btn', '#tabs > button', '#compass-toggle', '.note-tags > button', '#theme-toggle', '#help-toggle', '#note-toggle'];
+	const controls = ['#send-btn', '.verdict-group > button', '#cancel-btn', '#tabs > button', '#checklist-toggle', '#theme-toggle', '#help-toggle', '#note-toggle'];
 	for (const sel of controls) for (const el of document.querySelectorAll(sel)) {
 		if (!visible(el)) continue;
 		const r = el.getBoundingClientRect();
@@ -240,10 +239,10 @@ const layoutProblems = `(() => {
 		const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
 		if (hit !== draft) out.push('note draft is off-screen or covered by ' + (hit ? (hit.className || hit.tagName) : 'nothing'));
 	}
-	const goal = document.querySelector('#compass-goal');
-	if (goal && visible(goal)) {
-		const lh = parseFloat(getComputedStyle(goal).lineHeight);
-		if (goal.getBoundingClientRect().height > 2 * lh + 1) out.push('goal wraps past two lines');
+	const brandTitle = document.querySelector('#brand-title');
+	if (brandTitle && visible(brandTitle)) {
+		const lh = parseFloat(getComputedStyle(brandTitle).lineHeight);
+		if (brandTitle.getBoundingClientRect().height > lh + 2) out.push('topbar title wrapped past one line');
 	}
 	for (const head of document.querySelectorAll('.diff-card-head')) {
 		if (!visible(head)) continue;
@@ -362,13 +361,13 @@ func TestWorkbenchLayoutAcrossThemesAndWidths(t *testing.T) {
 					u.shot(name)
 
 					var drawer bool
-					u.p.MustEval(`!document.querySelector('#compass-toggle').hidden`, &drawer)
+					u.p.MustEval(`!document.querySelector('#checklist-toggle').hidden`, &drawer)
 					if drawer {
-						u.click("#compass-toggle")
-						u.p.WaitFor(`!document.querySelector('#compass-drawer').hidden`)
+						u.click("#checklist-toggle")
+						u.p.WaitFor(`!document.querySelector('#checklist-drawer').hidden`)
 						u.assertLayout(name + " with the checklist")
 						u.shot(name + "-checklist")
-						u.click("#compass-toggle")
+						u.click("#checklist-toggle")
 					}
 					if f.active != "" {
 						u.click(f.active)
@@ -485,9 +484,8 @@ func TestDiffNotesTakeTwoClicksAndCanBeUndone(t *testing.T) {
 func TestFindingsCriteriaAndCriticalFilesStayWithinBudget(t *testing.T) {
 	u := openUI(t, bigDiffBundle(), uiOptions{})
 	p := u.p
-	u.wantText("#compass-sentence", "2 files touch critical areas")
 	// AC-1, F-2, F-3, and F-4 need a decision; F-1 shows inline in Changes instead.
-	u.wantText("#compass-toggle-label", "Checklist · 4 to check")
+	u.wantText("#checklist-toggle-label", "Checklist · 4 to check")
 
 	// Every critical file says why.
 	u.wantText(`.diff-card[data-file="main.go"] .risk-pill`, "Public API · entry point")
@@ -510,22 +508,22 @@ func TestFindingsCriteriaAndCriticalFilesStayWithinBudget(t *testing.T) {
 	p.WaitFor(`document.querySelector('.diff-scroll .finding-card[data-finding="F-1"] .finding-note').value === ''`)
 	u.click(`.diff-scroll .finding-card[data-finding="F-1"] .mini-pill[data-value="waive"]`)
 	// Acceptance criterion: Checklist + Pass = 2 clicks.
-	u.click("#compass-toggle")
+	u.click("#checklist-toggle")
 	var inChecklist []string
-	p.MustEval(`[...document.querySelectorAll('#compass-drawer .finding-card')].map((c) => c.dataset.finding)`, &inChecklist)
+	p.MustEval(`[...document.querySelectorAll('#checklist-drawer .finding-card')].map((c) => c.dataset.finding)`, &inChecklist)
 	if !slices.Equal(inChecklist, []string{"F-2", "F-3", "F-4"}) {
 		t.Fatalf("checklist findings = %v, want only the unanchored F-2, F-3, F-4", inChecklist)
 	}
 	// A finding outside the diff keeps its location as text.
-	u.wantText(`#compass-drawer .finding-card[data-finding="F-4"] .finding-loc`, "internal/other/x.go:12")
+	u.wantText(`#checklist-drawer .finding-card[data-finding="F-4"] .finding-loc`, "internal/other/x.go:12")
 	// Jumping from the Checklist moves the critical-file position too.
-	u.click(`#compass-drawer .finding-card[data-finding="F-3"] .finding-head .mini-pill`)
+	u.click(`#checklist-drawer .finding-card[data-finding="F-3"] .finding-head .mini-pill`)
 	u.wantText("#next-critical-pos", "· 2 of 2")
 	p.MustEval(`document.activeElement.blur()`, nil)
 	p.Press("n", 0)
 	u.wantText("#next-critical-pos", "· 1 of 2")
 	u.click(`.ac-row[data-ac="AC-1"] .mini-pill[data-value="pass"]`)
-	u.wantText("#compass-toggle-label", "Checklist · 3 to check")
+	u.wantText("#checklist-toggle-label", "Checklist · 3 to check")
 	u.wantText("#next-hint", "2 items ready (1 finding decision · 1 criterion). Check the verdict, then send.")
 
 	u.click("#send-btn")
@@ -535,41 +533,33 @@ func TestFindingsCriteriaAndCriticalFilesStayWithinBudget(t *testing.T) {
 	}
 }
 
-func TestOverallNoteFlagSetsDirection(t *testing.T) {
-	u := openUI(t, bigDiffBundle(), uiOptions{})
-	flag := func(tag string) string { return `.note-tags > button[data-tag="` + tag + `"]` }
-	u.click(flag("drift"))
-	u.wantText("#next-hint", "1 item ready (flagged off scope). Check the verdict, then send.")
-	u.wantText("#send-label", "Request changes & send")
-	// Clicking the same flag again clears it; the other flag replaces it.
-	u.click(flag("drift"))
-	u.wantText("#send-badge", "0")
-	u.click(flag("drift"))
-	u.click(flag("critical-path"))
-	u.p.WaitFor(`document.querySelectorAll('.note-tags > button.on').length === 1`)
-	u.wantText("#next-hint", "1 item ready (flagged risky). Check the verdict, then send.")
-
-	u.click("#send-btn")
-	r := u.result().result
-	if r.Verdict != "changes" || r.Direction != "critical-path" {
-		t.Fatalf("unexpected verdict/direction: %+v", r)
-	}
-}
-
-func TestOverviewShowsOnlyForAGoalOrAChecklist(t *testing.T) {
-	t.Run("visuals without a goal", func(t *testing.T) {
-		u := openUI(t, visualBundle(t, 300, 200), uiOptions{})
-		u.p.WaitFor(`document.querySelector('#compass').hidden`)
-	})
-	t.Run("document with a goal", func(t *testing.T) {
+func TestTopbarTitleAndChecklistVisibility(t *testing.T) {
+	t.Run("implicit title and empty checklist stay hidden", func(t *testing.T) {
 		u := openUI(t, specBundle(), uiOptions{})
-		var got struct {
-			Bar, Sentence, Toggle bool
-			Goal                  string
+		var got struct{ Title, Toggle, Drawer bool }
+		u.p.MustEval(`({
+			Title: !document.querySelector('#brand-title').hidden,
+			Toggle: !document.querySelector('#checklist-toggle').hidden,
+			Drawer: !document.querySelector('#checklist-drawer').hidden,
+		})`, &got)
+		if got.Title || got.Toggle || got.Drawer {
+			t.Fatalf("unexpected topbar extras on implicit title without checklist: %+v", got)
 		}
-		u.p.MustEval(`({Bar: !document.querySelector('#compass').hidden, Sentence: !document.querySelector('#compass-sentence').hidden, Toggle: !document.querySelector('#compass-toggle').hidden, Goal: document.querySelector('#compass-goal').textContent})`, &got)
-		if !got.Bar || got.Sentence || got.Toggle || !strings.HasPrefix(got.Goal, "Goal: Keep lavagna lean") {
-			t.Fatalf("document overview = %+v; want only the goal", got)
+	})
+	t.Run("explicit title and checklist appear in topbar", func(t *testing.T) {
+		u := openUI(t, bigDiffBundle(), uiOptions{})
+		var got struct {
+			TitleShown  bool
+			TitleText   string
+			ToggleShown bool
+		}
+		u.p.MustEval(`({
+			TitleShown: !document.querySelector('#brand-title').hidden,
+			TitleText: document.querySelector('#brand-title').textContent,
+			ToggleShown: !document.querySelector('#checklist-toggle').hidden,
+		})`, &got)
+		if !got.TitleShown || got.TitleText != longTitle || !got.ToggleShown {
+			t.Fatalf("unexpected topbar state: %+v", got)
 		}
 	})
 }
@@ -584,7 +574,7 @@ func TestCancelConfirmsOnlyWhenWorkWouldBeLost(t *testing.T) {
 	})
 	t.Run("staged work needs a second click", func(t *testing.T) {
 		u := openUI(t, bigDiffBundle(), uiOptions{})
-		u.click(`.note-tags > button[data-tag="drift"]`)
+		u.click(`.diff-scroll .finding-card[data-finding="F-1"] .mini-pill[data-value="waive"]`)
 		u.click("#cancel-btn")
 		u.wantText("#cancel-btn", "Discard 1 item?")
 		u.p.Press("Escape", 0)
@@ -701,7 +691,7 @@ func TestShortcutHintsFollowWidth(t *testing.T) {
 	}{{1280, true}, {480, false}} {
 		u := openUI(t, bigDiffBundle(), uiOptions{width: c.width, height: 800})
 		var shown []bool
-		u.p.MustEval(`['#send-btn', '#compass-toggle', '#next-critical-btn'].map((s) => getComputedStyle(document.querySelector(s + ' .kbd')).display !== 'none')`, &shown)
+		u.p.MustEval(`['#send-btn', '#checklist-toggle', '#next-critical-btn'].map((s) => getComputedStyle(document.querySelector(s + ' .kbd')).display !== 'none')`, &shown)
 		for i, s := range shown {
 			if s != c.shown {
 				t.Errorf("width %d: shortcut hint %d shown=%v, want %v", c.width, i, s, c.shown)
@@ -754,14 +744,14 @@ func TestKeyboardActionsDoNotAnimate(t *testing.T) {
 	}
 
 	// Enter on a focused button is a keyboard action too.
-	p.MustEval(`document.querySelector('#compass-toggle').focus()`, nil)
+	p.MustEval(`document.querySelector('#checklist-toggle').focus()`, nil)
 	p.Press("Enter", 0)
-	p.WaitFor(`!document.querySelector('#compass-drawer').hidden`)
+	p.WaitFor(`!document.querySelector('#checklist-drawer').hidden`)
 	if got := u.motion(); len(got) > 0 {
 		t.Errorf("Enter on Checklist animated: %v", got)
 	}
 	p.Press("Enter", 0)
-	p.WaitFor(`document.querySelector('#compass-drawer').hidden`)
+	p.WaitFor(`document.querySelector('#checklist-drawer').hidden`)
 
 	// Esc on a written draft shows its Undo toast without motion.
 	u.click(`.diff-card[data-file="main.go"] .dline[data-side="new"][data-line="12"] td.code-cell`)
@@ -775,8 +765,8 @@ func TestKeyboardActionsDoNotAnimate(t *testing.T) {
 	}
 
 	// The same drawer opened with a click does animate, so the checks above can fail.
-	u.click("#compass-toggle")
-	if got := u.motion(); !slices.Contains(got, "compass-drawer:drawer-in") {
+	u.click("#checklist-toggle")
+	if got := u.motion(); !slices.Contains(got, "checklist-drawer:drawer-in") {
 		t.Errorf("clicking Checklist should animate the drawer, got %v", got)
 	}
 }
@@ -786,7 +776,7 @@ func TestReducedMotionRemovesMovement(t *testing.T) {
 	p := u.p
 	p.MustEval(recordMotion, nil)
 	u.motion()
-	u.click("#compass-toggle")
+	u.click("#checklist-toggle")
 	u.click(`.diff-card[data-file="main.go"] .dline[data-side="new"][data-line="12"] td.code-cell`)
 	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
 	p.Type("draft")
@@ -890,6 +880,7 @@ func largeFileDiffBundle() *review.Bundle {
 	}
 	fmt.Fprintf(&b, "diff --git a/small.go b/small.go\n--- a/small.go\n+++ b/small.go\n@@ -1,3 +1,4 @@\n package small\n-func old() {}\n+func fresh() {}\n+func extra() {}\n")
 	files := review.ParseUnifiedDiff(b.String())
+	review.AnnotateCriticalPaths("", files)
 	findings := []review.Finding{
 		{ID: "F-1", Severity: "consider", Path: "big.go", Line: 100, Title: "Keep helper pure"},
 	}
@@ -901,7 +892,6 @@ func largeFileDiffBundle() *review.Bundle {
 			Repo:     "demo",
 			Branch:   "feat/perf",
 			Range:    "main..large",
-			Compass:  review.BuildCompass("", "Optimize large diffs", files),
 			Findings: findings,
 			Diff:     diff,
 		},
@@ -1092,15 +1082,15 @@ func TestChangesProgressiveMountAndCriticalJump(t *testing.T) {
 	fmt.Fprintf(&b, "diff --git a/z_tail.go b/z_tail.go\n--- a/z_tail.go\n+++ b/z_tail.go\n@@ -1,3 +1,5 @@\n package tail\n+var end = true\n+var done = true\n func t1() {}\n func t2() {}\n")
 
 	files := review.ParseUnifiedDiff(b.String())
+	review.AnnotateCriticalPaths("", files)
 	diff := &review.DiffView{Range: "main..perf", Files: files}
 	bundle := &review.Bundle{
 		Payload: review.Payload{
-			Title:   "progressive-critical",
-			Repo:    "demo",
-			Branch:  "feat/perf",
-			Range:   "main..perf",
-			Compass: review.BuildCompass("", "Verify progressive mount and critical jumps", files),
-			Diff:    diff,
+			Title:  "progressive-critical",
+			Repo:   "demo",
+			Branch: "feat/perf",
+			Range:  "main..perf",
+			Diff:   diff,
 		},
 		Frames: map[string]*review.FrameBundle{},
 		Assets: map[string]review.VisualAsset{},
@@ -1262,15 +1252,15 @@ func TestSurgicalUpdatesAcrossVisualsDocumentDrawerAndTabs(t *testing.T) {
 	p := u.p
 
 	// AC-3 (Drawer): marking an AC updates the Checklist in place.
-	u.click("#compass-toggle")
-	p.MustEval(`window.__findingCard = document.querySelector('#compass-drawer .finding-card[data-finding="F-2"]')`, nil)
+	u.click("#checklist-toggle")
+	p.MustEval(`window.__findingCard = document.querySelector('#checklist-drawer .finding-card[data-finding="F-2"]')`, nil)
 	u.click(`.ac-row[data-ac="AC-1"] .mini-pill[data-value="pass"]`)
 	var cardKept bool
-	p.MustEval(`window.__findingCard.isConnected && document.querySelector('#compass-drawer .finding-card[data-finding="F-2"]') === window.__findingCard`, &cardKept)
+	p.MustEval(`window.__findingCard.isConnected && document.querySelector('#checklist-drawer .finding-card[data-finding="F-2"]') === window.__findingCard`, &cardKept)
 	if !cardKept {
 		t.Fatal("marking an AC rebuilt the Checklist")
 	}
-	u.click("#compass-toggle")
+	u.click("#checklist-toggle")
 
 	// Record Changes table sentinel before switching tabs, and filter/collapse main.go so jumpToFile is tested.
 	p.MustEval(`window.__diffTable = document.querySelector('.diff-card[data-file="main.go"] .diff-table')`, nil)
@@ -1397,10 +1387,10 @@ func TestSurgicalUpdatesAcrossVisualsDocumentDrawerAndTabs(t *testing.T) {
 	p.WaitFor(`document.querySelector('.diff-card[data-file="main.go"]').hidden === true`)
 	p.MustEval(`document.activeElement.blur()`, nil)
 	u.click(`#tabs button[data-tab="visuals"]`)
-	u.click("#compass-toggle")
-	u.click(`#compass-drawer .finding-card[data-finding="F-2"] .finding-head .mini-pill`)
+	u.click("#checklist-toggle")
+	u.click(`#checklist-drawer .finding-card[data-finding="F-2"] .finding-head .mini-pill`)
 	p.WaitFor(`document.querySelector('#tabs button[data-tab="diff"]').classList.contains('on') && document.querySelector('.diff-card[data-file="main.go"]').hidden === false && document.querySelector('.diff-card[data-file="main.go"] .diff-table') !== null`)
-	u.click("#compass-toggle")
+	u.click("#checklist-toggle")
 
 	u.click("#send-btn")
 	r := u.result().result

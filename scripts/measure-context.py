@@ -100,7 +100,7 @@ def main():
         help_res = subprocess.run([str(binary), "--help"], capture_output=True, text=True, check=True)
         help_text = "lavagna --help\n" + help_res.stdout + help_res.stderr
 
-        t_approve, r_approve = run_review(binary, repo, ["review"], {"verdict": "approve", "direction": "on-track"})
+        t_approve, r_approve = run_review(binary, repo, ["review"], {"verdict": "approve"})
         assert r_approve == {"lavagna": "review", "verdict": "approve"}, r_approve
 
         t_diff, r_diff = run_review(
@@ -109,12 +109,11 @@ def main():
             ["review"],
             {
                 "verdict": "changes",
-                "direction": "critical-path",
-                "diff": [{"path": "main.go", "side": "new", "lines": "2", "tag": "critical-path", "comment": "Avoid println"}],
+                "diff": [{"path": "main.go", "side": "new", "lines": "2", "tag": "drift", "comment": "Avoid println"}],
                 "acs": {"AC-1": "pass"},
             },
         )
-        assert r_diff["verdict"] == "changes" and r_diff["direction"] == "critical-path", r_diff
+        assert r_diff["verdict"] == "changes" and r_diff["diff"][0]["tag"] == "drift", r_diff
 
         t_spec, r_spec = run_review(
             binary,
@@ -122,7 +121,6 @@ def main():
             ["spec", "spec.md"],
             {
                 "verdict": "comment",
-                "direction": "on-track",
                 "doc": [{"file": "spec.md", "lines": "3", "quote": "Keep it stateless.", "tag": "fix", "comment": "Clarify temp crop cleanup"}],
                 "choices": {"model": "one"},
             },
