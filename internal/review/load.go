@@ -30,7 +30,16 @@ func Load(req Request) (*Bundle, error) {
 		visualTargets []string
 		base          = req.Base
 		wantDiff      = req.ForceDiff
+		gitInfo       GitInfo
+		gitChecked    bool
 	)
+	getGit := func() GitInfo {
+		if !gitChecked {
+			gitInfo = DiscoverGit(cwd)
+			gitChecked = true
+		}
+		return gitInfo
+	}
 
 	for _, t := range req.Targets {
 		if t == "-" {
@@ -45,7 +54,7 @@ func Load(req Request) (*Bundle, error) {
 		if err != nil {
 			// If it looks like a git range or ref (and --base wasn't set), accept it as diff base.
 			if base == "" && !strings.HasPrefix(t, "-") && (strings.Contains(t, "..") || req.Mode == ModeAuto) {
-				if git := DiscoverGit(cwd); git.Root != "" {
+				if git := getGit(); git.Root != "" {
 					if strings.Contains(t, "..") {
 						base = t
 						wantDiff = true
@@ -101,25 +110,24 @@ func Load(req Request) (*Bundle, error) {
 		Assets: map[string]VisualAsset{},
 	}
 
-	gitInfo := DiscoverGit(cwd)
+	git := getGit()
 	if wantDiff {
-		diff, ginfo, err := LoadDiff(cwd, base)
+		diff, err := loadDiff(git, base)
 		if err != nil {
 			return nil, err
 		}
-		gitInfo = ginfo
 		AttachFindingCounts(diff, findings)
 		bundle.Payload.Diff = diff
 		bundle.Payload.Range = diff.Range
 	}
 
-	if gitInfo.Root != "" {
-		bundle.Payload.Repo = filepath.Base(gitInfo.Root)
-		bundle.Payload.Branch = gitInfo.Branch
+	if git.Root != "" {
+		bundle.Payload.Repo = filepath.Base(git.Root)
+		bundle.Payload.Branch = git.Branch
 	}
 
 	if len(docTargets) > 0 {
-		docs, err := loadDocs(cwd, gitInfo.Root, docTargets, req.Stdin)
+		docs, err := loadDocs(cwd, git.Root, docTargets, req.Stdin)
 		if err != nil {
 			return nil, err
 		}
@@ -137,7 +145,7 @@ func Load(req Request) (*Bundle, error) {
 	}
 
 	if bundle.Payload.Diff != nil {
-		AnnotateCriticalPaths(gitInfo.Root, bundle.Payload.Diff.Files)
+		AnnotateCriticalPaths(git.Root, bundle.Payload.Diff.Files)
 	}
 	bundle.Payload.ACs = acs
 	bundle.Payload.Findings = findings

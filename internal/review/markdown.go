@@ -129,6 +129,7 @@ func RenderMarkdown(id, filePath, src string) DocView {
 		toc       []TOCEntry
 		decisions []DocChoice
 		slugs     = map[string]int{}
+		decIDs    = map[string]int{}
 		title     = ""
 		lastHead  = struct {
 			id    string
@@ -273,13 +274,19 @@ func RenderMarkdown(id, filePath, src string) DocView {
 				if decID == "" {
 					decID = fmt.Sprintf("decision-%d", len(decisions)+1)
 				}
-				// Ensure unique decision ID
-				for _, existing := range decisions {
-					if existing.ID == decID {
-						decID = fmt.Sprintf("%s-%d", decID, len(decisions)+1)
-						break
+				// Ensure unique decision ID in O(1) amortized time
+				if n := decIDs[decID]; n > 0 {
+					for {
+						n++
+						cand := fmt.Sprintf("%s-%d", decID, n)
+						if decIDs[cand] == 0 {
+							decIDs[decID] = n
+							decID = cand
+							break
+						}
 					}
 				}
+				decIDs[decID] = 1
 				dec := DocChoice{
 					ID:      decID,
 					Title:   lastHead.title,
@@ -442,7 +449,9 @@ func renderBlockquote(out *strings.Builder, qLines []string, startLine, endLine 
 
 func isTableRow(line string) bool {
 	t := strings.TrimSpace(line)
-	return strings.Contains(t, "|") && len(splitTableRow(t)) >= 2
+	t = strings.TrimPrefix(t, "|")
+	t = strings.TrimSuffix(t, "|")
+	return strings.IndexByte(t, '|') >= 0
 }
 
 func splitTableRow(line string) []string {
@@ -657,74 +666,116 @@ func renderList(out *strings.Builder, lines []string, start int) int {
 	return i
 }
 
-// renderInline safely converts inline Markdown (code, bold, italic, strike, links) into escaped HTML.
+// renderInline safely converts inline Markdown (code, bold, italic, strike, links) into escaped HTML
+// in linear O(N) time by batching plain-text spans and memoizing unclosed delimiters.
 func renderInline(s string) string {
 	var b strings.Builder
-	for i := 0; i < len(s); {
-		// Inline code `...`
-		if s[i] == '`' {
-			end := strings.IndexByte(s[i+1:], '`')
-			if end >= 0 {
-				b.WriteString("<code>")
-				b.WriteString(html.EscapeString(s[i+1 : i+1+end]))
-				b.WriteString("</code>")
-				i += end + 2
-				continue
-			}
+	b.Grow(len(s))
+	plain := 0
+	flush := func(i int) {
+		if plain < i {
+			b.WriteString(html.EscapeString(s[plain:i]))
 		}
-		// Link [label](url)
-		if s[i] == '[' {
-			if closeBracket := strings.IndexByte(s[i+1:], ']'); closeBracket >= 0 {
-				after := i + 1 + closeBracket + 1
-				if after < len(s) && s[after] == '(' {
-					if closeParen := strings.IndexByte(s[after+1:], ')'); closeParen >= 0 {
-						label := s[i+1 : i+1+closeBracket]
-						href := strings.TrimSpace(s[after+1 : after+1+closeParen])
-						if isSafeHref(href) {
-							fmt.Fprintf(&b, `<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>`,
-								html.EscapeString(href), renderInline(label))
-						} else {
-							b.WriteString(renderInline(label))
+	}
+
+	noBacktick := false
+	noDblStar := false
+	noTilde := false
+	noStar := false
+	noParen := false
+	nextCloseBracket := -1 // cached index of next ']' > i; -2 means none left
+
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '`':
+			if !noBacktick {
+				if end := strings.IndexByte(s[i+1:], '`'); end >= 0 {
+					flush(i)
+					b.WriteString("<code>")
+					b.WriteString(html.EscapeString(s[i+1 : i+1+end]))
+					b.WriteString("</code>")
+					i += end + 2
+					plain = i
+					continue
+				}
+				noBacktick = true
+			}
+		case '[':
+			if !noParen && nextCloseBracket != -2 {
+				if nextCloseBracket <= i {
+					if rel := strings.IndexByte(s[i+1:], ']'); rel >= 0 {
+						nextCloseBracket = i + 1 + rel
+					} else {
+						nextCloseBracket = -2
+					}
+				}
+				if nextCloseBracket > i {
+					after := nextCloseBracket + 1
+					if after < len(s) && s[after] == '(' {
+						if closeParen := strings.IndexByte(s[after+1:], ')'); closeParen >= 0 {
+							flush(i)
+							label := s[i+1 : nextCloseBracket]
+							href := strings.TrimSpace(s[after+1 : after+1+closeParen])
+							if isSafeHref(href) {
+								fmt.Fprintf(&b, `<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>`,
+									html.EscapeString(href), renderInline(label))
+							} else {
+								b.WriteString(renderInline(label))
+							}
+							i = after + 1 + closeParen + 1
+							plain = i
+							continue
 						}
-						i = after + 1 + closeParen + 1
-						continue
+						noParen = true
 					}
 				}
 			}
-		}
-		// Bold **...**
-		if strings.HasPrefix(s[i:], "**") {
-			if end := strings.Index(s[i+2:], "**"); end > 0 {
-				b.WriteString("<strong>")
-				b.WriteString(renderInline(s[i+2 : i+2+end]))
-				b.WriteString("</strong>")
-				i += end + 4
-				continue
+		case '*':
+			if i+1 < len(s) && s[i+1] == '*' {
+				if !noDblStar {
+					if end := strings.Index(s[i+2:], "**"); end > 0 {
+						flush(i)
+						b.WriteString("<strong>")
+						b.WriteString(renderInline(s[i+2 : i+2+end]))
+						b.WriteString("</strong>")
+						i += end + 4
+						plain = i
+						continue
+					} else if end < 0 {
+						noDblStar = true
+					}
+				}
+			} else if !noStar && i+1 < len(s) && s[i+1] != ' ' {
+				if end := strings.IndexByte(s[i+1:], '*'); end > 0 {
+					flush(i)
+					b.WriteString("<em>")
+					b.WriteString(renderInline(s[i+1 : i+1+end]))
+					b.WriteString("</em>")
+					i += end + 2
+					plain = i
+					continue
+				} else if end < 0 {
+					noStar = true
+				}
+			}
+		case '~':
+			if !noTilde && i+1 < len(s) && s[i+1] == '~' {
+				if end := strings.Index(s[i+2:], "~~"); end > 0 {
+					flush(i)
+					b.WriteString("<del>")
+					b.WriteString(renderInline(s[i+2 : i+2+end]))
+					b.WriteString("</del>")
+					i += end + 4
+					plain = i
+					continue
+				} else if end < 0 {
+					noTilde = true
+				}
 			}
 		}
-		// Strikethrough ~~...~~
-		if strings.HasPrefix(s[i:], "~~") {
-			if end := strings.Index(s[i+2:], "~~"); end > 0 {
-				b.WriteString("<del>")
-				b.WriteString(renderInline(s[i+2 : i+2+end]))
-				b.WriteString("</del>")
-				i += end + 4
-				continue
-			}
-		}
-		// Italic *...*
-		if s[i] == '*' && (i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '*') {
-			if end := strings.IndexByte(s[i+1:], '*'); end > 0 {
-				b.WriteString("<em>")
-				b.WriteString(renderInline(s[i+1 : i+1+end]))
-				b.WriteString("</em>")
-				i += end + 2
-				continue
-			}
-		}
-		b.WriteString(html.EscapeString(s[i : i+1]))
 		i++
 	}
+	flush(len(s))
 	return b.String()
 }
 

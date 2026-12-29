@@ -32,13 +32,13 @@ func AnnotateCriticalPaths(repoRoot string, files []DiffFile) {
 	if len(files) == 0 {
 		return
 	}
-	var configuredGlobs []string
+	var configured []compiledGlob
 	if repoRoot != "" {
-		configuredGlobs = loadCriticalPathGlobs(filepath.Join(repoRoot, "docs", "agents", "review-rules.json"))
+		configured = compileCriticalGlobs(loadCriticalPathGlobs(filepath.Join(repoRoot, "docs", "agents", "review-rules.json")))
 	}
 	for i := range files {
 		f := &files[i]
-		f.Risks = classifyPath(f.Path, configuredGlobs)
+		f.Risks = classifyPath(f.Path, configured)
 		f.Critical = len(f.Risks) > 0
 	}
 }
@@ -65,7 +65,7 @@ func loadCriticalPathGlobs(p string) []string {
 // classifyPath returns why a file sits on a critical path; none means it does not.
 // Built-in heuristics other than dependency manifests skip test files, and so
 // do configured globs unless the glob itself names tests.
-func classifyPath(filePath string, configuredGlobs []string) []Risk {
+func classifyPath(filePath string, configured []compiledGlob) []Risk {
 	clean := normalizeRelPath(filePath)
 	lower := strings.ToLower(clean)
 	base := path.Base(lower)
@@ -76,12 +76,13 @@ func classifyPath(filePath string, configuredGlobs []string) []Risk {
 		strings.HasPrefix(lower, "test/")
 
 	var risks []Risk
-	for _, pat := range configuredGlobs {
-		if isTest && !globNamesTests(pat) {
+	for i := range configured {
+		g := &configured[i]
+		if isTest && !g.namesTests {
 			continue
 		}
-		if matchGlob(pat, clean) {
-			risks = append(risks, Risk{Tag: "critical-path", Why: strings.TrimSpace(pat)})
+		if g.match(clean) {
+			risks = append(risks, Risk{Tag: "critical-path", Why: g.why})
 			break
 		}
 	}
@@ -161,51 +162,86 @@ func firstContained(s string, subs ...string) string {
 	return ""
 }
 
-// matchGlob matches repo-relative slash paths against simple globs including ** and trailing /.
-func matchGlob(pattern, target string) bool {
-	pattern = strings.TrimSpace(filepath.ToSlash(pattern))
-	for strings.HasPrefix(pattern, "./") {
-		pattern = pattern[2:]
+type compiledGlob struct {
+	why          string
+	pattern      string
+	prefix       string
+	suffix       string
+	namesTests   bool
+	isDir        bool
+	isTree       bool
+	isDoubleStar bool
+	hasSlash     bool
+}
+
+func compileCriticalGlobs(raw []string) []compiledGlob {
+	if len(raw) == 0 {
+		return nil
 	}
-	if pattern == "" {
-		return false
-	}
-	if strings.HasSuffix(pattern, "/") {
-		return strings.HasPrefix(target, pattern)
-	}
-	if strings.HasSuffix(pattern, "/**") {
-		prefix := strings.TrimSuffix(pattern, "/**")
-		return target == prefix || strings.HasPrefix(target, prefix+"/")
-	}
-	if strings.Contains(pattern, "**") {
-		parts := strings.Split(pattern, "**")
-		if len(parts) == 2 {
-			pre, suf := parts[0], parts[1]
-			if strings.HasPrefix(target, pre) {
-				rem := target[len(pre):]
-				if suf == "" {
-					return true
-				}
-				suf = strings.TrimPrefix(suf, "/")
-				if suf == "" {
-					return true
-				}
-				if ok, _ := path.Match(suf, rem); ok {
-					return true
-				}
-				if ok, _ := path.Match(suf, path.Base(rem)); ok {
-					return true
-				}
-				return strings.HasSuffix(rem, "/"+suf) || rem == suf
+	out := make([]compiledGlob, 0, len(raw))
+	for _, pat := range raw {
+		why := strings.TrimSpace(pat)
+		p := strings.TrimSpace(filepath.ToSlash(pat))
+		for strings.HasPrefix(p, "./") {
+			p = p[2:]
+		}
+		if p == "" {
+			continue
+		}
+		g := compiledGlob{
+			why:        why,
+			pattern:    p,
+			namesTests: globNamesTests(pat),
+			hasSlash:   strings.Contains(p, "/"),
+		}
+		switch {
+		case strings.HasSuffix(p, "/"):
+			g.isDir = true
+		case strings.HasSuffix(p, "/**"):
+			g.isTree = true
+			g.prefix = strings.TrimSuffix(p, "/**")
+		case strings.Contains(p, "**"):
+			parts := strings.Split(p, "**")
+			if len(parts) == 2 {
+				g.isDoubleStar = true
+				g.prefix = parts[0]
+				g.suffix = strings.TrimPrefix(parts[1], "/")
 			}
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+// match matches repo-relative slash paths against a pre-normalized glob.
+func (g *compiledGlob) match(target string) bool {
+	if g.isDir {
+		return strings.HasPrefix(target, g.pattern)
+	}
+	if g.isTree {
+		return target == g.prefix || strings.HasPrefix(target, g.prefix+"/")
+	}
+	if g.isDoubleStar {
+		if !strings.HasPrefix(target, g.prefix) {
 			return false
 		}
+		rem := target[len(g.prefix):]
+		if g.suffix == "" {
+			return true
+		}
+		if ok, _ := path.Match(g.suffix, rem); ok {
+			return true
+		}
+		if ok, _ := path.Match(g.suffix, path.Base(rem)); ok {
+			return true
+		}
+		return strings.HasSuffix(rem, "/"+g.suffix) || rem == g.suffix
 	}
-	if ok, _ := path.Match(pattern, target); ok {
+	if ok, _ := path.Match(g.pattern, target); ok {
 		return true
 	}
-	if !strings.Contains(pattern, "/") {
-		if ok, _ := path.Match(pattern, path.Base(target)); ok {
+	if !g.hasSlash {
+		if ok, _ := path.Match(g.pattern, path.Base(target)); ok {
 			return true
 		}
 	}

@@ -61,22 +61,29 @@ func gitBytes(dir string, args ...string) ([]byte, error) {
 // LoadDiff reads and parses the git diff for cwd, choosing a sensible range when base is empty.
 func LoadDiff(cwd, base string) (*DiffView, GitInfo, error) {
 	info := DiscoverGit(cwd)
+	diff, err := loadDiff(info, base)
+	return diff, info, err
+}
+
+func loadDiff(info GitInfo, base string) (*DiffView, error) {
 	if info.Root == "" {
-		return nil, info, errors.New("not inside a git repository; pass a file path or run inside a git repo")
+		return nil, errors.New("not inside a git repository; pass a file path or run inside a git repo")
 	}
 
 	var (
-		raw        []byte
-		rangeLabel string
-		includeNew bool
-		err        error
+		raw             []byte
+		rangeLabel      string
+		includeNew      bool
+		untracked       []string
+		untrackedLoaded bool
+		err             error
 	)
 
 	diffFlags := []string{"diff", "--unified=3", "--find-renames", "--no-color", "--no-ext-diff"}
 
 	if base != "" {
 		if strings.HasPrefix(base, "-") {
-			return nil, info, fmt.Errorf("invalid git ref %q: refs cannot start with '-'", base)
+			return nil, fmt.Errorf("invalid git ref %q: refs cannot start with '-'", base)
 		}
 		rangeLabel = base
 		if strings.Contains(base, "..") {
@@ -86,7 +93,7 @@ func LoadDiff(cwd, base string) (*DiffView, GitInfo, error) {
 			includeNew = true
 		}
 		if err != nil {
-			return nil, info, fmt.Errorf("git diff %s: %w", base, err)
+			return nil, fmt.Errorf("git diff %s: %w", base, err)
 		}
 	} else {
 		_, errHead := gitOut(info.Root, "rev-parse", "--verify", "HEAD")
@@ -94,21 +101,22 @@ func LoadDiff(cwd, base string) (*DiffView, GitInfo, error) {
 		if hasHead {
 			raw, err = gitBytes(info.Root, append(diffFlags, "HEAD")...)
 			if err != nil {
-				return nil, info, fmt.Errorf("git diff HEAD: %w", err)
+				return nil, fmt.Errorf("git diff HEAD: %w", err)
 			}
 			rangeLabel = "working tree"
 			includeNew = true
 		} else {
 			raw, err = gitBytes(info.Root, append(diffFlags, "--cached")...)
 			if err != nil {
-				return nil, info, fmt.Errorf("git diff --cached: %w", err)
+				return nil, fmt.Errorf("git diff --cached: %w", err)
 			}
 			rangeLabel = "staged"
 			includeNew = true
 		}
 
-		// Check untracked files before falling back to branch/commit diff.
-		untracked := listUntracked(info.Root)
+		// Check untracked files once and reuse the list if includeNew stays true.
+		untracked = listUntracked(info.Root)
+		untrackedLoaded = true
 		if len(raw) == 0 && len(untracked) == 0 && hasHead {
 			if autoRange, ok := detectBranchDiffRange(info.Root, info.Branch); ok {
 				raw, err = gitBytes(info.Root, append(diffFlags, autoRange)...)
@@ -141,14 +149,17 @@ func LoadDiff(cwd, base string) (*DiffView, GitInfo, error) {
 
 	files := ParseUnifiedDiff(string(raw))
 	if includeNew {
-		files = append(files, loadUntrackedFiles(info.Root, files)...)
+		if !untrackedLoaded {
+			untracked = listUntracked(info.Root)
+		}
+		files = append(files, loadUntrackedFiles(info.Root, files, untracked)...)
 	}
 
 	return &DiffView{
 		Range:     rangeLabel,
 		Files:     files,
 		Truncated: truncated,
-	}, info, nil
+	}, nil
 }
 
 func detectBranchDiffRange(root, branch string) (string, bool) {
@@ -180,12 +191,14 @@ func listUntracked(root string) []string {
 	return list
 }
 
-func loadUntrackedFiles(root string, existing []DiffFile) []DiffFile {
-	seen := map[string]bool{}
+func loadUntrackedFiles(root string, existing []DiffFile, untracked []string) []DiffFile {
+	if len(untracked) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(existing))
 	for _, f := range existing {
 		seen[f.Path] = true
 	}
-	untracked := listUntracked(root)
 	var added []DiffFile
 	for _, rel := range untracked {
 		if seen[rel] || len(added) >= MaxUntracked {

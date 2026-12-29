@@ -160,11 +160,9 @@ func (f *Font) measure(e element, width float64, s style) wrapped {
 	if e.label == "" {
 		return wrapped{}
 	}
-	lines := f.wrap(e.label, width, s)
-	w := f.widest(lines, s)
+	lines, w, lastW := f.wrapMeasured(e.label, width, s)
 	if e.badge > 0 {
-		last := f.Width(lines[len(lines)-1], s.size, s.weight)
-		w = max(w, last+2*badgeSpace)
+		w = max(w, lastW+2*badgeSpace)
 	}
 	return wrapped{lines, w}
 }

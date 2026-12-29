@@ -155,9 +155,8 @@ func (l *layered) rank(succ, pred [][]int) {
 			queue = append(queue, v)
 		}
 	}
-	for len(queue) > 0 {
-		v := queue[0]
-		queue = queue[1:]
+	for head := 0; head < len(queue); head++ {
+		v := queue[head]
 		for _, w := range succ[v] {
 			l.layer[w] = max(l.layer[w], l.layer[v]+1)
 			if indeg[w]--; indeg[w] == 0 {
@@ -190,9 +189,12 @@ func (l *layered) rank(succ, pred [][]int) {
 		}
 	}
 
-	last, count := 0, map[int]int{}
+	last := 0
 	for _, r := range l.layer {
 		last = max(last, r)
+	}
+	count := make([]int, last+1)
+	for _, r := range l.layer {
 		count[r]++
 	}
 	for v := range l.n {
@@ -257,11 +259,12 @@ func (l *layered) addDummies() {
 			visit(v)
 		}
 	}
+	head := 0
 	for v := range nv {
 		visit(v)
-		for len(queue) > 0 {
-			u := queue[0]
-			queue = queue[1:]
+		for head < len(queue) {
+			u := queue[head]
+			head++
 			l.layers[l.layer[u]] = append(l.layers[l.layer[u]], u)
 			for _, w := range l.down[u] {
 				visit(w)
@@ -280,21 +283,45 @@ func (l *layered) index(r int) {
 	}
 }
 
+// crossingsAt counts edge crossings between layers r and r+1 using a Fenwick tree
+// in O(|E_r| log |L_{r+1}|) time. All outgoing edges of a node are queried before
+// being inserted so parallel edges sharing a source do not count as crossing.
 func (l *layered) crossingsAt(r int) int {
 	if r < 0 || r+1 >= len(l.layers) {
 		return 0
 	}
-	c := 0
 	ly := l.layers[r]
-	for i, a := range ly {
-		for _, b := range ly[i+1:] {
-			for _, x := range l.down[a] {
-				for _, y := range l.down[b] {
-					if l.pos[x] > l.pos[y] {
-						c++
-					}
+	m := len(l.layers[r+1])
+	if len(ly) <= 1 || m <= 1 {
+		return 0
+	}
+	var bitBuf [128]int
+	var bit []int
+	if m < len(bitBuf) {
+		bit = bitBuf[:m+1]
+	} else {
+		bit = make([]int, m+1)
+	}
+	c, total := 0, 0
+	for _, a := range ly {
+		down := l.down[a]
+		if len(down) == 0 {
+			continue
+		}
+		if total > 0 {
+			for _, x := range down {
+				le := 0
+				for idx := l.pos[x] + 1; idx > 0; idx -= idx & -idx {
+					le += bit[idx]
 				}
+				c += total - le
 			}
+		}
+		for _, x := range down {
+			for idx := l.pos[x] + 1; idx <= m; idx += idx & -idx {
+				bit[idx]++
+			}
+			total++
 		}
 	}
 	return c
@@ -310,14 +337,50 @@ func (l *layered) crossings(from, to int) int {
 
 func (l *layered) total() int { return l.crossings(0, len(l.layers)) }
 
-func median(xs []float64) float64 {
-	s := slices.Clone(xs)
+func medianInPlace(s []float64) float64 {
 	slices.Sort(s)
 	m := len(s) / 2
 	if len(s)%2 == 1 {
 		return s[m]
 	}
 	return (s[m-1] + s[m]) / 2
+}
+
+type weightedVal struct {
+	val float64
+	w   int
+}
+
+func weightedMedian(items []weightedVal) float64 {
+	slices.SortFunc(items, func(a, b weightedVal) int {
+		if a.val < b.val {
+			return -1
+		}
+		if a.val > b.val {
+			return 1
+		}
+		return 0
+	})
+	total := 0
+	for _, it := range items {
+		total += it.w
+	}
+	loIdx, hiIdx := (total-1)/2, total/2
+	acc := 0
+	var loVal, hiVal float64
+	gotLo := false
+	for _, it := range items {
+		acc += it.w
+		if !gotLo && acc > loIdx {
+			loVal = it.val
+			gotLo = true
+		}
+		if acc > hiIdx {
+			hiVal = it.val
+			break
+		}
+	}
+	return (loVal + hiVal) / 2
 }
 
 func (l *layered) arrange(r int, w []float64, rank []int) {
@@ -440,11 +503,11 @@ func (l *layered) order() {
 					nb = l.down[v]
 				}
 				if len(nb) > 0 {
-					var ps []float64
-					for _, u := range nb {
-						ps = append(ps, float64(l.pos[u]))
+					ps := make([]float64, len(nb))
+					for i, u := range nb {
+						ps[i] = float64(l.pos[u])
 					}
-					w[v] = median(ps)
+					w[v] = medianInPlace(ps)
 				}
 			}
 			l.arrange(r, w, rank)
@@ -460,23 +523,48 @@ func (l *layered) order() {
 	l.permute()
 }
 
+// swapDelta returns the exact change in crossings in layers r-1..r if adjacent
+// nodes v (at i) and w (at i+1) on layer r are swapped.
+func (l *layered) swapDelta(v, w int) int {
+	delta := 0
+	for _, u1 := range l.up[v] {
+		p1 := l.pos[u1]
+		for _, u2 := range l.up[w] {
+			p2 := l.pos[u2]
+			if p1 < p2 {
+				delta++
+			} else if p1 > p2 {
+				delta--
+			}
+		}
+	}
+	for _, x1 := range l.down[v] {
+		p1 := l.pos[x1]
+		for _, x2 := range l.down[w] {
+			p2 := l.pos[x2]
+			if p1 < p2 {
+				delta++
+			} else if p1 > p2 {
+				delta--
+			}
+		}
+	}
+	return delta
+}
+
 func (l *layered) transpose() {
 	for improved := true; improved; {
 		improved = false
-		for r, ly := range l.layers {
+		for _, ly := range l.layers {
 			for i := 0; i+1 < len(ly); i++ {
 				v, w := ly[i], ly[i+1]
 				if l.group[v] != l.group[w] {
 					continue
 				}
-				before := l.crossings(r-1, r+1)
-				ly[i], ly[i+1] = w, v
-				l.pos[v], l.pos[w] = i+1, i
-				if l.crossings(r-1, r+1) < before {
+				if l.swapDelta(v, w) < 0 {
+					ly[i], ly[i+1] = w, v
+					l.pos[v], l.pos[w] = i+1, i
 					improved = true
-				} else {
-					ly[i], ly[i+1] = v, w
-					l.pos[v], l.pos[w] = i, i+1
 				}
 			}
 		}
@@ -627,14 +715,13 @@ func (l *layered) assignRows() {
 				}
 				d[i], wt[i] = float64(l.row[v]), 1
 				if len(nb) > 0 {
-					var ps []float64
-					for _, u := range nb {
-						for range int(l.omega(u, v)) {
-							ps = append(ps, float64(l.row[u]))
-						}
-						wt[i] = max(wt[i], l.omega(u, v))
+					items := make([]weightedVal, len(nb))
+					for idx, u := range nb {
+						om := l.omega(u, v)
+						items[idx] = weightedVal{val: float64(l.row[u]), w: int(om)}
+						wt[i] = max(wt[i], om)
 					}
-					d[i] = median(ps)
+					d[i] = weightedMedian(items)
 				}
 			}
 			for i, z := range isotonic(d, wt) {
@@ -722,7 +809,7 @@ func (l *layered) constrain() {
 			} else {
 
 				limit := slices.IndexFunc(ly, func(v int) bool {
-					return l.group[v] >= 0 && slices.Contains(byRank[k+1:], l.group[v])
+					return l.group[v] >= 0 && l.groupOrder[l.group[v]] > k
 				})
 				if limit < 0 {
 					limit = len(ly)
@@ -733,14 +820,16 @@ func (l *layered) constrain() {
 				}
 				end = start
 			}
-			for _, v := range ly[:start] {
-				limits = append(limits, limit{v, top(g), 1})
+			// Intra-layer chain edges guarantee transitivity across ly[:start] and ly[end:],
+			// so only the two boundary edges adjacent to the group are needed.
+			if start > 0 {
+				limits = append(limits, limit{ly[start-1], top(g), 1})
 			}
 			for _, v := range ly[start:end] {
 				limits = append(limits, limit{top(g), v, 0}, limit{v, bottom(g), 0})
 			}
-			for _, v := range ly[end:] {
-				limits = append(limits, limit{bottom(g), v, 1})
+			if end < len(ly) {
+				limits = append(limits, limit{bottom(g), ly[end], 1})
 			}
 			floor = end
 		}
@@ -768,12 +857,11 @@ func (l *layered) constrain() {
 			queue = append(queue, v)
 		}
 	}
-	for done := 0; done < len(rows); done++ {
-		if len(queue) == 0 {
+	for head := 0; head < len(rows); head++ {
+		if head >= len(queue) {
 			panic("diagram: the group constraints of a flow form a cycle")
 		}
-		v := queue[0]
-		queue = queue[1:]
+		v := queue[head]
 		for _, c := range out[v] {
 			rows[c.to] = max(rows[c.to], rows[v]+c.gap)
 			if indeg[c.to]--; indeg[c.to] == 0 {

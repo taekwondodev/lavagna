@@ -484,11 +484,16 @@ func (d *Diagram) drawFlow(f *Font) string {
 		lo = point{min(lo.x, r.x0), min(lo.y, r.y0)}
 		hi = point{max(hi.x, r.x1), max(hi.y, r.y1)}
 	}
-	for _, r := range slices.Concat(geo.nodes, geo.groups, geo.labels) {
-		if r != (rect{}) {
-			grow(r)
+	growAll := func(rs []rect) {
+		for _, r := range rs {
+			if r != (rect{}) {
+				grow(r)
+			}
 		}
 	}
+	growAll(geo.nodes)
+	growAll(geo.groups)
+	growAll(geo.labels)
 	for _, p := range geo.paths {
 		for _, q := range p {
 			grow(rect{q.x, q.y, q.x, q.y})

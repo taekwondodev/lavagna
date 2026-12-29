@@ -74,6 +74,7 @@
     pick: "",
     findingDecisions: {}, // id -> {decision, note}
     acStatus: {}, // id -> pass|fail|na
+    diffFilesByPath: new Map(), // path -> DiffFile
     checklistFindings: [], // findings Changes cannot show inline
     composer: null, // {path, side, startLine, endLine, tag, text}
     docComposer: null, // {file, startLine, endLine, quote, tag, text}
@@ -199,6 +200,8 @@
       }
       // Statuses loaded with the review are not the reader's work yet.
       state.acInitial = { ...state.acStatus };
+      state.diffFilesByPath = new Map();
+      for (const f of state.payload.diff?.files || []) state.diffFilesByPath.set(f.path, f);
       state.checklistFindings = (state.payload.findings || []).filter((f) => !findingAnchored(f));
 
       const tabs = availableTabs();
@@ -292,7 +295,7 @@
 
   function diffFileByPath(path) {
     const clean = String(path || "").replace(/^\.\//, "");
-    return (state.payload.diff?.files || []).find((f) => f.path === clean) || null;
+    return state.diffFilesByPath.get(clean) || null;
   }
 
   // A finding is anchored when Changes shows it inline: its file renders hunks
@@ -301,7 +304,27 @@
     const file = f.path ? diffFileByPath(f.path) : null;
     if (!file || file.binary || file.truncated || !(file.hunks || []).length) return false;
     if (!f.line) return true;
-    return file.hunks.some((h) => (h.lines || []).some((l) => l.newLine === f.line));
+    const hunks = file.hunks;
+    let lo = 0;
+    let hi = hunks.length - 1;
+    let hit = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if ((hunks[mid].newStart || 0) <= f.line) {
+        hit = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (hit < 0) return false;
+    const lines = hunks[hit].lines || [];
+    for (let i = 0; i < lines.length; i++) {
+      const nl = lines[i].newLine;
+      if (nl === f.line) return true;
+      if (nl > f.line) return false;
+    }
+    return false;
   }
 
   function checklistHasContent() {
@@ -877,6 +900,7 @@
       cards: new Map(),
       cardList: [],
       sidebarItems: new Map(),
+      annotatedPaths: new Set(),
     };
     stage.addEventListener("scroll", () => {
       if (!visualsView) return;
@@ -1137,17 +1161,29 @@
     syncVisualSidebarList();
     renderVisualPinSidebar();
 
-    visualsView.cards.forEach((rec, path) => {
+    const pinsByTarget = new Map();
+    const dirty = new Set(visualsView.annotatedPaths);
+    for (let i = 0; i < state.visualPins.length; i++) {
+      const p = state.visualPins[i];
+      dirty.add(p.target);
+      let list = pinsByTarget.get(p.target);
+      if (!list) { list = []; pinsByTarget.set(p.target, list); }
+      list.push({ ...p, num: i + 1 });
+    }
+    if (state.pinComposer) dirty.add(state.pinComposer.target);
+
+    for (const path of dirty) {
+      const rec = visualsView.cards.get(path);
+      if (!rec) continue;
       const v = rec.visual;
-      const pinsForCard = state.visualPins
-        .map((p, globalIdx) => ({ ...p, num: globalIdx + 1 }))
-        .filter((p) => p.target === path);
+      const pinsForCard = pinsByTarget.get(path) || [];
+      const hasComp = Boolean(state.pinComposer && state.pinComposer.target === path);
 
       rec.pinHost.querySelectorAll(".pin-dot").forEach((d) => d.remove());
-      appendPinDots(rec.pinHost, pinsForCard, path);
+      if (pinsForCard.length || hasComp) appendPinDots(rec.pinHost, pinsForCard, path);
 
       rec.composerSlot.innerHTML = "";
-      if (state.pinComposer && state.pinComposer.target === path) {
+      if (hasComp) {
         const pc = state.pinComposer;
         rec.composerSlot.hidden = false;
         rec.composerSlot.appendChild(composerBox({
@@ -1175,7 +1211,10 @@
       } else {
         rec.composerSlot.hidden = true;
       }
-    });
+
+      if (pinsForCard.length || hasComp) visualsView.annotatedPaths.add(path);
+      else visualsView.annotatedPaths.delete(path);
+    }
   }
 
   function renderSliderCard(a, b) {
@@ -2116,7 +2155,9 @@
     diffView = {
       scroll,
       cards: new Map(),
+      visibleCards: [],
       sidebarItems: new Map(),
+      activeSidebarPath: "",
       annotatedPaths: new Set(),
       findingsByPath,
       sideToggleBtn,
@@ -2261,22 +2302,40 @@
   function mountQueuedNearViewport() {
     if (!diffView || !diffView.mountQueue.length) return;
     const sc = diffView.scroll;
-    const top = sc.scrollTop - 800;
-    const bottom = sc.scrollTop + (sc.clientHeight || 900) + 1200;
+    const scrollTop = sc.scrollTop;
+    const top = scrollTop - 800;
+    const bottom = scrollTop + (sc.clientHeight || 900) + 1200;
+    // Measure first (reads only) before mutating DOM to avoid layout thrashing.
+    const toMount = [];
     const remaining = [];
-    for (const rec of diffView.mountQueue) {
+    let hasAbove = false;
+    for (let i = 0; i < diffView.mountQueue.length; i++) {
+      const rec = diffView.mountQueue[i];
       if (rec.card.hidden || state.collapsedFiles.has(rec.file.path) || (rec.rendered && rec.renderedMode === state.diffMode)) {
         continue;
       }
       const cTop = rec.card.offsetTop;
-      const cBottom = cTop + rec.card.offsetHeight;
+      const cH = rec.card.offsetHeight;
+      const cBottom = cTop + cH;
       if (cBottom >= top && cTop <= bottom) {
-        mountCardPreservingScroll(rec);
+        const above = scrollTop > 0 && cBottom <= scrollTop;
+        if (above) hasAbove = true;
+        toMount.push({ rec, above, beforeH: cH });
       } else {
         remaining.push(rec);
       }
     }
     diffView.mountQueue = remaining;
+    for (let i = 0; i < toMount.length; i++) {
+      mountCardBody(toMount[i].rec);
+    }
+    if (hasAbove) {
+      let delta = 0;
+      for (let i = 0; i < toMount.length; i++) {
+        if (toMount[i].above) delta += toMount[i].rec.card.offsetHeight - toMount[i].beforeH;
+      }
+      if (delta) sc.scrollTop += delta;
+    }
     if (!remaining.length) cancelMountQueue();
   }
 
@@ -2302,7 +2361,7 @@
     }
     const t0 = performance.now();
     while (diffView.mountQueue.length) {
-      const rec = diffView.mountQueue.shift();
+      const rec = diffView.mountQueue.pop();
       if (rec.card.hidden || state.collapsedFiles.has(rec.file.path)) continue;
       if (rec.rendered && rec.renderedMode === state.diffMode) continue;
       mountCardPreservingScroll(rec);
@@ -2364,23 +2423,31 @@
 
     for (const rec of immediate) mountCardBody(rec);
     if (deferred.length) {
-      deferred.sort((a, b) => a.dist - b.dist);
+      // Sort descending by distance so pop() yields the nearest off-screen card in O(1).
+      deferred.sort((a, b) => b.dist - a.dist);
       diffView.mountQueue = deferred.map((d) => d.rec);
       kickMountQueue();
     }
   }
 
   function findViewportAnchorCard() {
-    if (!diffView) return null;
+    if (!diffView || !diffView.visibleCards.length) return null;
     const top = diffView.scroll.scrollTop;
-    let best = null;
-    diffView.cards.forEach((rec) => {
-      if (rec.card.hidden) return;
-      const cTop = rec.card.offsetTop;
-      if (cTop <= top + 24) best = rec;
-      else if (!best) best = rec;
-    });
-    return best ? { rec: best, offset: top - best.card.offsetTop } : null;
+    const vis = diffView.visibleCards;
+    let lo = 0;
+    let hi = vis.length - 1;
+    let hit = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (vis[mid].card.offsetTop <= top + 24) {
+        hit = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const best = vis[hit];
+    return { rec: best, offset: top - best.card.offsetTop };
   }
 
   function setDiffMode(mode) {
@@ -2570,11 +2637,11 @@
       let i = 0;
       while (i < lines.length) {
         const l = lines[i];
-        if (l.oldLine > maxLine) maxLine = l.oldLine;
-        if (l.newLine > maxLine) maxLine = l.newLine;
-        const cols = lineDisplayCols(l.html);
-        if (cols > maxCols) maxCols = cols;
         if (l.kind === "ctx") {
+          if (l.oldLine > maxLine) maxLine = l.oldLine;
+          if (l.newLine > maxLine) maxLine = l.newLine;
+          const cols = lineDisplayCols(l.html);
+          if (cols > maxCols) maxCols = cols;
           splitRows++;
           i++;
           continue;
@@ -2692,10 +2759,13 @@
       diffView.emptyNode = null;
     }
 
+    const visibleCards = [];
     diffView.cards.forEach((rec, path) => {
       const show = visible.has(path);
       rec.card.hidden = !show;
+      if (show) visibleCards.push(rec);
     });
+    diffView.visibleCards = visibleCards;
 
     if (files.length) {
       scheduleDiffMount(Boolean(initialLayout));
@@ -2732,7 +2802,10 @@
     const list = $("file-list");
     if (!list) return;
     list.innerHTML = "";
-    if (diffView) diffView.sidebarItems.clear();
+    if (diffView) {
+      diffView.sidebarItems.clear();
+      diffView.activeSidebarPath = "";
+    }
     const files = filesArg || filteredFiles();
     updateCriticalPos(files);
     if (!files.length) {
@@ -2775,7 +2848,10 @@
         ]),
         badges,
       ]);
-      if (diffView) diffView.sidebarItems.set(f.path, { btn, badges, cntTag });
+      if (diffView) {
+        diffView.sidebarItems.set(f.path, { btn, badges, cntTag });
+        if (idx === state.activeFileIdx) diffView.activeSidebarPath = f.path;
+      }
       frag.appendChild(btn);
     });
     list.appendChild(frag);
@@ -2808,9 +2884,13 @@
 
   function setActiveSidebarFile(path, filesArg) {
     if (!diffView) return;
-    diffView.sidebarItems.forEach((entry, p) => {
-      entry.btn.classList.toggle("active", p === path);
-    });
+    if (diffView.activeSidebarPath && diffView.activeSidebarPath !== path) {
+      const prev = diffView.sidebarItems.get(diffView.activeSidebarPath);
+      if (prev) prev.btn.classList.remove("active");
+    }
+    const next = diffView.sidebarItems.get(path);
+    if (next) next.btn.classList.add("active");
+    diffView.activeSidebarPath = path;
     updateCriticalPos(filesArg);
   }
 
@@ -2985,7 +3065,13 @@
   function syncDiffAnnotations() {
     if (!diffView) return;
     const dirty = new Set(diffView.annotatedPaths);
-    for (const c of state.diffComments) dirty.add(c.path);
+    const commentsByPath = new Map();
+    for (const c of state.diffComments) {
+      dirty.add(c.path);
+      let list = commentsByPath.get(c.path);
+      if (!list) { list = []; commentsByPath.set(c.path, list); }
+      list.push(c);
+    }
     if (state.composer) {
       dirty.add(state.composer.path);
       if (state.collapsedFiles.has(state.composer.path)) {
@@ -2994,7 +3080,7 @@
         ensureCardMounted(diffView.cards.get(state.composer.path));
       }
     }
-    for (const path of dirty) syncCardAnnotations(path);
+    for (const path of dirty) syncCardAnnotations(path, commentsByPath);
   }
 
   function ensureRowIndex(rec) {
@@ -3058,7 +3144,7 @@
     }
   }
 
-  function syncCardAnnotations(path) {
+  function syncCardAnnotations(path, commentsByPath) {
     if (!diffView) return;
     const rec = diffView.cards.get(path);
     if (!rec || !rec.rendered) return;
@@ -3067,7 +3153,9 @@
       ? (diffView.findingsByPath[path] || []).filter((f) => f.line > 0)
       : [];
     const commentsStale = rec.commentVersion !== state.diffCommentsVersion;
-    const fileComments = commentsStale ? state.diffComments.filter((c) => c.path === path) : null;
+    const fileComments = commentsStale
+      ? (commentsByPath ? (commentsByPath.get(path) || []) : state.diffComments.filter((c) => c.path === path))
+      : null;
     const comp = state.composer && state.composer.path === path ? state.composer : null;
 
     // Clear previous composer selection and box in O(1) without scanning the card.

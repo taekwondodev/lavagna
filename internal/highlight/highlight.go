@@ -20,6 +20,52 @@ type lexicon struct {
 	yamlQuotes     bool
 	caseFold       bool
 	rustChars      bool
+	special        [128]bool
+}
+
+var asciiWord [128]bool
+
+func init() {
+	for c := byte('a'); c <= 'z'; c++ {
+		asciiWord[c] = true
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		asciiWord[c] = true
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		asciiWord[c] = true
+	}
+	asciiWord['_'] = true
+	asciiWord['$'] = true
+
+	for _, lx := range lexicons {
+		for _, p := range lx.comments {
+			if len(p) > 0 && p[0] < utf8.RuneSelf {
+				lx.special[p[0]] = true
+			}
+		}
+		for _, d := range lx.blocks {
+			if len(d[0]) > 0 && d[0][0] < utf8.RuneSelf {
+				lx.special[d[0][0]] = true
+			}
+		}
+		for _, d := range lx.raw {
+			if len(d[0]) > 0 && d[0][0] < utf8.RuneSelf {
+				lx.special[d[0][0]] = true
+			}
+		}
+		for i := 0; i < len(lx.quotes); i++ {
+			if lx.quotes[i] < utf8.RuneSelf {
+				lx.special[lx.quotes[i]] = true
+			}
+		}
+		if lx.rustChars {
+			lx.special['\''] = true
+		}
+		for c := byte('0'); c <= '9'; c++ {
+			lx.special[c] = true
+		}
+	}
 }
 
 func words(s string) map[string]bool {
@@ -174,19 +220,36 @@ func Lines(file, text string) []string {
 		}
 	}
 	for i := 0; i < len(text); {
-		if class, end := lx.token(text, i); end > i {
-			flush(i)
-			emit(class, text[i:end])
-			i, plain = end, end
-			continue
+		b0 := text[i]
+		if b0 < utf8.RuneSelf && lx.special[b0] {
+			if class, end := lx.token(text, i); end > i {
+				flush(i)
+				emit(class, text[i:end])
+				i, plain = end, end
+				continue
+			}
 		}
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if !isWord(r) {
-			i += size
-			continue
+		if b0 < utf8.RuneSelf {
+			if !asciiWord[b0] {
+				i++
+				continue
+			}
+		} else {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			if !isWord(r) {
+				i += size
+				continue
+			}
 		}
 		end := i
 		for end < len(text) {
+			if c := text[end]; c < utf8.RuneSelf {
+				if !asciiWord[c] {
+					break
+				}
+				end++
+				continue
+			}
 			r, size := utf8.DecodeRuneInString(text[end:])
 			if !isWord(r) {
 				break
@@ -262,7 +325,15 @@ func (lx *lexicon) token(text string, i int) (string, int) {
 	if rest[0] >= '0' && rest[0] <= '9' {
 		end := 1
 		for end < len(rest) {
-			if rest[end] == '.' && end+1 < len(rest) && rest[end+1] >= '0' && rest[end+1] <= '9' {
+			c := rest[end]
+			if c == '.' && end+1 < len(rest) && rest[end+1] >= '0' && rest[end+1] <= '9' {
+				end++
+				continue
+			}
+			if c < utf8.RuneSelf {
+				if !asciiWord[c] {
+					break
+				}
 				end++
 				continue
 			}
@@ -289,8 +360,14 @@ func lineEnd(s string) int {
 }
 
 func closing(s string, d [2]string, escape bool) int {
+	if !escape {
+		if idx := strings.Index(s[len(d[0]):], d[1]); idx >= 0 {
+			return len(d[0]) + idx + len(d[1])
+		}
+		return len(s)
+	}
 	for i := len(d[0]); i < len(s); i++ {
-		if escape && s[i] == '\\' && i+1 < len(s) {
+		if s[i] == '\\' && i+1 < len(s) {
 			i++
 			continue
 		}

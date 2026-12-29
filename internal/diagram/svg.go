@@ -29,42 +29,53 @@ func num(v float64) string {
 	return strconv.FormatFloat(math.Round(v*100)/100, 'f', -1, 64)
 }
 
-func (f *Font) wrap(label string, width float64, s style) []string {
-	var lines []string
-	line := ""
-	for _, word := range strings.Fields(label) {
-		if line != "" && f.Width(line+" "+word, s.size, s.weight) <= width {
-			line += " " + word
-			continue
-		}
-		if line != "" {
-			lines = append(lines, line)
-		}
-		if f.Width(word, s.size, s.weight) <= width {
-			line = word
-			continue
-		}
-		line = ""
-		for _, r := range word {
-			if line != "" && f.Width(line+string(r), s.size, s.weight) > width {
-				lines = append(lines, line)
-				line = ""
-			}
-			line += string(r)
-		}
-	}
-	if line != "" || len(lines) == 0 {
-		lines = append(lines, line)
-	}
-	return lines
-}
+func (f *Font) wrapMeasured(label string, width float64, s style) (lines []string, maxW, lastW float64) {
+	norm := f.normalize(s.weight)
+	scale := s.size / f.unitsPerEm
+	var line strings.Builder
+	units, prev, kerned := 0.0, uint16(0), false
 
-func (f *Font) widest(lines []string, s style) float64 {
-	w := 0.0
-	for _, l := range lines {
-		w = max(w, f.Width(l, s.size, s.weight))
+	flushLine := func() {
+		lines = append(lines, line.String())
+		w := units * scale
+		maxW = max(maxW, w)
+		lastW = w
+		line.Reset()
+		units, prev, kerned = 0, 0, false
 	}
-	return w
+
+	for _, word := range strings.Fields(label) {
+		if line.Len() > 0 {
+			u, p, k := f.measureRune(' ', norm, units, prev, kerned)
+			u, p, k = f.measureRun(word, norm, u, p, k)
+			if u*scale <= width {
+				line.WriteByte(' ')
+				line.WriteString(word)
+				units, prev, kerned = u, p, k
+				continue
+			}
+			flushLine()
+		}
+		wu, wp, wk := f.measureRun(word, norm, 0, 0, false)
+		if wu*scale <= width {
+			line.WriteString(word)
+			units, prev, kerned = wu, wp, wk
+			continue
+		}
+		for _, r := range word {
+			nu, np, nk := f.measureRune(r, norm, units, prev, kerned)
+			if line.Len() > 0 && nu*scale > width {
+				flushLine()
+				nu, np, nk = f.measureRune(r, norm, 0, 0, false)
+			}
+			line.WriteRune(r)
+			units, prev, kerned = nu, np, nk
+		}
+	}
+	if line.Len() > 0 || len(lines) == 0 {
+		flushLine()
+	}
+	return lines, maxW, lastW
 }
 
 type canvas struct {

@@ -17,6 +17,7 @@ var be = binary.BigEndian
 // cmap, hmtx advances, fvar/avar weight normalization, HVAR/GDEF deltas, and GPOS PairPos kerning.
 type Font struct {
 	unitsPerEm float64
+	ascii      [128]int32
 	cmap       map[rune]uint16
 	advances   []uint16
 	axis       [3]float64
@@ -98,22 +99,47 @@ func ParseFont(b []byte) (*Font, error) {
 	return f, nil
 }
 
-func (f *Font) Width(label string, size, weight float64) float64 {
-	n := f.normalize(weight)
-	units, prev, kerned := 0.0, uint16(0), false
-	for _, r := range label {
-		g, ok := f.cmap[r]
+func (f *Font) glyph(r rune) (uint16, bool) {
+	if uint32(r) < 128 {
+		g := f.ascii[r]
+		return uint16(g), g >= 0
+	}
+	g, ok := f.cmap[r]
+	return g, ok
+}
+
+func (f *Font) measureRun(s string, norm float64, units float64, prev uint16, kerned bool) (float64, uint16, bool) {
+	for _, r := range s {
+		g, ok := f.glyph(r)
 		if !ok {
 			units += missingEm * f.unitsPerEm
 			kerned = false
 			continue
 		}
-		units += f.advance(g, n)
+		units += f.advance(g, norm)
 		if kerned {
-			units += f.kerning(prev, g, n)
+			units += f.kerning(prev, g, norm)
 		}
 		prev, kerned = g, true
 	}
+	return units, prev, kerned
+}
+
+func (f *Font) measureRune(r rune, norm float64, units float64, prev uint16, kerned bool) (float64, uint16, bool) {
+	g, ok := f.glyph(r)
+	if !ok {
+		return units + missingEm*f.unitsPerEm, prev, false
+	}
+	units += f.advance(g, norm)
+	if kerned {
+		units += f.kerning(prev, g, norm)
+	}
+	return units, g, true
+}
+
+func (f *Font) Width(label string, size, weight float64) float64 {
+	n := f.normalize(weight)
+	units, _, _ := f.measureRun(label, n, 0, 0, false)
 	return units * size / f.unitsPerEm
 }
 
@@ -154,14 +180,24 @@ func (f *Font) parseCmap(c []byte) error {
 			best, format = st, v
 		}
 	}
+	for i := range f.ascii {
+		f.ascii[i] = -1
+	}
 	f.cmap = map[rune]uint16{}
+	setGlyph := func(cp rune, gid uint16) {
+		if uint32(cp) < 128 {
+			f.ascii[cp] = int32(gid)
+		} else {
+			f.cmap[cp] = gid
+		}
+	}
 	switch format {
 	case 12:
 		for i := range int(be.Uint32(best[12:])) {
 			g := best[16+12*i:]
 			start, end, gid := be.Uint32(g), be.Uint32(g[4:]), be.Uint32(g[8:])
 			for cp := start; cp <= end; cp++ {
-				f.cmap[rune(cp)] = uint16(gid + cp - start)
+				setGlyph(rune(cp), uint16(gid+cp-start))
 			}
 		}
 	case 4:
@@ -178,7 +214,7 @@ func (f *Font) parseCmap(c []byte) error {
 					}
 				}
 				if gid != 0 {
-					f.cmap[rune(cp)] = gid
+					setGlyph(rune(cp), gid)
 				}
 			}
 		}
@@ -347,7 +383,7 @@ type pairSubtable struct {
 	format   int
 	vf1, vf2 uint16
 	s1, s2   int
-	cov      map[uint16]int
+	cov      []byte
 }
 
 // parseKern extracts GPOS PairPos (type 2) and Extension (type 9 wrapping type 2)
@@ -388,7 +424,7 @@ func parseKern(gp []byte) [][]pairSubtable {
 			subs = append(subs, pairSubtable{
 				t: st, format: int(be.Uint16(st)),
 				vf1: vf1, vf2: vf2, s1: valueSize(vf1), s2: valueSize(vf2),
-				cov: coverage(st[be.Uint16(st[2:]):]),
+				cov: st[be.Uint16(st[2:]):],
 			})
 		}
 		out = append(out, subs)
@@ -396,23 +432,41 @@ func parseKern(gp []byte) [][]pairSubtable {
 	return out
 }
 
-func coverage(c []byte) map[uint16]int {
-	m := map[uint16]int{}
+// coverageIndex looks up glyph g in a sorted OpenType Coverage table (Format 1 or 2)
+// via binary search directly on the raw bytes without allocating a map.
+func coverageIndex(c []byte, g uint16) (int, bool) {
 	n := int(be.Uint16(c[2:]))
 	if be.Uint16(c) == 1 {
-		for i := range n {
-			m[be.Uint16(c[4+2*i:])] = i
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			v := be.Uint16(c[4+2*mid:])
+			switch {
+			case g < v:
+				hi = mid
+			case g > v:
+				lo = mid + 1
+			default:
+				return mid, true
+			}
 		}
-		return m
+		return 0, false
 	}
-	for i := range n {
-		r := c[4+6*i:]
-		start, end, idx := int(be.Uint16(r)), int(be.Uint16(r[2:])), int(be.Uint16(r[4:]))
-		for g := start; g <= end; g++ {
-			m[uint16(g)] = idx + g - start
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		r := c[4+6*mid:]
+		start, end := be.Uint16(r), be.Uint16(r[2:])
+		switch {
+		case g < start:
+			hi = mid
+		case g > end:
+			lo = mid + 1
+		default:
+			return int(be.Uint16(r[4:])) + int(g-start), true
 		}
 	}
-	return m
+	return 0, false
 }
 
 func classOf(c []byte, g uint16) int {
@@ -469,7 +523,7 @@ func xAdvance(base, v []byte, vf uint16, store *varStore, n float64) float64 {
 }
 
 func (ps pairSubtable) lookup(l, r uint16, store *varStore, n float64) (float64, bool) {
-	ci, ok := ps.cov[l]
+	ci, ok := coverageIndex(ps.cov, l)
 	if !ok {
 		return 0, false
 	}
