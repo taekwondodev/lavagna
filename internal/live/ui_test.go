@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,6 +138,7 @@ type uiOptions struct {
 	width, height int
 	theme         string // light | dark
 	reducedMotion bool
+	onResponse    func(*http.Request)
 }
 
 func openUI(t *testing.T, bundle *review.Bundle, o uiOptions) *uiRun {
@@ -143,6 +146,9 @@ func openUI(t *testing.T, bundle *review.Bundle, o uiOptions) *uiRun {
 	var srv *reviewServer
 	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		srv.handler().ServeHTTP(w, r)
+		if o.onResponse != nil {
+			o.onResponse(r)
+		}
 	}))
 	t.Cleanup(httpSrv.Close)
 	srv = newReviewServer(strings.TrimPrefix(httpSrv.URL, "http://"), bundle)
@@ -1397,4 +1403,318 @@ func TestSurgicalUpdatesAcrossVisualsDocumentDrawerAndTabs(t *testing.T) {
 	if r.ACs["AC-1"] != "pass" || len(r.Doc) != 1 || r.Doc[0].Tag != "drift" || r.Pick != "proto.html" || len(r.Visual) != 1 || r.Visual[0].Tag != "question" {
 		t.Fatalf("unexpected combined result: %+v", r)
 	}
+}
+
+func TestVisualFlipAndScrollOptimization(t *testing.T) {
+	t.Run("HTML flip preserves iframes and scroll without refetch or white flash", func(t *testing.T) {
+		dir := t.TempDir()
+		mkHTML := func(name, bg string) string {
+			p := filepath.Join(dir, name)
+			html := fmt.Sprintf(`<!doctype html><html><body style="margin:0;background:%s;color:#fff;min-height:1200px"><h1 style="margin:0;padding:12px">%s</h1><script>
+			requestAnimationFrame(() => requestAnimationFrame(() => parent.postMessage({ready: %q}, '*')));
+			</script></body></html>`, bg, name, name)
+			if err := os.WriteFile(p, []byte(html), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		h1 := mkHTML("v1.html", "#142038")
+		h2 := mkHTML("v2.html", "#143824")
+		bundle, err := review.Load(review.Request{Mode: review.ModeView, Targets: []string{h1, h2}, Cwd: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var frameReqs atomic.Int64
+		// 640px height gives #vis-stage vertical scroll room over the 540px iframe so scrollTop preservation is exercised.
+		u := openUI(t, bundle, uiOptions{
+			width:  1280,
+			height: 640,
+			theme:  "dark",
+			onResponse: func(r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/f/") {
+					frameReqs.Add(1)
+				}
+			},
+		})
+		p := u.p
+		p.WaitFor(`document.querySelectorAll('iframe.vis-frame').length === 2`)
+		// Wait until both iframes have completed initial load and paint (via reload if ready message fired before listener).
+		p.MustEval(`(() => {
+			window.__readyFrames = new Set();
+			window.addEventListener('message', (ev) => {
+				if (ev.data && ev.data.ready) window.__readyFrames.add(ev.data.ready);
+			});
+			for (const f of document.querySelectorAll('iframe.vis-frame')) f.src = f.src;
+		})()`, nil)
+		p.WaitFor(`window.__readyFrames.has('v1.html') && window.__readyFrames.has('v2.html')`)
+		baseFrameReqs := frameReqs.Load()
+
+		p.MustEval(`(() => {
+			window.__frames = [...document.querySelectorAll('iframe.vis-frame')];
+			window.__sideItems = [...document.querySelectorAll('#vis-sidebar .file-item')];
+		})()`, nil)
+
+		// Switch side-by-side -> Flip -> Single -> Flip: zero reloads, zero DOM teardown.
+		u.click(`.vis-modes button[data-value="toggle"]`)
+		u.click(`.vis-modes button[data-value="single"]`)
+		u.click(`.vis-modes button[data-value="toggle"]`)
+
+		// Scroll #vis-stage down before flipping equal-height HTML variants; scrollTop must stay preserved.
+		var scrollBefore int
+		p.MustEval(`(() => {
+			const s = document.getElementById('vis-stage');
+			s.scrollTop = 120;
+			return Math.round(s.scrollTop);
+		})()`, &scrollBefore)
+		if scrollBefore < 40 {
+			t.Fatalf("expected scrollable stage for HTML flip, got scrollTop=%d", scrollBefore)
+		}
+
+		// Press Space twice and verify active variant cycles, scrollTop is preserved, zero refetches,
+		// and the center pixel matches the active dark variant (no white flash, no missing iframe).
+		shotDir := t.TempDir()
+		wantSteps := []struct {
+			name    string
+			r, g, b int
+		}{
+			{"v2.html", 0x14, 0x38, 0x24},
+			{"v1.html", 0x14, 0x20, 0x38},
+		}
+		absDiff := func(a, b int) int {
+			if a < b {
+				return b - a
+			}
+			return a - b
+		}
+		for step, want := range wantSteps {
+			p.Press(" ", 0)
+			p.WaitFor(fmt.Sprintf(`document.querySelector('.vis-card:not(.vis-inactive) .vis-card-name')?.textContent === %q`, want.name))
+
+			var snap struct {
+				X, Y      int
+				ScrollTop int
+			}
+			p.MustEval(`(() => {
+				const r = document.querySelector('.vis-card:not(.vis-inactive) iframe.vis-frame').getBoundingClientRect();
+				const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, innerHeight);
+				return {
+					X: Math.round(r.left + r.width / 2),
+					Y: Math.round((top + bottom) / 2),
+					ScrollTop: Math.round(document.getElementById('vis-stage').scrollTop),
+				};
+			})()`, &snap)
+			if snap.ScrollTop != scrollBefore {
+				t.Fatalf("step %d (%s): scrollTop changed from %d to %d on equal-height flip", step, want.name, scrollBefore, snap.ScrollTop)
+			}
+			shotPath := filepath.Join(shotDir, fmt.Sprintf("flip-%d.png", step))
+			p.Screenshot(shotPath)
+			f, err := os.Open(shotPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := png.Decode(f)
+			f.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r16, g16, b16, _ := img.At(snap.X, snap.Y).RGBA()
+			gr, gg, gb := int(r16>>8), int(g16>>8), int(b16>>8)
+			if absDiff(gr, want.r) > 6 || absDiff(gg, want.g) > 6 || absDiff(gb, want.b) > 6 {
+				t.Fatalf("step %d (%s): sampled iframe pixel rgb(%d,%d,%d), want ~rgb(%d,%d,%d)", step, want.name, gr, gg, gb, want.r, want.g, want.b)
+			}
+		}
+
+		// Click the visible Next variant button too.
+		u.click(`.vis-card:not(.vis-inactive) .vis-next-btn`)
+		p.WaitFor(`document.querySelector('.vis-card:not(.vis-inactive) .vis-card-name')?.textContent === 'v2.html'`)
+
+		if got := frameReqs.Load(); got != baseFrameReqs {
+			t.Fatalf("frame HTTP fetches after mode switches and flips = %d, want %d (no reloads)", got, baseFrameReqs)
+		}
+
+		var stateCheck struct {
+			FramesPreserved  bool
+			SidebarPreserved bool
+			InactiveHidden   bool
+			InactiveInert    bool
+			InactiveAria     string
+		}
+		p.MustEval(`(() => {
+			const frames = [...document.querySelectorAll('iframe.vis-frame')];
+			const items = [...document.querySelectorAll('#vis-sidebar .file-item')];
+			const inactive = document.querySelector('.vis-card.vis-inactive');
+			return {
+				FramesPreserved: frames.length === 2 && frames.every((f, i) => f === window.__frames[i] && f.isConnected),
+				SidebarPreserved: items.length === 2 && items.every((b, i) => b === window.__sideItems[i] && b.isConnected),
+				InactiveHidden: Boolean(inactive) && getComputedStyle(inactive).visibility === 'hidden',
+				InactiveInert: Boolean(inactive) && inactive.inert === true,
+				InactiveAria: inactive ? (inactive.getAttribute('aria-hidden') || '') : '',
+			};
+		})()`, &stateCheck)
+		if !stateCheck.FramesPreserved || !stateCheck.SidebarPreserved || !stateCheck.InactiveHidden || !stateCheck.InactiveInert || stateCheck.InactiveAria != "true" {
+			t.Fatalf("unexpected flip DOM state: %+v", stateCheck)
+		}
+		u.assertLayout("html flip mode")
+	})
+
+	t.Run("images scroll styles, scroll-gated pinHints, scrollHeight isolation, and pin preservation", func(t *testing.T) {
+		dir := t.TempDir()
+		tallPath := filepath.Join(dir, "tall.png")
+		shortPath := filepath.Join(dir, "short.png")
+		_ = os.WriteFile(tallPath, makeTestPNG(t, 900, 2400, color.RGBA{20, 40, 80, 255}), 0o644)
+		_ = os.WriteFile(shortPath, makeTestPNG(t, 900, 400, color.RGBA{20, 90, 60, 255}), 0o644)
+		bundle, err := review.Load(review.Request{Mode: review.ModeView, Targets: []string{tallPath, shortPath}, Cwd: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var visualReqs atomic.Int64
+		u := openUI(t, bundle, uiOptions{
+			width:  1280,
+			height: 820,
+			onResponse: func(r *http.Request) {
+				if strings.Contains(r.URL.Path, "/visual/") {
+					visualReqs.Add(1)
+				}
+			},
+		})
+		p := u.p
+		p.WaitFor(`[...document.querySelectorAll('.vis-card img')].length === 2 && [...document.querySelectorAll('.vis-card img')].every((i) => i.complete && i.naturalWidth === 900)`)
+		initialReqs := visualReqs.Load()
+		p.MustEval(`window.__imgs = [...document.querySelectorAll('.vis-card img')]`, nil)
+
+		// Verify composited scroll/backdrop/card/hint styles across checkerboard backdrop.
+		var cssCheck struct {
+			WrapHasConic    bool
+			StageBgImg      string
+			StageWillChange string
+			CardOverflow    string
+			CardShadow      string
+			SurfaceOverflow string
+			HintWillChange  string
+		}
+		p.MustEval(`(() => {
+			const wrap = document.querySelector('.vis-stage-wrap');
+			const stage = document.getElementById('vis-stage');
+			const card = document.querySelector('.vis-card');
+			const surf = document.querySelector('.vis-surface');
+			const hint = document.querySelector('.pin-hint:not(.static)');
+			return {
+				WrapHasConic: Boolean(wrap) && getComputedStyle(wrap).backgroundImage.includes('conic-gradient'),
+				StageBgImg: getComputedStyle(stage).backgroundImage,
+				StageWillChange: getComputedStyle(stage).willChange,
+				CardOverflow: getComputedStyle(card).overflow,
+				CardShadow: getComputedStyle(card).boxShadow,
+				SurfaceOverflow: getComputedStyle(surf).overflow,
+				HintWillChange: getComputedStyle(hint).willChange,
+			};
+		})()`, &cssCheck)
+		if !cssCheck.WrapHasConic || cssCheck.StageBgImg != "none" || !strings.Contains(cssCheck.StageWillChange, "scroll-position") ||
+			cssCheck.CardOverflow != "clip" || cssCheck.CardShadow != "none" || cssCheck.SurfaceOverflow != "visible" || !strings.Contains(cssCheck.HintWillChange, "transform") {
+			t.Fatalf("unexpected visuals scroll CSS: %+v", cssCheck)
+		}
+
+		// Verify pinHints skips transform updates during active scroll (both pointermove and queued rAF / pointerenter)
+		// and resumes updating once scrolling settles.
+		var hintGate struct {
+			DuringScroll string
+			AfterSettle  string
+		}
+		p.MustEval(`(async () => {
+			const stage = document.getElementById('vis-stage');
+			const host = document.querySelector('.vis-card[data-visual="tall.png"] .vis-pin-host');
+			const hint = host.querySelector('.pin-hint:not(.static)');
+			const r = host.getBoundingClientRect();
+			hint.style.transform = '';
+			stage.scrollTop = 40;
+			stage.dispatchEvent(new Event('scroll'));
+			host.dispatchEvent(new PointerEvent('pointerenter', {clientX: r.left + 30, clientY: r.top + 30}));
+			host.dispatchEvent(new PointerEvent('pointermove', {clientX: r.left + 60, clientY: r.top + 60}));
+			await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+			const during = hint.style.transform;
+			await new Promise((res) => setTimeout(res, 150));
+			host.dispatchEvent(new PointerEvent('pointermove', {clientX: r.left + 80, clientY: r.top + 80}));
+			await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+			return {DuringScroll: during, AfterSettle: hint.style.transform};
+		})()`, &hintGate)
+		if hintGate.DuringScroll != "" {
+			t.Fatalf("pinHints mutated transform during active scroll: %q", hintGate.DuringScroll)
+		}
+		if !strings.HasPrefix(hintGate.AfterSettle, "translate3d(") {
+			t.Fatalf("pinHints did not resume after scroll settled: %q", hintGate.AfterSettle)
+		}
+
+		// Save a real pin on tall.png and verify it survives side-by-side -> Flip -> Single -> sidebar switches.
+		u.click(`.vis-card[data-visual="tall.png"] img`)
+		p.WaitFor(`document.querySelector('.vis-card[data-visual="tall.png"] .composer-box textarea') === document.activeElement`)
+		p.Type("Saved pin survives flips")
+		u.click(`.vis-card[data-visual="tall.png"] .add-note-btn`)
+		p.WaitFor(`document.querySelector('.vis-card[data-visual="tall.png"] .pin-dot:not(.draft)') !== null`)
+
+		// Switch to Flip on tall.png, scroll down, flip to short.png, and verify inactive tall card does not inflate scrollHeight.
+		u.click(`.vis-modes button[data-value="toggle"]`)
+		p.WaitFor(`document.querySelector('.vis-card:not(.vis-inactive) .vis-card-name')?.textContent === 'tall.png'`)
+		var tallScrollH int
+		p.MustEval(`(() => {
+			const s = document.getElementById('vis-stage');
+			s.scrollTop = 300;
+			return Math.round(s.scrollHeight);
+		})()`, &tallScrollH)
+
+		p.Press(" ", 0)
+		p.WaitFor(`document.querySelector('.vis-card:not(.vis-inactive) .vis-card-name')?.textContent === 'short.png'`)
+		var shortScrollH int
+		p.MustEval(`Math.round(document.getElementById('vis-stage').scrollHeight)`, &shortScrollH)
+		if shortScrollH >= tallScrollH-500 {
+			t.Fatalf("inactive tall variant inflated scrollHeight: tall=%d short=%d", tallScrollH, shortScrollH)
+		}
+
+		// Flip back to tall.png, open a pin draft, click Next variant while draft is open, verify layout stays clean, then Esc + Undo returns to tall.png.
+		p.Press(" ", 0)
+		p.WaitFor(`document.querySelector('.vis-card:not(.vis-inactive) .vis-card-name')?.textContent === 'tall.png'`)
+		u.click(`.vis-card:not(.vis-inactive) img`)
+		p.WaitFor(`document.querySelector('.vis-card:not(.vis-inactive) .composer-box textarea') === document.activeElement`)
+		p.Type("Keep draft across flip")
+		u.click(`.vis-card:not(.vis-inactive) .vis-next-btn`)
+		p.WaitFor(`document.querySelector('.vis-card:not(.vis-inactive) .vis-card-name')?.textContent === 'short.png'`)
+		u.assertLayout("image flip with draft on inactive variant")
+		p.Press("Escape", 0)
+		p.WaitFor(`document.querySelector('.composer-box') === null && !document.querySelector('#toast').hidden`)
+		u.click("#toast-action")
+		p.WaitFor(`document.querySelector('.vis-card:not(.vis-inactive) .vis-card-name')?.textContent === 'tall.png' && document.querySelector('.vis-card:not(.vis-inactive) .composer-box textarea')?.value === 'Keep draft across flip'`)
+		p.Press("Escape", 0)
+		p.WaitFor(`document.querySelector('.composer-box') === null`)
+
+		// Sidebar click and mode switch back to side-by-side preserve <img> nodes, saved pin dot, and zero extra fetches.
+		u.click(`#vis-sidebar .file-item:nth-child(2)`)
+		p.WaitFor(`document.querySelector('.vis-card:not(.vis-inactive) .vis-card-name')?.textContent === 'short.png'`)
+		u.click(`.vis-modes button[data-value="side-by-side"]`)
+		p.WaitFor(`document.querySelectorAll('.vis-card:not(.vis-inactive)').length === 2`)
+
+		var preserved struct {
+			Imgs   bool
+			PinDot bool
+		}
+		p.MustEval(`({
+			Imgs: [...document.querySelectorAll('.vis-card img')].every((img, i) => img === window.__imgs[i] && img.isConnected),
+			PinDot: document.querySelector('.vis-card[data-visual="tall.png"] .pin-dot:not(.draft)') !== null,
+		})`, &preserved)
+		if !preserved.Imgs || !preserved.PinDot {
+			t.Fatalf("preservation failed across flip/sidebar/mode switches: %+v", preserved)
+		}
+		if got := visualReqs.Load(); got != initialReqs {
+			t.Fatalf("visual HTTP fetches changed from %d to %d after flips", initialReqs, got)
+		}
+		u.assertLayout("image side-by-side after flips")
+
+		u.click("#send-btn")
+		r := u.result().result
+		if len(r.Visual) != 1 || r.Visual[0].Target != "tall.png" || r.Visual[0].Comment != "Saved pin survives flips" {
+			t.Fatalf("unexpected submitted visual pins: %+v", r.Visual)
+		}
+		if r.Visual[0].Crop != "" {
+			defer os.RemoveAll(filepath.Dir(r.Visual[0].Crop))
+		}
+	})
 }

@@ -539,7 +539,7 @@
         syncSidebarDOM(visualsView.sidebar, visualsView.sideToggleBtn, "list");
         syncVisualsStageIfNeeded();
         syncVisualsAnnotations();
-        if (state.pinComposer) focusComposer(visualsView.stage);
+        focusVisualComposer();
       }
     }
     // Any view change (mode, document, sidebar) can change the next step.
@@ -589,7 +589,7 @@
     } else if (state.activeTab === "visuals" && visualsView) {
       syncVisualsStageIfNeeded();
       syncVisualsAnnotations();
-      if (state.pinComposer) focusComposer(visualsView.stage);
+      focusVisualComposer();
     } else {
       renderWorkspace();
     }
@@ -755,6 +755,9 @@
       if (kind === "docComposer") {
         const idx = (state.payload.docs || []).findIndex((d) => d.path === draft.file);
         if (idx >= 0) state.activeDocIdx = idx;
+      } else if (kind === "pinComposer") {
+        const idx = (state.payload.visuals || []).findIndex((v) => v.path === draft.target);
+        if (idx >= 0) state.activeVisualIdx = idx;
       }
       openComposer(kind, draft);
       const tab = COMPOSER_TAB[kind];
@@ -843,8 +846,12 @@
     ]);
     main.appendChild(toolbar);
 
+    const stageWrap = el("div", { class: "vis-stage-wrap bg-" + state.visualBg });
     const stage = el("div", { class: "vis-stage-scroll bg-" + state.visualBg, id: "vis-stage" });
-    main.appendChild(stage);
+    const grid = el("div", { class: "vis-grid" });
+    stage.appendChild(grid);
+    stageWrap.appendChild(stage);
+    main.appendChild(stageWrap);
     layout.appendChild(main);
     pane.appendChild(layout);
 
@@ -858,19 +865,46 @@
       viewportSeg,
       pinModeBtn,
       bgSeg,
+      stageWrap,
       stage,
+      grid,
+      sliderCard: null,
       hasImagesForSlider,
       stageMode: "",
       stageIdx: -1,
       hintGen: 0,
+      lastScrollAt: 0,
       cards: new Map(),
+      cardList: [],
+      sidebarItems: new Map(),
     };
-    stage.addEventListener("scroll", () => { if (visualsView) visualsView.hintGen++; }, { passive: true });
+    stage.addEventListener("scroll", () => {
+      if (!visualsView) return;
+      visualsView.hintGen++;
+      visualsView.lastScrollAt = performance.now();
+    }, { passive: true });
 
-    renderVisualSidebarList();
-    renderVisualPinSidebar();
-    mountVisualsStage();
-    if (state.pinComposer) focusComposer(stage);
+    const gridFrag = document.createDocumentFragment();
+    visuals.forEach((v) => {
+      const rec = renderVisualCard(v);
+      visualsView.cards.set(v.path, rec);
+      visualsView.cardList.push(rec);
+      gridFrag.appendChild(rec.card);
+    });
+    grid.appendChild(gridFrag);
+
+    buildVisualSidebarList();
+    syncVisualsStage();
+    syncVisualsAnnotations();
+    focusVisualComposer();
+  }
+
+  function focusVisualComposer() {
+    if (!visualsView || !state.pinComposer || visualsView.grid.hidden) return;
+    const rec = visualsView.cards.get(state.pinComposer.target);
+    if (rec && !rec.card.classList.contains("vis-inactive")) {
+      focusComposer(rec.composerSlot);
+    }
   }
 
   function updateSegActive(seg, activeVal) {
@@ -887,8 +921,19 @@
     state.visualMode = mode;
     if (!visualsView) { renderWorkspace(); return; }
     updateSegActive(visualsView.modeSeg, mode);
-    mountVisualsStage();
+    syncVisualsStage();
     updateHint();
+  }
+
+  function flipVisual() {
+    const n = (state.payload?.visuals || []).length;
+    if (n < 2) return;
+    state.activeVisualIdx = (state.activeVisualIdx + 1) % n;
+    if (visualsView) {
+      syncVisualsStage();
+    } else {
+      renderWorkspace();
+    }
   }
 
   function setVisualViewport(vp) {
@@ -907,8 +952,10 @@
     state.visualBg = bg;
     if (!visualsView) { renderWorkspace(); return; }
     updateSegActive(visualsView.bgSeg, bg);
-    visualsView.stage.classList.remove("bg-checker", "bg-light", "bg-dark");
-    visualsView.stage.classList.add("bg-" + bg);
+    for (const node of [visualsView.stageWrap, visualsView.stage]) {
+      node.classList.remove("bg-checker", "bg-light", "bg-dark");
+      node.classList.add("bg-" + bg);
+    }
   }
 
   function setHtmlPinMode(on) {
@@ -951,7 +998,7 @@
           rec.pickBtn.textContent = picked ? "★ Chosen" : "Choose this";
         }
       });
-      renderVisualSidebarList();
+      syncVisualSidebarList();
     }
     updateFooter();
   }
@@ -961,64 +1008,105 @@
     const needIdx = state.visualMode === "single" || state.visualMode === "toggle";
     if (visualsView.stageMode !== state.visualMode || (needIdx && visualsView.stageIdx !== state.activeVisualIdx)) {
       updateSegActive(visualsView.modeSeg, state.visualMode);
-      renderVisualSidebarList();
-      mountVisualsStage();
+      syncVisualsStage();
     }
   }
 
-  function mountVisualsStage() {
+  function syncVisualsStage() {
     if (!visualsView) return;
     const visuals = state.payload.visuals || [];
     const stage = visualsView.stage;
-    stage.innerHTML = "";
-    visualsView.cards.clear();
     visualsView.stageMode = state.visualMode;
     visualsView.stageIdx = state.activeVisualIdx;
 
     if (state.visualMode === "slider" && visualsView.hasImagesForSlider) {
-      stage.appendChild(renderSliderCard(visuals[0], visuals[1]));
-    } else if (state.visualMode === "toggle" && visuals.length >= 2) {
-      const cur = visuals[state.activeVisualIdx % visuals.length];
-      stage.appendChild(el("div", { class: "vis-grid single" }, [renderVisualCard(cur, true)]));
-    } else if (state.visualMode === "side-by-side" && visuals.length >= 2) {
-      stage.appendChild(el("div", { class: "vis-grid" }, visuals.map((v) => renderVisualCard(v, false))));
-    } else if (visuals.length) {
-      stage.appendChild(el("div", { class: "vis-grid single" }, [renderVisualCard(visuals[state.activeVisualIdx] || visuals[0], false)]));
+      visualsView.grid.hidden = true;
+      if (!visualsView.sliderCard) {
+        visualsView.sliderCard = renderSliderCard(visuals[0], visuals[1]);
+      }
+      if (!visualsView.sliderCard.isConnected) {
+        stage.appendChild(visualsView.sliderCard);
+      }
+    } else {
+      if (visualsView.sliderCard && visualsView.sliderCard.isConnected) {
+        visualsView.sliderCard.remove();
+      }
+      visualsView.grid.hidden = false;
+      const isSingle = state.visualMode !== "side-by-side" || visuals.length < 2;
+      const showNext = state.visualMode === "toggle" && visuals.length >= 2;
+      const activeIdx = visuals.length ? ((state.activeVisualIdx % visuals.length) + visuals.length) % visuals.length : 0;
+      visualsView.grid.classList.toggle("single", isSingle);
+      visualsView.cardList.forEach((rec, idx) => {
+        const active = !isSingle || idx === activeIdx;
+        rec.card.classList.toggle("vis-inactive", !active);
+        rec.card.inert = !active;
+        if (active) rec.card.removeAttribute("aria-hidden");
+        else rec.card.setAttribute("aria-hidden", "true");
+        if (rec.nextBtn) rec.nextBtn.hidden = !showNext;
+      });
     }
-    syncVisualsAnnotations();
+    visualsView.hintGen++;
+    syncVisualSidebarList();
   }
 
-  function renderVisualSidebarList() {
+  function buildVisualSidebarList() {
     if (!visualsView) return;
     const visuals = state.payload.visuals || [];
-    const pinCounts = new Map();
-    for (const p of state.visualPins) pinCounts.set(p.target, (pinCounts.get(p.target) || 0) + 1);
     visualsView.vList.innerHTML = "";
+    visualsView.sidebarItems.clear();
     const frag = document.createDocumentFragment();
     visuals.forEach((v, idx) => {
-      const pins = pinCounts.get(v.path) || 0;
-      const isPicked = state.pick === v.path;
-      frag.appendChild(el("button", {
+      const dirEl = el("div", { class: "file-dir", text: v.path });
+      const btn = el("button", {
         type: "button",
         class: "file-item" + (idx === state.activeVisualIdx ? " active" : ""),
         onclick: () => {
           state.activeVisualIdx = idx;
           if (state.visualMode === "side-by-side") state.visualMode = "single";
           updateSegActive(visualsView.modeSeg, state.visualMode);
-          renderVisualSidebarList();
-          mountVisualsStage();
+          syncVisualsStage();
           updateHint();
         },
       }, [
         el("span", { class: "st-badge", text: v.kind === "html" ? "UI" : "IMG" }),
         el("div", { class: "file-path-col" }, [
           el("div", { class: "file-base", text: v.name }),
-          el("div", { class: "file-dir", text: isPicked ? "★ Chosen" : v.path }),
+          dirEl,
         ]),
-        pins > 0 ? el("span", { class: "cnt-tag", title: plural(pins, "pinned note", "pinned notes"), text: String(pins) }) : null,
-      ]));
+      ]);
+      visualsView.sidebarItems.set(v.path, { btn, dirEl, cntTag: null, idx, path: v.path });
+      frag.appendChild(btn);
     });
     visualsView.vList.appendChild(frag);
+    syncVisualSidebarList();
+  }
+
+  function syncVisualSidebarList() {
+    if (!visualsView) return;
+    const visuals = state.payload.visuals || [];
+    const activeIdx = visuals.length ? ((state.activeVisualIdx % visuals.length) + visuals.length) % visuals.length : 0;
+    const pinCounts = new Map();
+    for (const p of state.visualPins) pinCounts.set(p.target, (pinCounts.get(p.target) || 0) + 1);
+    visualsView.sidebarItems.forEach((entry) => {
+      entry.btn.classList.toggle("active", entry.idx === activeIdx);
+      const wantDir = state.pick === entry.path ? "★ Chosen" : entry.path;
+      if (entry.dirEl.textContent !== wantDir) entry.dirEl.textContent = wantDir;
+      const pins = pinCounts.get(entry.path) || 0;
+      if (pins > 0) {
+        const text = String(pins);
+        const title = plural(pins, "pinned note", "pinned notes");
+        if (entry.cntTag) {
+          if (entry.cntTag.textContent !== text) entry.cntTag.textContent = text;
+          if (entry.cntTag.title !== title) entry.cntTag.title = title;
+        } else {
+          entry.cntTag = el("span", { class: "cnt-tag", title, text });
+          entry.btn.appendChild(entry.cntTag);
+        }
+      } else if (entry.cntTag) {
+        entry.cntTag.remove();
+        entry.cntTag = null;
+      }
+    });
   }
 
   function renderVisualPinSidebar() {
@@ -1046,7 +1134,7 @@
 
   function syncVisualsAnnotations() {
     if (!visualsView) return;
-    renderVisualSidebarList();
+    syncVisualSidebarList();
     renderVisualPinSidebar();
 
     visualsView.cards.forEach((rec, path) => {
@@ -1133,20 +1221,45 @@
     let cachedGen = -1;
     let followW = 0;
     let followH = 0;
+    let rafId = 0;
+    let lastX = 0;
+    let lastY = 0;
+    const isScrolling = () => Boolean(visualsView && visualsView.lastScrollAt && performance.now() - visualsView.lastScrollAt < 120);
     const measure = () => {
       cachedRect = host.getBoundingClientRect();
       cachedGen = visualsView ? visualsView.hintGen : 0;
-      followW = follow.offsetWidth;
-      followH = follow.offsetHeight;
+      if (!followW) {
+        followW = follow.offsetWidth;
+        followH = follow.offsetHeight;
+      }
     };
-    host.addEventListener("pointerenter", measure);
-    host.addEventListener("pointerleave", () => { cachedRect = null; });
-    host.addEventListener("pointermove", (ev) => {
+    const place = () => {
+      rafId = 0;
+      if (isScrolling()) return;
       const gen = visualsView ? visualsView.hintGen : 0;
       if (!cachedRect || cachedGen !== gen) measure();
-      const x = ev.clientX - cachedRect.left + 14;
-      const y = ev.clientY - cachedRect.top + 14;
-      follow.style.transform = "translate(" + Math.min(x, Math.max(0, cachedRect.width - followW - 4)) + "px, " + Math.min(y, Math.max(0, cachedRect.height - followH - 4)) + "px)";
+      const x = lastX - cachedRect.left + 14;
+      const y = lastY - cachedRect.top + 14;
+      const cx = Math.min(x, Math.max(0, cachedRect.width - followW - 4));
+      const cy = Math.min(y, Math.max(0, cachedRect.height - followH - 4));
+      follow.style.transform = "translate3d(" + cx + "px, " + cy + "px, 0)";
+    };
+    host.addEventListener("pointerenter", (ev) => {
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      if (isScrolling()) return;
+      measure();
+      place();
+    });
+    host.addEventListener("pointerleave", () => {
+      cachedRect = null;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    });
+    host.addEventListener("pointermove", (ev) => {
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      if (isScrolling()) return;
+      if (!rafId) rafId = requestAnimationFrame(place);
     });
     host.append(follow, fixed);
   }
@@ -1159,23 +1272,22 @@
     refreshView();
   }
 
-  function renderVisualCard(v, showToggleBtn) {
+  function renderVisualCard(v) {
     const visuals = state.payload.visuals || [];
     const picked = state.pick === v.path;
     const card = el("article", { class: "vis-card" + (picked ? " picked" : ""), dataset: { visual: v.path } });
 
     const actions = el("div", { class: "vis-card-actions" });
-    if (showToggleBtn && visuals.length >= 2) {
-      actions.appendChild(el("button", {
+    let nextBtn = null;
+    if (visuals.length >= 2) {
+      nextBtn = el("button", {
         type: "button",
-        class: "ghost-btn compact",
+        class: "ghost-btn compact vis-next-btn",
         title: "Show the next variant (Space)",
-        onclick: () => {
-          state.activeVisualIdx = (state.activeVisualIdx + 1) % visuals.length;
-          renderVisualSidebarList();
-          mountVisualsStage();
-        },
-      }, ["Next variant", kbd("Space")]));
+        hidden: state.visualMode !== "toggle",
+        onclick: flipVisual,
+      }, ["Next variant", kbd("Space")]);
+      actions.appendChild(nextBtn);
     }
     let pickBtn = null;
     if (visuals.length >= 2) {
@@ -1236,10 +1348,7 @@
     composerSlot.hidden = true;
     card.appendChild(composerSlot);
 
-    if (visualsView) {
-      visualsView.cards.set(v.path, { visual: v, card, frameWrap, shield, pinHost, pickBtn, composerSlot });
-    }
-    return card;
+    return { visual: v, card, frameWrap, shield, pinHost, nextBtn, pickBtn, composerSlot };
   }
 
   function appendPinDots(container, pins, targetPath) {
@@ -3263,16 +3372,7 @@
         updateFooter();
       } else if (e.key === " " && state.activeTab === "visuals" && state.visualMode === "toggle") {
         e.preventDefault();
-        const n = (state.payload.visuals || []).length;
-        if (n >= 2) {
-          state.activeVisualIdx = (state.activeVisualIdx + 1) % n;
-          if (visualsView) {
-            renderVisualSidebarList();
-            mountVisualsStage();
-          } else {
-            renderWorkspace();
-          }
-        }
+        flipVisual();
       } else if (e.key === "s" && state.activeTab === "diff") {
         setDiffMode(state.diffMode === "unified" ? "split" : "unified");
       } else if (e.key === "/" && state.activeTab === "diff") {

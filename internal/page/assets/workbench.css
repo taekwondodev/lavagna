@@ -1489,22 +1489,32 @@ kbd {
 }
 
 /* Visuals view */
-.vis-stage-scroll {
+.vis-stage-wrap {
   flex: 1;
-  overflow: auto;
-  padding: 18px 22px 48px;
+  min-height: 0;
+  position: relative;
+  display: flex;
+}
+.vis-stage-wrap.bg-checker {
+  background-color: var(--bg);
+  background-image: conic-gradient(
+    var(--line-soft) 90deg,
+    transparent 90deg 180deg,
+    var(--line-soft) 180deg 270deg,
+    transparent 270deg
+  );
+  background-size: 20px 20px;
 }
 
-.vis-stage-scroll.bg-checker {
-  background-color: var(--bg);
-  background-image:
-    linear-gradient(45deg, var(--line-soft) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--line-soft) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--line-soft) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--line-soft) 75%);
-  background-size: 20px 20px;
-  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+.vis-stage-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px 22px 48px;
+  will-change: scroll-position;
 }
+
+.vis-stage-scroll.bg-checker { background: transparent; }
 .vis-stage-scroll.bg-light { background: #ffffff; }
 .vis-stage-scroll.bg-dark { background: #0b0b0b; }
 
@@ -1515,17 +1525,34 @@ kbd {
   align-items: start;
 }
 .vis-grid.single {
+  position: relative;
   grid-template-columns: minmax(0, 1fr);
   max-width: 1200px;
   margin: 0 auto;
+  overflow: clip;
+  overflow-clip-margin: 2px;
+}
+.vis-grid.single > .vis-card {
+  position: relative;
+  z-index: 1;
+}
+.vis-grid.single > .vis-card.vis-inactive {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .vis-card {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 10px;
-  overflow: hidden;
-  box-shadow: var(--shadow-sm);
+  overflow: clip;
+  box-shadow: none;
+  contain: layout style;
   min-width: 0;
 }
 .vis-card.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
@@ -1558,7 +1585,7 @@ kbd {
   justify-content: center;
   align-items: flex-start;
   padding: 12px;
-  overflow: auto;
+  overflow: visible;
 }
 .vis-surface.column { flex-direction: column; align-items: center; }
 
@@ -1588,6 +1615,8 @@ kbd {
   white-space: nowrap;
   pointer-events: none;
   opacity: 0;
+  will-change: transform;
+  contain: layout style;
 }
 .pin-hint.static { left: 8px; top: 8px; opacity: 0.92; }
 @media (hover: hover) and (pointer: fine) {
@@ -1602,7 +1631,7 @@ kbd {
   max-width: 100%;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  overflow: hidden;
+  overflow: clip;
   background: #ffffff;
 }
 .vis-frame {
