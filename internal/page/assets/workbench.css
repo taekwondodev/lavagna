@@ -200,12 +200,16 @@ button { cursor: pointer; }
   transition: transform 160ms var(--ease-out);
 }
 .secondary-btn:active { transform: scale(0.97); }
+.secondary-btn.compact { padding: 3px 10px; font-size: 12.5px; }
+/* Choose this: the one decision on a Visuals card, so it carries the accent. */
+.pick-btn.on { background: var(--accent); color: var(--on-accent); }
 
 @media (hover: hover) and (pointer: fine) {
   .icon-btn:hover, .ghost-btn:hover { background: var(--surface-hover); }
   .ghost-btn.danger:hover { background: var(--danger-soft); }
   .primary-btn:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
   .secondary-btn:hover { background: var(--accent-soft); }
+  .pick-btn.on:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 }
 
 kbd {

@@ -1019,7 +1019,7 @@
           rec.pickBtn.classList.toggle("on", picked);
           rec.pickBtn.setAttribute("aria-pressed", String(picked));
           rec.pickBtn.title = picked ? "Click to unchoose" : "Tell the agent this variant is the one to keep";
-          rec.pickBtn.textContent = picked ? "★ Chosen" : "Choose this";
+          rec.pickBtn.textContent = picked ? "★ Chosen" : "☆ Choose this";
         }
       });
       syncVisualSidebarList();
@@ -1332,10 +1332,10 @@
     if (visuals.length >= 2) {
       pickBtn = el("button", {
         type: "button",
-        class: "mini-pill pick-btn" + (picked ? " on" : ""),
+        class: "secondary-btn compact pick-btn" + (picked ? " on" : ""),
         "aria-pressed": String(picked),
         title: picked ? "Click to unchoose" : "Tell the agent this variant is the one to keep",
-        text: picked ? "★ Chosen" : "Choose this",
+        text: picked ? "★ Chosen" : "☆ Choose this",
         onclick: () => toggleVisualPick(v.path),
       });
       actions.appendChild(pickBtn);
