@@ -399,8 +399,9 @@ func renderFence(out *strings.Builder, info string, body []string, startLine, en
 				if title := d.Title(); title != "" {
 					fmt.Fprintf(out, `<figcaption class="diagram-caption">%s</figcaption>`, html.EscapeString(title))
 				}
+				out.WriteString(`<div class="hscroll-frame diagram-frame"><div class="hscroll-view diagram-scroll">`)
 				out.WriteString(svg)
-				out.WriteString("</figure>\n")
+				out.WriteString("</div></div></figure>\n")
 				return
 			}
 			if len(errs) > 0 {
@@ -418,14 +419,14 @@ func renderFence(out *strings.Builder, info string, body []string, startLine, en
 	if lang != "" {
 		fmt.Fprintf(out, `<div class="md-code-lang">%s</div>`, html.EscapeString(lang))
 	}
-	out.WriteString("<pre><code>")
+	out.WriteString(`<div class="hscroll-frame md-code-frame"><pre class="hscroll-view"><code>`)
 	for idx, l := range hlLines {
 		if idx > 0 {
 			out.WriteByte('\n')
 		}
 		out.WriteString(l)
 	}
-	out.WriteString("</code></pre></div>\n")
+	out.WriteString("</code></pre></div></div>\n")
 }
 
 func renderBlockquote(out *strings.Builder, qLines []string, startLine, endLine int) {
@@ -498,7 +499,7 @@ func parseTableAligns(line string) []string {
 }
 
 func renderTable(out *strings.Builder, header []string, aligns []string, rows [][]string, startLine, endLine int) {
-	fmt.Fprintf(out, `<div class="md-block md-table" data-line-start="%d" data-line-end="%d"><table><thead><tr>`, startLine, endLine)
+	fmt.Fprintf(out, `<div class="md-block md-table" data-line-start="%d" data-line-end="%d"><div class="hscroll-frame md-table-frame"><div class="hscroll-view md-table-scroll"><table><thead><tr>`, startLine, endLine)
 	for i, h := range header {
 		align := ""
 		if i < len(aligns) && aligns[i] != "left" {
@@ -522,7 +523,7 @@ func renderTable(out *strings.Builder, header []string, aligns []string, rows []
 		}
 		out.WriteString("</tr>")
 	}
-	out.WriteString("</tbody></table></div>\n")
+	out.WriteString("</tbody></table></div></div></div>\n")
 }
 
 func parseDecisionOptions(lines []string, start int) ([]DocChoiceOption, int) {

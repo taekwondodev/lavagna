@@ -1499,6 +1499,206 @@
     state.pendingCrops.push(capturePinCrop(pc.imgSrc, pc.x, pc.y, pc.imgEl).then((id) => { pin.crop = id; }));
   }
 
+  // ---------- Horizontal scrolling ----------
+
+  const hscrollRegistry = new WeakMap();
+  const hscrollRO = typeof ResizeObserver === "function"
+    ? new ResizeObserver((entries) => {
+        const seen = new Set();
+        for (let i = 0; i < entries.length; i++) {
+          const sync = hscrollRegistry.get(entries[i].target);
+          if (sync && !seen.has(sync)) {
+            seen.add(sync);
+            sync();
+          }
+        }
+      })
+    : null;
+
+  function enhanceHScroll(frame, view, opts = {}) {
+    if (!frame || !view || frame.dataset.hscrollBound === "1") return;
+    frame.dataset.hscrollBound = "1";
+    view.classList.add("hscroll-enhanced");
+
+    const thumb = el("div", { class: "hscroll-thumb" });
+    const track = el("div", { class: "hscroll-track" }, [thumb]);
+    const bar = el("div", { class: "hscroll-bar", hidden: true, "aria-hidden": "true" }, [track]);
+    frame.appendChild(bar);
+
+    let lastOverflow = false;
+    let lastCanLeft = false;
+    let lastCanRight = false;
+    let lastThumbW = -1;
+    let lastThumbX = -1;
+    let scrollRaf = 0;
+
+    const sync = () => {
+      scrollRaf = 0;
+      const clientW = view.clientWidth;
+      const scrollW = view.scrollWidth;
+      const maxScroll = Math.max(0, scrollW - clientW);
+      const overflowing = clientW > 0 && maxScroll > 1;
+
+      if (overflowing !== lastOverflow) {
+        lastOverflow = overflowing;
+        bar.hidden = !overflowing;
+        frame.classList.toggle("is-overflowing", overflowing);
+      }
+
+      if (!overflowing) {
+        if (lastCanLeft) { lastCanLeft = false; frame.classList.remove("can-left"); }
+        if (lastCanRight) { lastCanRight = false; frame.classList.remove("can-right"); }
+        return;
+      }
+
+      const sl = view.scrollLeft;
+      const canLeft = sl > 1;
+      const canRight = sl < maxScroll - 1;
+      if (canLeft !== lastCanLeft) { lastCanLeft = canLeft; frame.classList.toggle("can-left", canLeft); }
+      if (canRight !== lastCanRight) { lastCanRight = canRight; frame.classList.toggle("can-right", canRight); }
+
+      const trackW = track.clientWidth;
+      if (trackW > 0) {
+        const thumbW = Math.min(trackW, Math.max(32, Math.round(trackW * (clientW / scrollW))));
+        const travel = Math.max(0, trackW - thumbW);
+        const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, sl / maxScroll)) : 0;
+        const thumbX = Math.round(travel * ratio);
+        if (thumbW !== lastThumbW) {
+          lastThumbW = thumbW;
+          thumb.style.width = thumbW + "px";
+        }
+        if (thumbX !== lastThumbX) {
+          lastThumbX = thumbX;
+          thumb.style.transform = "translate3d(" + thumbX + "px, 0, 0)";
+        }
+      }
+    };
+
+    view.addEventListener("scroll", () => {
+      if (!scrollRaf) scrollRaf = requestAnimationFrame(sync);
+    }, { passive: true });
+
+    view.addEventListener("wheel", (e) => {
+      if (!e.shiftKey || e.deltaX !== 0 || e.deltaY === 0) return;
+      if (view.scrollWidth <= view.clientWidth + 1) return;
+      view.scrollLeft += e.deltaY;
+      e.preventDefault();
+    }, { passive: false });
+
+    let dragStartX = 0;
+    let dragStartScroll = 0;
+    let dragActive = false;
+    thumb.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      const maxScroll = view.scrollWidth - view.clientWidth;
+      const travel = track.clientWidth - thumb.offsetWidth;
+      if (maxScroll <= 0 || travel <= 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragActive = true;
+      dragStartX = e.clientX;
+      dragStartScroll = view.scrollLeft;
+      frame.classList.add("is-thumb-dragging");
+      try { thumb.setPointerCapture(e.pointerId); } catch {}
+    });
+    thumb.addEventListener("pointermove", (e) => {
+      if (!dragActive) return;
+      const maxScroll = view.scrollWidth - view.clientWidth;
+      const travel = track.clientWidth - thumb.offsetWidth;
+      if (maxScroll <= 0 || travel <= 0) return;
+      const dx = e.clientX - dragStartX;
+      view.scrollLeft = dragStartScroll + (dx / travel) * maxScroll;
+    });
+    const endThumbDrag = (e) => {
+      if (!dragActive) return;
+      dragActive = false;
+      frame.classList.remove("is-thumb-dragging");
+      try { thumb.releasePointerCapture(e.pointerId); } catch {}
+    };
+    thumb.addEventListener("pointerup", endThumbDrag);
+    thumb.addEventListener("pointercancel", endThumbDrag);
+
+    track.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target === thumb) return;
+      const maxScroll = view.scrollWidth - view.clientWidth;
+      const rect = track.getBoundingClientRect();
+      const thumbW = thumb.offsetWidth;
+      const travel = rect.width - thumbW;
+      if (maxScroll <= 0 || travel <= 0) return;
+      e.preventDefault();
+      const clickX = e.clientX - rect.left - thumbW / 2;
+      const ratio = Math.min(1, Math.max(0, clickX / travel));
+      view.scrollLeft = ratio * maxScroll;
+      sync();
+    });
+
+    if (opts.dragPan) {
+      let panActive = false;
+      let panStartX = 0;
+      let panStartScroll = 0;
+      view.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest("button, a, input, textarea")) return;
+        if (view.scrollWidth <= view.clientWidth + 1) return;
+        panActive = true;
+        panStartX = e.clientX;
+        panStartScroll = view.scrollLeft;
+        frame.classList.add("is-dragging");
+        try { view.setPointerCapture(e.pointerId); } catch {}
+      });
+      view.addEventListener("pointermove", (e) => {
+        if (!panActive) return;
+        view.scrollLeft = panStartScroll - (e.clientX - panStartX);
+      });
+      const endPan = (e) => {
+        if (!panActive) return;
+        panActive = false;
+        frame.classList.remove("is-dragging");
+        try { view.releasePointerCapture(e.pointerId); } catch {}
+      };
+      view.addEventListener("pointerup", endPan);
+      view.addEventListener("pointercancel", endPan);
+    }
+
+    if (hscrollRO) {
+      hscrollRegistry.set(view, sync);
+      hscrollRO.observe(view);
+      if (view.firstElementChild) {
+        hscrollRegistry.set(view.firstElementChild, sync);
+        hscrollRO.observe(view.firstElementChild);
+      }
+    }
+    sync();
+  }
+
+  function enhanceHScrollIn(root) {
+    if (!root) return;
+    root.querySelectorAll(".hscroll-frame").forEach((frame) => {
+      const view = frame.querySelector(":scope > .hscroll-view");
+      if (view) enhanceHScroll(frame, view, { dragPan: frame.classList.contains("diagram-frame") });
+    });
+  }
+
+  function syncHScrollIn(root) {
+    if (!root) return;
+    root.querySelectorAll(".hscroll-view").forEach((view) => {
+      const sync = hscrollRegistry.get(view);
+      if (sync) sync();
+    });
+  }
+
+  function cleanupHScrollIn(root) {
+    if (!root || !hscrollRO) return;
+    root.querySelectorAll(".hscroll-view").forEach((view) => {
+      hscrollRO.unobserve(view);
+      hscrollRegistry.delete(view);
+      if (view.firstElementChild) {
+        hscrollRO.unobserve(view.firstElementChild);
+        hscrollRegistry.delete(view.firstElementChild);
+      }
+    });
+  }
+
   // ---------- Document ----------
 
   const DOC_CHUNK_BLOCKS = 25;
@@ -1562,7 +1762,6 @@
       annList,
       main,
       lineCountHint,
-      metaCounts: null,
       scroll: null,
       body: null,
       blocksByStart: null,
@@ -1577,12 +1776,7 @@
 
   function createDocRecord(doc, idx) {
     const scroll = el("div", { class: "doc-scroll", id: "doc-scroll" });
-    const sheet = el("article", { class: "doc-sheet" });
-    const metaCounts = el("span");
-    sheet.appendChild(el("div", { class: "doc-sheet-meta" }, [
-      el("span", { class: "doc-sheet-path", text: doc.path }),
-      metaCounts,
-    ]));
+    const sheet = el("article", { class: "doc-sheet", dataset: { docPath: doc.path } });
     const body = el("div", { class: "md-body", id: "md-body", html: doc.html });
     sheet.appendChild(body);
     scroll.appendChild(sheet);
@@ -1594,7 +1788,6 @@
       doc,
       idx,
       scroll,
-      metaCounts,
       body,
       blocksByStart: new Map(),
       decisionsById: new Map(),
@@ -1640,11 +1833,11 @@
       docsView.main.appendChild(rec.scroll);
     }
     rec.scroll.scrollTop = rec.scrollTop;
+    syncHScrollIn(rec.body);
 
     docsView.active = rec;
     docsView.doc = rec.doc;
     docsView.docIdx = normIdx;
-    docsView.metaCounts = rec.metaCounts;
     docsView.scroll = rec.scroll;
     docsView.body = rec.body;
     docsView.blocksByStart = rec.blocksByStart;
@@ -1692,6 +1885,7 @@
       const btn = el("button", {
         type: "button",
         class: "file-item" + (idx === state.activeDocIdx ? " active" : ""),
+        title: d.path,
         onclick: () => {
           if (idx === state.activeDocIdx) return;
           const draft = state.docComposer;
@@ -1744,11 +1938,6 @@
     if (!docsView || !docsView.doc) return;
     const doc = docsView.doc;
     const docAnns = state.docComments.filter((c) => c.file === doc.path);
-    const metaParts = [plural(doc.lines, "line", "lines")];
-    if ((doc.decisions || []).length) metaParts.push(plural(doc.decisions.length, "decision", "decisions"));
-    metaParts.push(plural(docAnns.length, "note", "notes"));
-    const metaText = metaParts.join(" · ");
-    if (docsView.metaCounts.textContent !== metaText) docsView.metaCounts.textContent = metaText;
 
     const titleText = "Your notes (" + docAnns.length + ")";
     if (docsView.annTitle.textContent !== titleText) docsView.annTitle.textContent = titleText;
@@ -1883,8 +2072,10 @@
       body.appendChild(frag);
     }
 
+    enhanceHScrollIn(body);
+
     body.addEventListener("mouseup", (ev) => {
-      if (ev.target && ev.target.closest && ev.target.closest(".md-decision, button, .composer-box, .comment-card")) {
+      if (ev.target && ev.target.closest && ev.target.closest(".md-decision, button, .composer-box, .comment-card, .hscroll-bar")) {
         if (state.selPopover) hideSelectionPopover();
         return;
       }
@@ -2265,6 +2456,7 @@
 
   function unmountCardBody(rec, keepPlaceholder) {
     if (rec.rendered) {
+      cleanupHScrollIn(rec.body);
       rec.body.innerHTML = "";
       rec.rendered = false;
       rec.renderedMode = "";
@@ -2729,14 +2921,17 @@
     }
 
     const m = ensureFileMetrics(rec);
-    const wrap = el("div", { class: "diff-table-wrap" });
+    const frame = el("div", { class: "hscroll-frame diff-hscroll-frame" });
+    const wrap = el("div", { class: "diff-table-wrap hscroll-view" });
     const digits = String(m.maxLine || 1).length;
     wrap.style.setProperty("--ln-w", Math.max(48, 32 + digits * 8) + "px");
     if (state.diffMode !== "split") {
       wrap.style.setProperty("--max-cols", String(m.maxCols));
     }
     wrap.innerHTML = state.diffMode === "split" ? buildSplitChunksHTML(file) : buildUnifiedChunksHTML(file);
-    rec.body.appendChild(wrap);
+    frame.appendChild(wrap);
+    rec.body.appendChild(frame);
+    enhanceHScroll(frame, wrap, { dragPan: false });
 
     const hasInlineFindings = fileFindings.length > fileTopFindings.length;
     const hasComments = state.diffComments.some((c) => c.path === file.path);
@@ -3538,11 +3733,15 @@
     $("tabs").hidden = true;
     $("cancel-btn").hidden = true;
     cancelMountQueue();
+    if (docsView && docsView.docCache) {
+      docsView.docCache.forEach((rec) => cleanupHScrollIn(rec.body));
+    }
     tabPanes.clear();
     diffView = null;
     docsView = null;
     visualsView = null;
     const ws = $("workspace");
+    cleanupHScrollIn(ws);
     ws.innerHTML = "";
     ws.appendChild(el("div", { class: "done-card" + (cancelled ? " cancelled" : "") }, [
       el("div", { class: "done-icon", "aria-hidden": "true", text: cancelled ? "✕" : "✓" }),

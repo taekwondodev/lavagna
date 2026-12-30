@@ -1869,7 +1869,7 @@ func TestSpecScrollOptionsAndMultiDocPreservation(t *testing.T) {
 	p.MustEval(`document.getElementById('doc-scroll').scrollTop = 1800`, nil)
 
 	u.click(`#doc-sidebar .file-item:nth-child(2)`)
-	p.WaitFor(`document.querySelector('.doc-sheet-path')?.textContent === 'docs/spec-b.md'`)
+	p.WaitFor(`document.querySelector('.doc-sheet')?.dataset.docPath === 'docs/spec-b.md'`)
 	u.wantText("#toast-text", "Draft discarded")
 
 	var docBCheck struct {
@@ -1892,16 +1892,16 @@ func TestSpecScrollOptionsAndMultiDocPreservation(t *testing.T) {
 
 	// Undo discarded draft returns to Spec A with exact preserved #md-body and Mermaid SVG.
 	u.click("#toast-action")
-	p.WaitFor(`document.querySelector('.doc-sheet-path')?.textContent === 'docs/spec-a.md' && document.querySelector('.composer-box textarea')?.value === 'Draft on Spec A'`)
+	p.WaitFor(`document.querySelector('.doc-sheet')?.dataset.docPath === 'docs/spec-a.md' && document.querySelector('.composer-box textarea')?.value === 'Draft on Spec A'`)
 	p.Press("Escape", 0)
 	p.WaitFor(`document.querySelector('.composer-box') === null`)
 
 	// Switch Spec A (scrollTop=1800) -> Spec B -> Spec A and confirm scrollTop + DOM identity survive intact.
 	p.MustEval(`document.getElementById('doc-scroll').scrollTop = 1800`, nil)
 	u.click(`#doc-sidebar .file-item:nth-child(2)`)
-	p.WaitFor(`document.querySelector('.doc-sheet-path')?.textContent === 'docs/spec-b.md'`)
+	p.WaitFor(`document.querySelector('.doc-sheet')?.dataset.docPath === 'docs/spec-b.md'`)
 	u.click(`#doc-sidebar .file-item:nth-child(1)`)
-	p.WaitFor(`document.querySelector('.doc-sheet-path')?.textContent === 'docs/spec-a.md'`)
+	p.WaitFor(`document.querySelector('.doc-sheet')?.dataset.docPath === 'docs/spec-a.md'`)
 
 	var docARestore struct {
 		BodyPreserved bool
@@ -1922,5 +1922,255 @@ func TestSpecScrollOptionsAndMultiDocPreservation(t *testing.T) {
 	r := u.result().result
 	if r.Choices["dec-a-1"] != "opt-a" || r.Choices["dec-b-1"] != "opt-b" {
 		t.Fatalf("unexpected submitted choices: %+v", r.Choices)
+	}
+}
+
+func TestHorizontalScrollAndSpecHeaderCleanup(t *testing.T) {
+	const longExternalPath = "/Users/demo/.gemini/antigravity-cli/brain/229e88cf-31d5-45a9-827a-44b9fae83c7a/scratch/architecture-preview.md"
+	wideCode := strings.Repeat("segment_value_", 20)
+	md := strings.Join([]string{
+		"# Architecture Overview",
+		"",
+		"Intro paragraph before wide elements.",
+		"",
+		"```mermaid",
+		"flowchart LR",
+		"  A[Host CLI TypeScript Worker] -->|JSON-RPC 2.0 UDS| B[VM Manager Swift Virtualization]",
+		"  B -->|vsock TCP tunnel stream| C[Guest LaunchAgent Sandbox Daemon]",
+		"  C -->|VirtioFS mounted workspace| D[Xcode Build and Simulator Runtime]",
+		"  D -->|Offscreen Framebuffer Capture| E[Artifacts Verification Output]",
+		"```",
+		"",
+		"```mermaid",
+		"flowchart LR",
+		"  S[Small] --> T[Fit]",
+		"```",
+		"",
+		"| Column One | Column Two | Column Three | Column Four | Column Five | Column Six |",
+		"| --- | --- | --- | --- | --- | --- |",
+		"| `" + strings.Repeat("alpha_", 8) + "` | `" + strings.Repeat("beta_", 8) + "` | `" + strings.Repeat("gamma_", 8) + "` | `" + strings.Repeat("delta_", 8) + "` | `" + strings.Repeat("eps_", 8) + "` | `" + strings.Repeat("zeta_", 8) + "` |",
+		"",
+		"| K | V |",
+		"| --- | --- |",
+		"| a | b |",
+		"",
+		"```go",
+		"var wideLine = \"" + wideCode + "\"",
+		"```",
+		"",
+		"```go",
+		"var ok = 1",
+		"```",
+	}, "\n")
+	doc := review.RenderMarkdown("doc-ext", longExternalPath, md)
+
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "shot.png"), makeTestPNG(t, 240, 160, color.RGBA{40, 100, 180, 255}), 0o644)
+	visBundle, err := review.Load(review.Request{
+		Mode:    review.ModeView,
+		Targets: []string{filepath.Join(dir, "shot.png")},
+		Cwd:     dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	diffText := strings.Join([]string{
+		"diff --git a/wide.go b/wide.go",
+		"--- a/wide.go",
+		"+++ b/wide.go",
+		"@@ -1,2 +1,3 @@",
+		" package demo",
+		"+var wide = \"" + wideCode + "\"",
+		" func end() {}",
+		"diff --git a/narrow.go b/narrow.go",
+		"--- a/narrow.go",
+		"+++ b/narrow.go",
+		"@@ -1,2 +1,3 @@",
+		" package demo",
+		"+var ok = 1",
+		" func small() {}",
+	}, "\n")
+	files := review.ParseUnifiedDiff(diffText)
+	bundle := &review.Bundle{
+		Payload: review.Payload{
+			Title:   "Horizontal Scroll Check",
+			Diff:    &review.DiffView{Range: "HEAD", Files: files},
+			Docs:    []review.DocView{doc},
+			Visuals: visBundle.Payload.Visuals,
+		},
+		Frames: visBundle.Frames,
+		Assets: visBundle.Assets,
+	}
+
+	u := openUI(t, bundle, uiOptions{width: 720, height: 820, theme: "dark"})
+	p := u.p
+
+	// AC-2: root prevents horizontal overscroll navigation; diff scroller contains it.
+	var diffCheck struct {
+		RootOverscroll   string
+		WrapOverscroll   string
+		WideBarVisible   bool
+		WideBarPosition  string
+		WideCanRight     bool
+		WideCanLeft      bool
+		NarrowBarHidden  bool
+		NarrowCanRight   bool
+	}
+	p.MustEval(`(() => {
+		const wideCard = document.querySelector('.diff-card[data-file="wide.go"]');
+		const narrowCard = document.querySelector('.diff-card[data-file="narrow.go"]');
+		const wideFrame = wideCard.querySelector('.hscroll-frame');
+		const wideBar = wideFrame.querySelector('.hscroll-bar');
+		const narrowFrame = narrowCard.querySelector('.hscroll-frame');
+		const narrowBar = narrowFrame.querySelector('.hscroll-bar');
+		return {
+			RootOverscroll: getComputedStyle(document.documentElement).overscrollBehaviorX,
+			WrapOverscroll: getComputedStyle(wideCard.querySelector('.diff-table-wrap')).overscrollBehaviorX,
+			WideBarVisible: !wideBar.hidden,
+			WideBarPosition: getComputedStyle(wideBar).position,
+			WideCanRight: wideFrame.classList.contains('can-right'),
+			WideCanLeft: wideFrame.classList.contains('can-left'),
+			NarrowBarHidden: narrowBar.hidden,
+			NarrowCanRight: narrowFrame.classList.contains('can-right'),
+		};
+	})()`, &diffCheck)
+	if diffCheck.RootOverscroll != "none" || diffCheck.WrapOverscroll != "contain" {
+		t.Fatalf("unexpected diff overscrollBehaviorX: %+v", diffCheck)
+	}
+	if !diffCheck.WideBarVisible || diffCheck.WideBarPosition != "sticky" || !diffCheck.WideCanRight || diffCheck.WideCanLeft {
+		t.Fatalf("unexpected wide diff hscroll state: %+v", diffCheck)
+	}
+	if !diffCheck.NarrowBarHidden || diffCheck.NarrowCanRight {
+		t.Fatalf("unexpected narrow diff hscroll state (should stay hidden): %+v", diffCheck)
+	}
+
+	// AC-4: Shift+wheel scrolls wide diff horizontally and flips edge cues.
+	var diffWheel struct {
+		ScrollLeft int
+		CanLeft    bool
+	}
+	p.MustEval(`(async () => {
+		const frame = document.querySelector('.diff-card[data-file="wide.go"] .hscroll-frame');
+		const view = frame.querySelector('.diff-table-wrap');
+		view.dispatchEvent(new WheelEvent('wheel', {shiftKey: true, deltaY: 160, deltaX: 0, bubbles: true, cancelable: true}));
+		await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+		return {ScrollLeft: Math.round(view.scrollLeft), CanLeft: frame.classList.contains('can-left')};
+	})()`, &diffWheel)
+	if diffWheel.ScrollLeft < 100 || !diffWheel.CanLeft {
+		t.Fatalf("Shift+wheel did not scroll wide diff: %+v", diffWheel)
+	}
+	u.assertLayout("diff horizontal scroll at 720 dark")
+
+	// Switch to Document tab: verify AC-1, AC-2, AC-3, AC-4 on spec.
+	u.click(`#tabs button[data-tab="docs"]`)
+	p.WaitFor(`document.querySelector('.doc-sheet')?.dataset.docPath === ` + fmt.Sprintf("%q", longExternalPath))
+
+	var specCheck struct {
+		MetaExists       bool
+		FirstChildID     string
+		FirstHeading     string
+		DiagOverscroll   string
+		TableOverscroll  string
+		CodeOverscroll   string
+		WideDiagBar      bool
+		WideDiagSticky   string
+		WideDiagCanRight bool
+		SmallDiagHidden  bool
+		WideTableBar     bool
+		SmallTableHidden bool
+		WideCodeBar      bool
+		SmallCodeHidden  bool
+	}
+	p.MustEval(`(() => {
+		const sheet = document.querySelector('.doc-sheet');
+		const diags = [...document.querySelectorAll('.diagram-frame')];
+		const tables = [...document.querySelectorAll('.md-table-frame')];
+		const codes = [...document.querySelectorAll('.md-code-frame')];
+		return {
+			MetaExists: document.querySelector('.doc-sheet-meta') !== null,
+			FirstChildID: sheet.firstElementChild?.id || '',
+			FirstHeading: document.querySelector('#md-body > :first-child')?.textContent?.replace(/^\+/, '').trim() || '',
+			DiagOverscroll: getComputedStyle(diags[0].querySelector('.diagram-scroll')).overscrollBehaviorX,
+			TableOverscroll: getComputedStyle(tables[0].querySelector('.md-table-scroll')).overscrollBehaviorX,
+			CodeOverscroll: getComputedStyle(codes[0].querySelector('pre')).overscrollBehaviorX,
+			WideDiagBar: !diags[0].querySelector('.hscroll-bar').hidden,
+			WideDiagSticky: getComputedStyle(diags[0].querySelector('.hscroll-bar')).position,
+			WideDiagCanRight: diags[0].classList.contains('can-right'),
+			SmallDiagHidden: diags[1].querySelector('.hscroll-bar').hidden,
+			WideTableBar: !tables[0].querySelector('.hscroll-bar').hidden,
+			SmallTableHidden: tables[1].querySelector('.hscroll-bar').hidden,
+			WideCodeBar: !codes[0].querySelector('.hscroll-bar').hidden,
+			SmallCodeHidden: codes[1].querySelector('.hscroll-bar').hidden,
+		};
+	})()`, &specCheck)
+	if specCheck.MetaExists || specCheck.FirstChildID != "md-body" || specCheck.FirstHeading != "Architecture Overview" {
+		t.Fatalf("AC-1 failed: spec sheet still shows meta header or wrong first child: %+v", specCheck)
+	}
+	if specCheck.DiagOverscroll != "contain" || specCheck.TableOverscroll != "contain" || specCheck.CodeOverscroll != "contain" {
+		t.Fatalf("AC-2 failed: spec overscrollBehaviorX mismatch: %+v", specCheck)
+	}
+	if !specCheck.WideDiagBar || specCheck.WideDiagSticky != "sticky" || !specCheck.WideDiagCanRight || !specCheck.SmallDiagHidden ||
+		!specCheck.WideTableBar || !specCheck.SmallTableHidden || !specCheck.WideCodeBar || !specCheck.SmallCodeHidden {
+		t.Fatalf("AC-3 failed: unexpected spec hscroll bars/fades: %+v", specCheck)
+	}
+
+	// AC-3 + AC-4: Drag-to-pan on wide diagram and track click on wide table update scrollLeft, thumb transform, and fades.
+	var panCheck struct {
+		DiagScrollLeft int
+		DiagCanLeft    bool
+		DiagThumbTx    string
+		TableScroll    int
+		TableCanLeft   bool
+	}
+	p.MustEval(`(async () => {
+		const diagFrame = document.querySelectorAll('.diagram-frame')[0];
+		const diagView = diagFrame.querySelector('.diagram-scroll');
+		const r = diagView.getBoundingClientRect();
+		diagView.dispatchEvent(new PointerEvent('pointerdown', {button: 0, clientX: r.left + 200, clientY: r.top + 40, pointerId: 1, bubbles: true}));
+		diagView.dispatchEvent(new PointerEvent('pointermove', {button: 0, clientX: r.left + 50, clientY: r.top + 40, pointerId: 1, bubbles: true}));
+		diagView.dispatchEvent(new PointerEvent('pointerup', {button: 0, clientX: r.left + 50, clientY: r.top + 40, pointerId: 1, bubbles: true}));
+		const tableFrame = document.querySelectorAll('.md-table-frame')[0];
+		const tableView = tableFrame.querySelector('.md-table-scroll');
+		const track = tableFrame.querySelector('.hscroll-track');
+		const tr = track.getBoundingClientRect();
+		track.dispatchEvent(new PointerEvent('pointerdown', {button: 0, clientX: tr.left + tr.width * 0.75, clientY: tr.top + tr.height / 2, pointerId: 2, bubbles: true}));
+		await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+		return {
+			DiagScrollLeft: Math.round(diagView.scrollLeft),
+			DiagCanLeft: diagFrame.classList.contains('can-left'),
+			DiagThumbTx: diagFrame.querySelector('.hscroll-thumb').style.transform,
+			TableScroll: Math.round(tableView.scrollLeft),
+			TableCanLeft: tableFrame.classList.contains('can-left'),
+		};
+	})()`, &panCheck)
+	if panCheck.DiagScrollLeft < 100 || !panCheck.DiagCanLeft || !strings.HasPrefix(panCheck.DiagThumbTx, "translate3d(") || panCheck.DiagThumbTx == "translate3d(0px, 0px, 0px)" {
+		t.Fatalf("AC-4 failed: diagram drag-to-pan did not sync: %+v", panCheck)
+	}
+	if panCheck.TableScroll < 50 || !panCheck.TableCanLeft {
+		t.Fatalf("AC-3 failed: table sticky scrollbar track click did not scroll: %+v", panCheck)
+	}
+
+	// AC-4 + AC-1: Block '+' comment button on diagram is unobstructed and submitted JSON preserves full doc.path.
+	u.click(`figure.diagram > .block-add-btn`)
+	p.WaitFor(`document.querySelector('.composer-box textarea') === document.activeElement`)
+	p.Type("Clarify host vs guest boundary")
+	u.click(".add-note-btn")
+	p.WaitFor(`document.querySelector('#md-body .comment-card .comment-body')?.textContent === 'Clarify host vs guest boundary'`)
+	u.assertLayout("spec horizontal scroll at 720 dark")
+
+	// Switch to Visuals tab: verify AC-2 overscroll containment.
+	u.click(`#tabs button[data-tab="visuals"]`)
+	p.WaitFor(`document.querySelector('#vis-stage') !== null`)
+	var visOverscroll string
+	p.MustEval(`getComputedStyle(document.getElementById('vis-stage')).overscrollBehaviorX`, &visOverscroll)
+	if visOverscroll != "contain" {
+		t.Fatalf("AC-2 failed: visuals stage overscrollBehaviorX = %q, want contain", visOverscroll)
+	}
+
+	u.click("#send-btn")
+	r := u.result().result
+	if len(r.Doc) != 1 || r.Doc[0].File != longExternalPath || r.Doc[0].Comment != "Clarify host vs guest boundary" {
+		t.Fatalf("AC-1 failed: submitted doc comment lost full path: %+v", r.Doc)
 	}
 }
