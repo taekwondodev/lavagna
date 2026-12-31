@@ -1,41 +1,29 @@
 ---
 name: lavagna
-description: Open the one-shot Lavagna browser workbench for Git diffs, Markdown specs or decision briefs, and visual/UI review.
+description: One-shot browser workbench for Git diffs, Markdown specs, and visual/UI review.
 disable-model-invocation: true
 ---
 
 # Lavagna
 
-Invoke `lavagna` only when the user asks for it. Every command is one-shot: it opens the browser or Rex panel, blocks until `Ctrl+Enter` or cancel, prints one compact JSON line on `stdout`, and exits cleanly.
+Run only when asked. One-shot: opens browser/Rex, prints one compact JSON line on `stdout`, and exits.
 
-## Command selection
+## Commands
 
-- **Git diff and code review:** `lavagna review [--base REF] [--title TEXT] [--ac TEXT]... [--findings FILE]`
-- **Markdown specs, ADRs, and decision briefs:** `lavagna spec [FILE.md...] [--title TEXT] [--ac TEXT]...` (reads `stdin` when no file is given)
-- **Visual and UI canvas:** `lavagna view <image|svg|html|dir>... [--title TEXT]`
-- **Combined tabs:** pass mixed targets or `--diff` (for example `lavagna review --diff docs/spec.md ./proto/`)
-- **Bounded shell timeouts:** pass `--within DURATION` (for example `--within 10m`) when the shell tool enforces a foreground timeout; `{"lavagna":"timeout"}` exits cleanly so you can re-invoke if needed.
+- `lavagna review [--base REF] [--diff] [--title TEXT] [--ac TEXT]... [--findings FILE] [target...]` (default: Git diff; accepts mixed targets)
+- `lavagna spec [FILE.md...] [--title TEXT]` (or `stdin`)
+- `lavagna view <path...> [--title TEXT]`: 1 file or `index.html` dir = 1 selectable option (`Choose this` -> `pick`). For 2+ independent visual forks in one run, pass 1 directory per fork (`lavagna view ./fork-1 ./fork-2`), each containing its option files or `index.html` dirs -> `picks`. HTML iframes are sandboxed: in-page controls only preview/simulate and never submit choices.
+- Bounded timeout: `--within DURATION` exits cleanly with `{"lavagna":"timeout"}`.
+- Pass real diffs, files, and visuals directly; do not rewrite code into prose.
 
-Keep input artifact-native: read existing diffs, files, and visuals directly from disk instead of rewriting source code into custom prose.
+## Spec authoring and structured inputs
 
-## Authoring for `lavagna spec`
+- Mermaid SVG: fenced ```` ```mermaid ```` (`flowchart LR`/`TD`, `sequenceDiagram`); trailing `!`/`?`/`+` marks critical/risk/change.
+- Decision cards: heading (optional `{id="key"}`) + 2-6 `- [option-id] Label {recommended}` items (2-space indented detail) -> `choices`.
+- `--findings FILE`: findings array or `{"acs":["..."],"findings":[{"id","severity","path","line","title","detail"}]}`.
+- Critical paths: `critical_paths` globs in `docs/agents/review-rules.json`.
 
-Use standard CommonMark/GFM. Two optional Markdown conventions unlock interactive UI features:
+## Result JSON
 
-- **Native Mermaid SVG diagrams:** standard fenced ```` ```mermaid ```` (`flowchart LR`/`TD`, `sequenceDiagram`) renders offline as inline SVG (optional trailing `!`, `?`, `+` markers add critical/risk/change emphasis).
-- **Clickable decision choices:** a heading (optional `{id="key"}`) followed by 2 to 6 `- [option-id] Label {recommended}` items (with optional 2-space indented detail lines below each item) renders an interactive choice card returned under `choices`.
-
-## Optional structured inputs
-
-- **`--findings FILE` JSON:** accepts a findings array or `{ "acs": ["..."], "findings": [{ "id": "F-1", "severity": "high|medium|low|info", "path": "file.go", "line": 42, "title": "...", "detail": "..." }] }`.
-- **Critical-path rules:** `lavagna review` automatically reads optional `critical_paths` globs from `docs/agents/review-rules.json` alongside its built-in path heuristics.
-
-## Handling the JSON result
-
-Parse the single `stdout` JSON line (`lavagna`: `"review"`, `"cancelled"`, or `"timeout"`):
-
-- Honor `verdict` (`approve`, `changes`, `comment`) and any overall `note`; treat `"tag": "drift"` notes as high-priority scope corrections before editing further.
-- Act on anchored items in `diff` (`path`, `side`, `lines`, `tag`, `comment`), `doc` (`file`, `lines`, `quote`, `tag`, `comment`), `choices`, `pick`, `findings`, and `acs`.
-- When `visual[].crop` contains a PNG file path, read or inspect that cropped image before applying visual edits.
-
-Completion: the command returned a parsed JSON outcome and every user decision and anchored annotation is reflected in the next action or reply.
+- Act on `verdict` (`approve`, `changes`, `comment`), `note`, `diff`, `doc`, `choices`, `pick`, `picks`, `findings`, and `acs`.
+- Treat `"tag":"drift"` as high-priority scope correction before further edits; inspect any `visual[].crop` PNG path before applying visual edits.

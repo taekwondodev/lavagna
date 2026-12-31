@@ -55,7 +55,7 @@ func loadVisuals(cwd string, targets []string) ([]VisualItem, map[string]*FrameB
 		nextID = 1
 	)
 
-	addImageOrSVG := func(absPath, displayName string) error {
+	addImageOrSVG := func(absPath, displayName, group string) error {
 		info, err := os.Lstat(absPath)
 		if err != nil {
 			return err
@@ -89,16 +89,17 @@ func loadVisuals(cwd string, targets []string) ([]VisualItem, map[string]*FrameB
 		nextID++
 		assets[id] = VisualAsset{Path: absPath, ContentType: ct, Data: b}
 		items = append(items, VisualItem{
-			ID:   id,
-			Name: filepath.Base(displayName),
-			Path: displayName,
-			Kind: kind,
-			URL:  "visual/" + id,
+			ID:    id,
+			Name:  filepath.Base(displayName),
+			Path:  displayName,
+			Kind:  kind,
+			URL:   "visual/" + id,
+			Group: group,
 		})
 		return nil
 	}
 
-	addSingleHTML := func(absPath, displayName string) error {
+	addSingleHTML := func(absPath, displayName, group string) error {
 		info, err := os.Lstat(absPath)
 		if err != nil {
 			return err
@@ -130,11 +131,12 @@ func loadVisuals(cwd string, targets []string) ([]VisualItem, map[string]*FrameB
 			Path:     displayName,
 			Kind:     "html",
 			FrameURL: "/f/" + key + "/" + (&url.URL{Path: entry}).EscapedPath(),
+			Group:    group,
 		})
 		return nil
 	}
 
-	addHTMLBundle := func(dir, entryRel, displayName string) error {
+	addHTMLBundle := func(dir, entryRel, displayName, group string) error {
 		files := map[string]VisualAsset{}
 		totalBytes := 0
 		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, werr error) error {
@@ -197,9 +199,21 @@ func loadVisuals(cwd string, targets []string) ([]VisualItem, map[string]*FrameB
 			Path:     displayName,
 			Kind:     "html",
 			FrameURL: "/f/" + key + "/" + (&url.URL{Path: entryRel}).EscapedPath(),
+			Group:    group,
 		})
 		return nil
 	}
+
+	type targetSpec struct {
+		abs          string
+		disp         string
+		info         os.FileInfo
+		isVariantDir bool
+		group        string
+	}
+	specs := make([]targetSpec, 0, len(targets))
+	variantDirCount := 0
+	baseCounts := map[string]int{}
 
 	for _, abs := range targets {
 		info, err := os.Lstat(abs)
@@ -210,35 +224,114 @@ func loadVisuals(cwd string, targets []string) ([]VisualItem, map[string]*FrameB
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, nil, nil, fmt.Errorf("symlinks are not allowed as visual targets: %q", disp)
 		}
+		isVariantDir := false
 		if info.IsDir() {
-			// If directory has index.html, treat as an interactive HTML bundle.
-			if idx, err := os.Lstat(filepath.Join(abs, "index.html")); err == nil && idx.Mode().IsRegular() {
-				if err := addHTMLBundle(abs, "index.html", disp); err != nil {
+			idx, err := os.Lstat(filepath.Join(abs, "index.html"))
+			if err != nil || !idx.Mode().IsRegular() {
+				isVariantDir = true
+				variantDirCount++
+				baseCounts[filepath.Base(abs)]++
+			}
+		}
+		specs = append(specs, targetSpec{abs: abs, disp: disp, info: info, isVariantDir: isVariantDir})
+	}
+
+	grouped := variantDirCount >= 2
+	if grouped {
+		usedGroups := map[string]bool{}
+		for i := range specs {
+			if !specs[i].isVariantDir {
+				continue
+			}
+			name := filepath.Base(specs[i].abs)
+			if name == "." || name == string(filepath.Separator) || baseCounts[name] > 1 {
+				name = filepath.ToSlash(specs[i].disp)
+			}
+			if usedGroups[name] {
+				base := name
+				for n := 2; usedGroups[name]; n++ {
+					name = fmt.Sprintf("%s#%d", base, n)
+				}
+			}
+			specs[i].group = name
+			usedGroups[name] = true
+		}
+		looseGroup := "Other"
+		for usedGroups[looseGroup] {
+			looseGroup += "+"
+		}
+		for i := range specs {
+			if !specs[i].isVariantDir {
+				specs[i].group = looseGroup
+			}
+		}
+	}
+
+	for _, sp := range specs {
+		abs, disp, info, group := sp.abs, sp.disp, sp.info, sp.group
+		if info.IsDir() {
+			if !sp.isVariantDir {
+				// Directory has index.html: treat as one interactive HTML bundle.
+				if err := addHTMLBundle(abs, "index.html", disp, group); err != nil {
 					return nil, nil, nil, err
 				}
 				continue
 			}
-			// Otherwise load all images/SVGs inside the directory in deterministic order.
+			// Otherwise load visual options inside the directory in deterministic order:
+			// HTML files, images/SVGs, and child bundle directories containing index.html.
 			entries, err := os.ReadDir(abs)
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			var found []string
+			type dirOption struct {
+				name     string
+				fullPath string
+				kind     string // "html", "image", "bundle"
+			}
+			var found []dirOption
 			for _, e := range entries {
-				if e.IsDir() {
+				name := e.Name()
+				if strings.HasPrefix(name, ".") || name == "node_modules" {
 					continue
 				}
-				ext := strings.ToLower(filepath.Ext(e.Name()))
-				if ext == ".svg" || imageMIMEByExt[ext] != "" {
-					found = append(found, filepath.Join(abs, e.Name()))
+				full := filepath.Join(abs, name)
+				if e.Type()&os.ModeSymlink != 0 {
+					return nil, nil, nil, fmt.Errorf("symlinks are not allowed in visual directory %q", disp)
+				}
+				if e.IsDir() {
+					idx, err := os.Lstat(filepath.Join(full, "index.html"))
+					if err == nil && idx.Mode()&os.ModeSymlink != 0 {
+						return nil, nil, nil, fmt.Errorf("symlinks are not allowed in visual directory %q", disp)
+					}
+					if err == nil && idx.Mode().IsRegular() {
+						found = append(found, dirOption{name: name, fullPath: full, kind: "bundle"})
+					}
+					continue
+				}
+				ext := strings.ToLower(filepath.Ext(name))
+				switch {
+				case ext == ".html" || ext == ".htm":
+					found = append(found, dirOption{name: name, fullPath: full, kind: "html"})
+				case ext == ".svg" || imageMIMEByExt[ext] != "":
+					found = append(found, dirOption{name: name, fullPath: full, kind: "image"})
 				}
 			}
-			slices.Sort(found)
+			slices.SortFunc(found, func(a, b dirOption) int { return strings.Compare(a.name, b.name) })
 			if len(found) == 0 {
-				return nil, nil, nil, fmt.Errorf("directory %q contains no index.html, images, or SVGs", disp)
+				return nil, nil, nil, fmt.Errorf("directory %q contains no index.html, HTML files, images, or SVGs", disp)
 			}
-			for _, f := range found {
-				if err := addImageOrSVG(f, displayPath(cwd, "", f)); err != nil {
+			for _, opt := range found {
+				optDisp := displayPath(cwd, "", opt.fullPath)
+				var err error
+				switch opt.kind {
+				case "bundle":
+					err = addHTMLBundle(opt.fullPath, "index.html", optDisp, group)
+				case "html":
+					err = addSingleHTML(opt.fullPath, optDisp, group)
+				default:
+					err = addImageOrSVG(opt.fullPath, optDisp, group)
+				}
+				if err != nil {
 					return nil, nil, nil, err
 				}
 			}
@@ -247,12 +340,12 @@ func loadVisuals(cwd string, targets []string) ([]VisualItem, map[string]*FrameB
 
 		ext := strings.ToLower(filepath.Ext(abs))
 		if ext == ".html" || ext == ".htm" {
-			if err := addSingleHTML(abs, disp); err != nil {
+			if err := addSingleHTML(abs, disp, group); err != nil {
 				return nil, nil, nil, err
 			}
 			continue
 		}
-		if err := addImageOrSVG(abs, disp); err != nil {
+		if err := addImageOrSVG(abs, disp, group); err != nil {
 			return nil, nil, nil, err
 		}
 	}

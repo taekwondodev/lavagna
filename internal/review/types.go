@@ -180,6 +180,7 @@ type Result struct {
 	Choices  map[string]string          `json:"choices,omitempty"`
 	Visual   []VisualPin                `json:"visual,omitempty"`
 	Pick     string                     `json:"pick,omitempty"`
+	Picks    map[string]string          `json:"picks,omitempty"`
 	Findings map[string]FindingDecision `json:"findings,omitempty"`
 	ACs      map[string]string          `json:"acs,omitempty"`
 }

@@ -12,6 +12,7 @@ lavagna spec docs/spec.md              # Markdown inline annotation
 cat brief.md | lavagna spec            # Markdown from stdin
 lavagna view before.png after.png      # Visual comparison canvas
 lavagna view ./prototype-dir           # Sandboxed HTML prototype + viewport presets
+lavagna view ./fork-1 ./fork-2         # Multi-fork visual choices in one run
 ```
 
 `lavagna` requires no session environment variables and no `close` command. Press `Ctrl/⌘+Enter` (or click the send button: **Approve & send**, **Request changes & send**, or **Send comments**) to send the compact JSON batch and terminate the process cleanly. Click **Cancel review** (or press `Ctrl+C` in the terminal) to emit `{"lavagna":"cancelled"}`; when notes, choices, or decisions are staged, the button first asks **Discard N notes?** (or **Discard N items?** when choices or decisions are included) and needs a second click; Esc or clicking anywhere else keeps your work. Acceptance-criterion statuses loaded with `--findings` do not count as staged work. Pass `--within 10m` when running inside a bounded shell tool timeout to emit `{"lavagna":"timeout"}` cleanly instead of being killed.
@@ -47,11 +48,12 @@ Frequent actions stay within one or two clicks: approve with no notes (1, or `Ct
 
 ## Visual & UI canvas
 
-`lavagna view` accepts PNG, JPEG, WebP, GIF, SVG, HTML files, or directories (with `index.html` or image sets):
+`lavagna view` accepts PNG, JPEG, WebP, GIF, SVG, HTML files, or directories (a directory with `index.html` loads as one HTML bundle; a directory without `index.html` loads its HTML files, images, SVGs, and child `index.html` bundles as options):
 
 - Switch between **Side by side**, **Single**, **Slider** (before/after wipe), and **Flip** (`Space`).
 - Switch backdrops (**Checkerboard**, **Light**, **Dark**) and responsive HTML viewport presets (`Auto`, `390px`, `768px`, `1280px`).
 - Click **Choose this** on a variant to return it as `"pick"`.
+- Pass 2+ option directories (`lavagna view ./fork-1 ./fork-2`, or mixed via `lavagna review`) to compare independent forks in one run: a fork bar switches between boards (with `★` on chosen forks and a **Next** jump), each with its own **Choose this** returned under `"picks"`.
 - Click on an image/SVG (or enable **Pin on page** for HTML frames) to drop a numbered spatial pin. Pins on images/SVGs automatically capture a cropped PNG around the clicked point and return its host path in `"crop"`.
 
 ## Keyboard shortcuts
@@ -91,6 +93,7 @@ With annotations, findings, ACs, grilling choices, or visual pins:
   "choices": {"storage": "oneshot"},
   "visual": [{"target": "after.png", "x": 0.5, "y": 0.4, "comment": "Align button", "crop": "/tmp/lavagna-crops-.../pin-1.png"}],
   "pick": "after.png",
+  "picks": {"escape-hatch": "escape-hatch/1b.html", "feedback-ui": "feedback-ui/2d.html"},
   "findings": {"F-1": {"decision": "waive", "note": "Accepted for v2"}},
   "acs": {"AC-1": "pass"}
 }

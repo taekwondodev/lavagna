@@ -17,7 +17,7 @@ Building requires the Go version in [`go.mod`](go.mod). `make uninstall` removes
 ```sh
 lavagna review [flags] [target...]   # Smart default: Git diff, .md spec, visual, or mixed tabs
 lavagna spec   [flags] [file.md...]  # Annotate Markdown spec / ADR / grilling doc (or stdin)
-lavagna view   [flags] <path...>     # Visual & UI canvas for images, SVG, HTML, or dirs
+lavagna view   [flags] <path...>     # Visual & UI canvas (images, SVG, HTML, bundle dir, or 1 dir/fork)
 ```
 
 All commands are **one-shot**: open in Rex/browser, inspect and annotate, press `Ctrl+Enter` to emit one compact JSON line on `stdout`, and exit automatically.

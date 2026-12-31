@@ -244,6 +244,7 @@ type submitBody struct {
 	Choices  map[string]string                 `json:"choices"`
 	Visual   []review.VisualPin                `json:"visual"`
 	Pick     string                            `json:"pick"`
+	Picks    map[string]string                 `json:"picks"`
 	Findings map[string]review.FindingDecision `json:"findings"`
 	ACs      map[string]string                 `json:"acs"`
 }
@@ -379,6 +380,19 @@ func buildCompactResult(in submitBody, visual []review.VisualPin) review.Result 
 			c.Tag = ""
 		}
 		res.Doc = append(res.Doc, c)
+	}
+	if len(in.Picks) > 0 {
+		clean := map[string]string{}
+		for k, v := range in.Picks {
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k != "" && v != "" {
+				clean[k] = v
+			}
+		}
+		if len(clean) > 0 {
+			res.Picks = clean
+		}
 	}
 	if len(in.Choices) > 0 {
 		clean := map[string]string{}

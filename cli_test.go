@@ -612,3 +612,138 @@ func TestRexIgnoresUntrustedContextAndRedactsErrors(t *testing.T) {
 		t.Fatalf("failing rex stderr leaked into lavagna output:\nstdout=%s\nstderr=%s", stdout.String(), stderrText)
 	}
 }
+
+func TestMultiForkVisualCLIAndSymlinkRejection(t *testing.T) {
+	dir := t.TempDir()
+	fork1 := filepath.Join(dir, "1-escape-hatch")
+	fork2 := filepath.Join(dir, "2-feedback-ui")
+	bundleOpt := filepath.Join(fork1, "1c-bundle")
+	for _, d := range []string{fork1, fork2, bundleOpt} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p, body := range map[string]string{
+		filepath.Join(fork1, "1a.html"):       "<!doctype html><html><body>1A</body></html>",
+		filepath.Join(fork1, "1b.html"):       "<!doctype html><html><body>1B</body></html>",
+		filepath.Join(bundleOpt, "index.html"): "<!doctype html><html><body>1C Bundle</body></html>",
+		filepath.Join(fork2, "2a.html"):       "<!doctype html><html><body>2A</body></html>",
+		filepath.Join(fork2, "2b.html"):       "<!doctype html><html><body>2B</body></html>",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Symlink inside a visual directory must be rejected.
+	symDir := filepath.Join(dir, "bad-fork")
+	if err := os.MkdirAll(symDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(fork1, "1a.html"), filepath.Join(symDir, "link.html")); err != nil {
+		t.Fatal(err)
+	}
+	symCmd := exec.Command(testBinary, "view", symDir)
+	symCmd.Dir = dir
+	symCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "BROWSER=true"}
+	if out, err := symCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "symlinks are not allowed") {
+		t.Fatalf("expected symlink rejection inside visual dir, err=%v out=%s", err, string(out))
+	}
+
+	// Run real multi-fork `lavagna view ./1-escape-hatch ./2-feedback-ui`.
+	cmd := exec.Command(testBinary, "view", "./1-escape-hatch", "./2-feedback-ui")
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "BROWSER=true"}
+	var stdout bytes.Buffer
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stderrR.Close()
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderrW
+	if err := cmd.Start(); err != nil {
+		stderrW.Close()
+		t.Fatal(err)
+	}
+	stderrW.Close()
+	defer func() { _ = cmd.Process.Kill() }()
+
+	urlCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stderrR)
+		for sc.Scan() {
+			if idx := strings.Index(sc.Text(), "http://127.0.0.1:"); idx >= 0 {
+				urlCh <- strings.TrimSpace(sc.Text()[idx:])
+				return
+			}
+		}
+		urlCh <- ""
+	}()
+
+	var pageURL string
+	select {
+	case pageURL = <-urlCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for lavagna URL")
+	}
+	if pageURL == "" {
+		t.Fatal("lavagna did not emit a loopback URL")
+	}
+
+	resp, err := http.Get(pageURL + "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data struct {
+		Token   string `json:"token"`
+		Payload struct {
+			Visuals []struct {
+				Name  string `json:"name"`
+				Path  string `json:"path"`
+				Group string `json:"group"`
+			} `json:"visuals"`
+		} `json:"payload"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(data.Payload.Visuals) != 5 {
+		t.Fatalf("expected 5 visual items (3 in fork1 + 2 in fork2), got %+v", data.Payload.Visuals)
+	}
+	if data.Payload.Visuals[0].Group != "1-escape-hatch" || data.Payload.Visuals[2].Name != "1c-bundle" || data.Payload.Visuals[3].Group != "2-feedback-ui" {
+		t.Fatalf("unexpected grouped visual items: %+v", data.Payload.Visuals)
+	}
+
+	origin := strings.Split(pageURL, "/s/")[0]
+	body := `{"verdict":"approve","picks":{"1-escape-hatch":"1-escape-hatch/1b.html","2-feedback-ui":"2-feedback-ui/2b.html"}}`
+	req, _ := http.NewRequest("POST", pageURL+"submit", strings.NewReader(body))
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Lavagna-Token", data.Token)
+	subResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subResp.Body.Close()
+	if subResp.StatusCode != http.StatusOK {
+		t.Fatalf("submit status=%d, want 200", subResp.StatusCode)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("lavagna view failed: %v\nstdout=%s", err, stdout.String())
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &got); err != nil {
+		t.Fatalf("invalid stdout JSON %q: %v", stdout.String(), err)
+	}
+	if _, hasPick := got["pick"]; hasPick {
+		t.Fatalf("expected single pick omitted in multi-fork output, got %s", stdout.String())
+	}
+	picks, ok := got["picks"].(map[string]any)
+	if !ok || picks["1-escape-hatch"] != "1-escape-hatch/1b.html" || picks["2-feedback-ui"] != "2-feedback-ui/2b.html" {
+		t.Fatalf("unexpected multi-fork picks JSON: %s", stdout.String())
+	}
+}

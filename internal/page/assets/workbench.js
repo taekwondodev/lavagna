@@ -58,6 +58,8 @@
     activeFileIdx: 0,
     activeDocIdx: 0,
     activeVisualIdx: 0,
+    activeVisualGroupIdx: 0,
+    visualGroupActiveIdx: {}, // groupId -> active index within that group
     visualMode: "single", // single | side-by-side | slider | toggle
     visualBg: "checker", // checker | light | dark
     visualViewport: "auto", // auto | 390 | 768 | 1280
@@ -72,6 +74,7 @@
     choices: {},
     visualPins: [], // {id, target, x, y, tag, comment, crop}
     pick: "",
+    picks: {}, // groupId -> visual.path (used when visuals have 2+ groups)
     findingDecisions: {}, // id -> {decision, note}
     acStatus: {}, // id -> pass|fail|na
     diffFilesByPath: new Map(), // path -> DiffFile
@@ -206,7 +209,7 @@
 
       const tabs = availableTabs();
       state.activeTab = tabs[0]?.id || "diff";
-      if ((state.payload.visuals || []).length >= 2) {
+      if (activeVisuals().length >= 2 || visualGroups().some((g) => g.items.length >= 2)) {
         state.visualMode = "side-by-side";
       }
       if (window.innerWidth <= 820) state.sidebarOpen = false;
@@ -779,8 +782,24 @@
         const idx = (state.payload.docs || []).findIndex((d) => d.path === draft.file);
         if (idx >= 0) state.activeDocIdx = idx;
       } else if (kind === "pinComposer") {
-        const idx = (state.payload.visuals || []).findIndex((v) => v.path === draft.target);
-        if (idx >= 0) state.activeVisualIdx = idx;
+        if (state.visualMode === "slider") state.visualMode = "side-by-side";
+        const all = state.payload.visuals || [];
+        const hit = all.find((v) => v.path === draft.target);
+        if (hit && isGroupedVisuals()) {
+          const groups = visualGroups();
+          const gIdx = groups.findIndex((g) => g.id === hit.group);
+          if (gIdx >= 0) {
+            state.activeVisualGroupIdx = gIdx;
+            const iIdx = groups[gIdx].items.findIndex((v) => v.path === draft.target);
+            if (iIdx >= 0) {
+              state.activeVisualIdx = iIdx;
+              state.visualGroupActiveIdx[groups[gIdx].id] = iIdx;
+            }
+          }
+        } else {
+          const idx = all.findIndex((v) => v.path === draft.target);
+          if (idx >= 0) state.activeVisualIdx = idx;
+        }
       }
       openComposer(kind, draft);
       const tab = COMPOSER_TAB[kind];
@@ -812,50 +831,114 @@
 
   // ---------- Visuals ----------
 
+  function visualGroups() {
+    const visuals = state.payload?.visuals || [];
+    const groups = [];
+    const byId = new Map();
+    for (const v of visuals) {
+      if (!v.group) continue;
+      let g = byId.get(v.group);
+      if (!g) {
+        g = { id: v.group, items: [] };
+        byId.set(v.group, g);
+        groups.push(g);
+      }
+      g.items.push(v);
+    }
+    return groups.length >= 2 ? groups : [];
+  }
+
+  function isGroupedVisuals() {
+    return visualGroups().length >= 2;
+  }
+
+  function activeVisualGroup() {
+    const groups = visualGroups();
+    if (!groups.length) return null;
+    const idx = Math.max(0, Math.min(groups.length - 1, state.activeVisualGroupIdx));
+    return groups[idx];
+  }
+
+  function activeVisuals() {
+    const g = activeVisualGroup();
+    return g ? g.items : (state.payload?.visuals || []);
+  }
+
+  function groupSiblings(v) {
+    if (!isGroupedVisuals()) return state.payload?.visuals || [];
+    const g = visualGroups().find((x) => x.id === v.group);
+    return g ? g.items : [v];
+  }
+
+  function isVisualPicked(v) {
+    return isGroupedVisuals() ? state.picks[v.group] === v.path : state.pick === v.path;
+  }
+
   function renderVisualsView(pane) {
     pane.innerHTML = "";
     const visuals = state.payload.visuals || [];
+    const groups = visualGroups();
+    const grouped = groups.length >= 2;
+    if (grouped && (state.activeVisualGroupIdx < 0 || state.activeVisualGroupIdx >= groups.length)) {
+      state.activeVisualGroupIdx = 0;
+    }
     const layout = el("div", { class: "split-layout" });
 
     const sidebar = el("aside", { class: "side-panel padded" + (state.sidebarOpen ? "" : " collapsed"), id: "vis-sidebar" });
+    const vListTitle = el("div", { class: "doc-section-title", text: "Visuals (" + activeVisuals().length + ")" });
     const vList = el("div", { class: "stack" });
     const pinList = el("div", { class: "stack" });
     const pinCountTitle = el("div", { class: "doc-section-title", text: "Pinned notes (" + state.visualPins.length + ")" });
 
-    sidebar.appendChild(el("div", {}, [
-      el("div", { class: "doc-section-title", text: "Visuals (" + visuals.length + ")" }),
-      vList,
-    ]));
+    sidebar.appendChild(el("div", {}, [vListTitle, vList]));
     sidebar.appendChild(el("div", {}, [pinCountTitle, pinList]));
     layout.appendChild(sidebar);
 
     const main = el("div", { class: "main-pane" });
-    const hasImagesForSlider = visuals.length >= 2 && visuals[0].kind !== "html" && visuals[1].kind !== "html";
-    const hasHTML = visuals.some((v) => v.kind === "html");
+
+    let forkBar = null;
+    let forkTabs = null;
+    let forkProgress = null;
+    let nextForkBtn = null;
+    if (grouped) {
+      forkTabs = el("div", { class: "seg vis-fork-tabs", role: "tablist", "aria-label": "Forks" });
+      forkProgress = el("span", { class: "vis-fork-progress" });
+      nextForkBtn = el("button", {
+        type: "button",
+        class: "secondary-btn compact vis-next-fork-btn",
+        onclick: jumpNextUnpickedFork,
+      });
+      forkBar = el("div", { class: "vis-fork-bar", id: "vis-fork-bar", role: "region", "aria-label": "Visual forks" }, [
+        forkTabs,
+        el("div", { class: "vis-fork-right" }, [forkProgress, nextForkBtn]),
+      ]);
+      main.appendChild(forkBar);
+    }
+
     const sideToggleBtn = sideToggle("list");
 
-    const modeSeg = visuals.length >= 2 ? segButtons(state.visualMode, [
+    const modeSeg = segButtons(state.visualMode, [
       ["side-by-side", "Side by side", "Show all variants next to each other"],
       ["single", "Single", "Show one variant at a time"],
-      hasImagesForSlider && ["slider", "Slider", "Wipe between the first two images"],
+      ["slider", "Slider", "Wipe between the first two images"],
       ["toggle", "Flip", "Flip between variants with Space"],
-    ], (id) => setVisualMode(id), "vis-modes") : null;
+    ], (id) => setVisualMode(id), "vis-modes");
 
-    const viewportSeg = hasHTML ? segButtons(state.visualViewport, [
+    const viewportSeg = segButtons(state.visualViewport, [
       ["auto", "Auto", "Fit the page to the available width"],
       ["390", "390px", "Phone width"],
       ["768", "768px", "Tablet width"],
       ["1280", "1280px", "Desktop width"],
-    ], (id) => setVisualViewport(id), "vis-widths") : null;
+    ], (id) => setVisualViewport(id), "vis-widths");
 
-    const pinModeBtn = hasHTML ? el("button", {
+    const pinModeBtn = el("button", {
       type: "button",
       class: "mini-pill pin-mode" + (state.htmlPinMode ? " on" : ""),
       "aria-pressed": String(state.htmlPinMode),
       title: "When on, clicking the page pins a note instead of using the page",
       text: "Pin on page",
       onclick: () => setHtmlPinMode(!state.htmlPinMode),
-    }) : null;
+    });
 
     const bgSeg = segButtons(state.visualBg, [
       ["checker", "Checkerboard", "Checkerboard backdrop (shows transparency)"],
@@ -881,9 +964,14 @@
     visualsView = {
       sidebar,
       sideToggleBtn,
+      vListTitle,
       vList,
       pinList,
       pinCountTitle,
+      forkBar,
+      forkTabs,
+      forkProgress,
+      nextForkBtn,
       modeSeg,
       viewportSeg,
       pinModeBtn,
@@ -892,9 +980,11 @@
       stage,
       grid,
       sliderCard: null,
-      hasImagesForSlider,
+      sliderPairKey: "",
+      hasImagesForSlider: false,
       stageMode: "",
       stageIdx: -1,
+      stageGroupIdx: -1,
       hintGen: 0,
       lastScrollAt: 0,
       cards: new Map(),
@@ -917,10 +1007,119 @@
     });
     grid.appendChild(gridFrag);
 
+    syncVisualForkBar();
+    syncVisualToolbarForActiveGroup();
     buildVisualSidebarList();
     syncVisualsStage();
     syncVisualsAnnotations();
     focusVisualComposer();
+  }
+
+  function selectVisualGroup(idx) {
+    const groups = visualGroups();
+    if (!groups.length) return;
+    const norm = Math.max(0, Math.min(groups.length - 1, idx));
+    if (norm === state.activeVisualGroupIdx) return;
+
+    const draft = state.pinComposer;
+    if (draft) {
+      state.pinComposer = null;
+      syncVisualsAnnotations();
+    }
+
+    const prevGroup = groups[state.activeVisualGroupIdx];
+    if (prevGroup) state.visualGroupActiveIdx[prevGroup.id] = state.activeVisualIdx;
+
+    state.activeVisualGroupIdx = norm;
+    const nextGroup = groups[norm];
+    const saved = state.visualGroupActiveIdx[nextGroup.id];
+    state.activeVisualIdx = typeof saved === "number" && saved >= 0 && saved < nextGroup.items.length ? saved : 0;
+
+    if (visualsView) {
+      syncVisualForkBar();
+      syncVisualToolbarForActiveGroup();
+      buildVisualSidebarList();
+      syncVisualsStage();
+      syncVisualsAnnotations();
+      visualsView.stage.scrollTop = 0;
+    }
+    updateFooter();
+    if (draft && (draft.text || "").trim()) offerDraftUndo({ kind: "pinComposer", draft });
+  }
+
+  function jumpNextUnpickedFork() {
+    const groups = visualGroups();
+    if (!groups.length) return;
+    const n = groups.length;
+    for (let step = 1; step <= n; step++) {
+      const idx = (state.activeVisualGroupIdx + step) % n;
+      if (groups[idx].items.length >= 2 && !state.picks[groups[idx].id]) {
+        selectVisualGroup(idx);
+        return;
+      }
+    }
+  }
+
+  function syncVisualForkBar() {
+    if (!visualsView || !visualsView.forkBar) return;
+    const groups = visualGroups();
+    visualsView.forkTabs.innerHTML = "";
+    groups.forEach((g, idx) => {
+      const active = idx === state.activeVisualGroupIdx;
+      const picked = Boolean(state.picks[g.id]);
+      const children = [];
+      if (picked) children.push(el("span", { class: "fork-star", "aria-hidden": "true", text: "★" }));
+      children.push(el("span", { class: "fork-name", text: g.id }));
+      children.push(el("span", { class: "count", text: String(g.items.length) }));
+      visualsView.forkTabs.appendChild(el("button", {
+        type: "button",
+        role: "tab",
+        class: active ? "on" : "",
+        "aria-selected": String(active),
+        dataset: { group: g.id },
+        title: picked ? g.id + " (chosen: " + state.picks[g.id] + ")" : g.id + " (" + plural(g.items.length, "option", "options") + ")",
+        onclick: () => selectVisualGroup(idx),
+      }, children));
+    });
+
+    const pickable = groups.filter((g) => g.items.length >= 2);
+    const chosenCount = pickable.filter((g) => Boolean(state.picks[g.id])).length;
+    visualsView.forkProgress.hidden = pickable.length === 0;
+    visualsView.forkProgress.textContent = chosenCount + " of " + pickable.length + " chosen";
+
+    let nextIdx = -1;
+    for (let step = 1; step < groups.length; step++) {
+      const i = (state.activeVisualGroupIdx + step) % groups.length;
+      if (groups[i].items.length >= 2 && !state.picks[groups[i].id]) { nextIdx = i; break; }
+    }
+    if (nextIdx >= 0) {
+      visualsView.nextForkBtn.hidden = false;
+      visualsView.nextForkBtn.textContent = "Next: " + groups[nextIdx].id + " →";
+      visualsView.nextForkBtn.title = "Switch to " + groups[nextIdx].id;
+    } else {
+      visualsView.nextForkBtn.hidden = true;
+    }
+  }
+
+  function syncVisualToolbarForActiveGroup() {
+    if (!visualsView) return;
+    const vis = activeVisuals();
+    const hasImagesForSlider = vis.length >= 2 && vis[0].kind !== "html" && vis[1].kind !== "html";
+    const hasHTML = vis.some((v) => v.kind === "html");
+    visualsView.hasImagesForSlider = hasImagesForSlider;
+
+    if (visualsView.modeSeg) {
+      visualsView.modeSeg.hidden = vis.length < 2;
+      const sliderBtn = visualsView.modeSeg.querySelector('button[data-value="slider"]');
+      if (sliderBtn) sliderBtn.hidden = !hasImagesForSlider;
+    }
+    if (visualsView.viewportSeg) visualsView.viewportSeg.hidden = !hasHTML;
+    if (visualsView.pinModeBtn) visualsView.pinModeBtn.hidden = !hasHTML;
+
+    if (state.visualMode === "slider" && !hasImagesForSlider) {
+      state.visualMode = vis.length >= 2 ? "side-by-side" : "single";
+      updateSegActive(visualsView.modeSeg, state.visualMode);
+    }
   }
 
   function focusVisualComposer() {
@@ -950,9 +1149,11 @@
   }
 
   function flipVisual() {
-    const n = (state.payload?.visuals || []).length;
+    const n = activeVisuals().length;
     if (n < 2) return;
     state.activeVisualIdx = (state.activeVisualIdx + 1) % n;
+    const g = activeVisualGroup();
+    if (g) state.visualGroupActiveIdx[g.id] = state.activeVisualIdx;
     if (visualsView) {
       syncVisualsStage();
     } else {
@@ -1009,11 +1210,16 @@
     updateFooter();
   }
 
-  function toggleVisualPick(path) {
-    state.pick = state.pick === path ? "" : path;
+  function toggleVisualPick(v) {
+    if (isGroupedVisuals()) {
+      if (state.picks[v.group] === v.path) delete state.picks[v.group];
+      else state.picks[v.group] = v.path;
+    } else {
+      state.pick = state.pick === v.path ? "" : v.path;
+    }
     if (visualsView) {
-      visualsView.cards.forEach((rec, p) => {
-        const picked = state.pick === p;
+      visualsView.cards.forEach((rec) => {
+        const picked = isVisualPicked(rec.visual);
         rec.card.classList.toggle("picked", picked);
         if (rec.pickBtn) {
           rec.pickBtn.classList.toggle("on", picked);
@@ -1022,6 +1228,7 @@
           rec.pickBtn.textContent = picked ? "★ Chosen" : "☆ Choose this";
         }
       });
+      syncVisualForkBar();
       syncVisualSidebarList();
     }
     updateFooter();
@@ -1030,7 +1237,14 @@
   function syncVisualsStageIfNeeded() {
     if (!visualsView) return;
     const needIdx = state.visualMode === "single" || state.visualMode === "toggle";
-    if (visualsView.stageMode !== state.visualMode || (needIdx && visualsView.stageIdx !== state.activeVisualIdx)) {
+    if (
+      visualsView.stageGroupIdx !== state.activeVisualGroupIdx ||
+      visualsView.stageMode !== state.visualMode ||
+      (needIdx && visualsView.stageIdx !== state.activeVisualIdx)
+    ) {
+      syncVisualForkBar();
+      syncVisualToolbarForActiveGroup();
+      if (visualsView.stageGroupIdx !== state.activeVisualGroupIdx) buildVisualSidebarList();
       updateSegActive(visualsView.modeSeg, state.visualMode);
       syncVisualsStage();
     }
@@ -1038,15 +1252,20 @@
 
   function syncVisualsStage() {
     if (!visualsView) return;
-    const visuals = state.payload.visuals || [];
+    const visuals = activeVisuals();
+    const activeGroup = activeVisualGroup();
     const stage = visualsView.stage;
     visualsView.stageMode = state.visualMode;
     visualsView.stageIdx = state.activeVisualIdx;
+    visualsView.stageGroupIdx = state.activeVisualGroupIdx;
 
-    if (state.visualMode === "slider" && visualsView.hasImagesForSlider) {
+    if (state.visualMode === "slider" && visualsView.hasImagesForSlider && visuals.length >= 2) {
       visualsView.grid.hidden = true;
-      if (!visualsView.sliderCard) {
+      const pairKey = visuals[0].path + "\0" + visuals[1].path;
+      if (!visualsView.sliderCard || visualsView.sliderPairKey !== pairKey) {
+        if (visualsView.sliderCard && visualsView.sliderCard.isConnected) visualsView.sliderCard.remove();
         visualsView.sliderCard = renderSliderCard(visuals[0], visuals[1]);
+        visualsView.sliderPairKey = pairKey;
       }
       if (!visualsView.sliderCard.isConnected) {
         stage.appendChild(visualsView.sliderCard);
@@ -1059,14 +1278,16 @@
       const isSingle = state.visualMode !== "side-by-side" || visuals.length < 2;
       const showNext = state.visualMode === "toggle" && visuals.length >= 2;
       const activeIdx = visuals.length ? ((state.activeVisualIdx % visuals.length) + visuals.length) % visuals.length : 0;
+      const activePath = visuals[activeIdx]?.path || "";
       visualsView.grid.classList.toggle("single", isSingle);
-      visualsView.cardList.forEach((rec, idx) => {
-        const active = !isSingle || idx === activeIdx;
+      visualsView.cardList.forEach((rec) => {
+        const inGroup = !activeGroup || rec.visual.group === activeGroup.id;
+        const active = inGroup && (!isSingle || rec.visual.path === activePath);
         rec.card.classList.toggle("vis-inactive", !active);
         rec.card.inert = !active;
         if (active) rec.card.removeAttribute("aria-hidden");
         else rec.card.setAttribute("aria-hidden", "true");
-        if (rec.nextBtn) rec.nextBtn.hidden = !showNext;
+        if (rec.nextBtn) rec.nextBtn.hidden = !(inGroup && showNext);
       });
     }
     visualsView.hintGen++;
@@ -1075,7 +1296,9 @@
 
   function buildVisualSidebarList() {
     if (!visualsView) return;
-    const visuals = state.payload.visuals || [];
+    const visuals = activeVisuals();
+    const activeGroup = activeVisualGroup();
+    visualsView.vListTitle.textContent = (activeGroup ? activeGroup.id : "Visuals") + " (" + visuals.length + ")";
     visualsView.vList.innerHTML = "";
     visualsView.sidebarItems.clear();
     const frag = document.createDocumentFragment();
@@ -1086,6 +1309,7 @@
         class: "file-item" + (idx === state.activeVisualIdx ? " active" : ""),
         onclick: () => {
           state.activeVisualIdx = idx;
+          if (activeGroup) state.visualGroupActiveIdx[activeGroup.id] = idx;
           if (state.visualMode === "side-by-side") state.visualMode = "single";
           updateSegActive(visualsView.modeSeg, state.visualMode);
           syncVisualsStage();
@@ -1098,7 +1322,7 @@
           dirEl,
         ]),
       ]);
-      visualsView.sidebarItems.set(v.path, { btn, dirEl, cntTag: null, idx, path: v.path });
+      visualsView.sidebarItems.set(v.path, { btn, dirEl, cntTag: null, idx, path: v.path, visual: v });
       frag.appendChild(btn);
     });
     visualsView.vList.appendChild(frag);
@@ -1107,13 +1331,13 @@
 
   function syncVisualSidebarList() {
     if (!visualsView) return;
-    const visuals = state.payload.visuals || [];
+    const visuals = activeVisuals();
     const activeIdx = visuals.length ? ((state.activeVisualIdx % visuals.length) + visuals.length) % visuals.length : 0;
     const pinCounts = new Map();
     for (const p of state.visualPins) pinCounts.set(p.target, (pinCounts.get(p.target) || 0) + 1);
     visualsView.sidebarItems.forEach((entry) => {
       entry.btn.classList.toggle("active", entry.idx === activeIdx);
-      const wantDir = state.pick === entry.path ? "★ Chosen" : entry.path;
+      const wantDir = isVisualPicked(entry.visual) ? "★ Chosen" : entry.path;
       if (entry.dirEl.textContent !== wantDir) entry.dirEl.textContent = wantDir;
       const pins = pinCounts.get(entry.path) || 0;
       if (pins > 0) {
@@ -1312,13 +1536,13 @@
   }
 
   function renderVisualCard(v) {
-    const visuals = state.payload.visuals || [];
-    const picked = state.pick === v.path;
-    const card = el("article", { class: "vis-card" + (picked ? " picked" : ""), dataset: { visual: v.path } });
+    const siblings = groupSiblings(v);
+    const picked = isVisualPicked(v);
+    const card = el("article", { class: "vis-card" + (picked ? " picked" : ""), dataset: { visual: v.path, group: v.group || "" } });
 
     const actions = el("div", { class: "vis-card-actions" });
     let nextBtn = null;
-    if (visuals.length >= 2) {
+    if (siblings.length >= 2) {
       nextBtn = el("button", {
         type: "button",
         class: "ghost-btn compact vis-next-btn",
@@ -1329,14 +1553,14 @@
       actions.appendChild(nextBtn);
     }
     let pickBtn = null;
-    if (visuals.length >= 2) {
+    if (siblings.length >= 2) {
       pickBtn = el("button", {
         type: "button",
         class: "secondary-btn compact pick-btn" + (picked ? " on" : ""),
         "aria-pressed": String(picked),
         title: picked ? "Click to unchoose" : "Tell the agent this variant is the one to keep",
         text: picked ? "★ Chosen" : "☆ Choose this",
-        onclick: () => toggleVisualPick(v.path),
+        onclick: () => toggleVisualPick(v),
       });
       actions.appendChild(pickBtn);
     }
@@ -3535,7 +3759,7 @@
 
   function stagedCounts() {
     const notes = state.diffComments.length + state.docComments.length + state.visualPins.length;
-    const choices = Object.keys(state.choices).length + (state.pick ? 1 : 0);
+    const choices = Object.keys(state.choices).length + (state.pick ? 1 : 0) + Object.keys(state.picks).length;
     const findings = Object.keys(state.findingDecisions).length;
     const initial = state.acInitial || {};
     const acs = new Set([...Object.keys(state.acStatus), ...Object.keys(initial)].filter((id) => state.acStatus[id] !== initial[id])).size;
@@ -3572,14 +3796,18 @@
         : "Select text or hover a paragraph to comment, or approve and send.";
     }
     if (state.activeTab === "visuals") {
-      const visuals = state.payload.visuals || [];
+      const visuals = activeVisuals();
       if (visuals.length && visuals.every((v) => v.kind === "html") && !state.htmlPinMode) {
-        return "Turn on Pin on page, then click the page to pin a comment, or approve and send.";
+        return isGroupedVisuals()
+          ? "Pick an option in each fork with Choose this, or turn on Pin on page to comment."
+          : "Turn on Pin on page, then click the page to pin a comment, or approve and send.";
       }
       if (state.visualMode === "slider") {
         return "Slider compares the first two images. Switch to Side by side or Single to pin a comment.";
       }
-      return "Click the image to pin a comment, or approve and send.";
+      return isGroupedVisuals()
+        ? "Pick an option in each fork with Choose this, or click an image to pin a comment."
+        : "Click the image to pin a comment, or approve and send.";
     }
     if (state.payload.diff && (state.payload.diff.files || []).length === 0) {
       return "Nothing changed in this range. Approve and send, or cancel the review.";
@@ -3664,6 +3892,7 @@
           crop: p.crop || "",
         })),
         pick: state.pick,
+        picks: state.picks,
         findings: state.findingDecisions,
         acs: state.acStatus,
       };

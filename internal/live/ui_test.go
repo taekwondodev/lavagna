@@ -2174,3 +2174,189 @@ func TestHorizontalScrollAndSpecHeaderCleanup(t *testing.T) {
 		t.Fatalf("AC-1 failed: submitted doc comment lost full path: %+v", r.Doc)
 	}
 }
+
+func TestMultiForkVisualStepperBarAndPreservation(t *testing.T) {
+	t.Run("pure multi-fork preserves iframes, per-fork tools, and submits picks", func(t *testing.T) {
+		dir := t.TempDir()
+		f1 := filepath.Join(dir, "1-escape-hatch")
+		f2 := filepath.Join(dir, "2-feedback-ui")
+		if err := os.MkdirAll(f1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(f2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"1a.html", "1b.html", "1c.html"} {
+			html := fmt.Sprintf(`<!doctype html><html><body style="margin:0;padding:16px;background:#141a24;color:#eee"><h1>%s</h1></body></html>`, name)
+			if err := os.WriteFile(filepath.Join(f1, name), []byte(html), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(f2, "2a.png"), makeTestPNG(t, 220, 140, color.RGBA{30, 90, 160, 255}), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f2, "2b.png"), makeTestPNG(t, 220, 140, color.RGBA{40, 140, 110, 255}), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		bundle, err := review.Load(review.Request{
+			Mode:    review.ModeView,
+			Targets: []string{f1, f2},
+			Cwd:     dir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		u := openUI(t, bundle, uiOptions{width: 1280, height: 820, theme: "dark"})
+		p := u.p
+		p.WaitFor(`document.querySelector('#vis-fork-bar') !== null && document.querySelectorAll('.vis-fork-tabs button').length === 2`)
+		p.WaitFor(`document.querySelectorAll('.vis-card:not(.vis-inactive)').length === 3`)
+
+		// Verify initial Fork Stepper Bar state: 0 of 2 chosen, Next jump points to 2-feedback-ui, Slider hidden on HTML fork.
+		u.wantText(".vis-fork-progress", "0 of 2 chosen")
+		u.wantText(".vis-next-fork-btn", "Next: 2-feedback-ui →")
+		var initTools struct {
+			SliderHidden bool
+			WidthHidden  bool
+			PinHidden    bool
+		}
+		p.MustEval(`({
+			SliderHidden: document.querySelector('.vis-modes button[data-value="slider"]').hidden,
+			WidthHidden: document.querySelector('.vis-widths').hidden,
+			PinHidden: document.querySelector('.pin-mode').hidden,
+		})`, &initTools)
+		if !initTools.SliderHidden || initTools.WidthHidden || initTools.PinHidden {
+			t.Fatalf("unexpected HTML fork toolbar visibility: %+v", initTools)
+		}
+
+		// Record Fork 1 iframe DOM identity to prove switching forks never reloads or recreates iframes.
+		p.MustEval(`window.__f1Frame = document.querySelector('.vis-card[data-visual="1-escape-hatch/1b.html"] iframe.vis-frame')`, nil)
+
+		// Choose 1b.html in Fork 1 -> star appears on Fork 1 pill, progress updates, Cancel review arms Discard 1 item?.
+		u.click(`.vis-card[data-visual="1-escape-hatch/1b.html"] .pick-btn`)
+		p.WaitFor(`document.querySelector('.vis-fork-tabs button[data-group="1-escape-hatch"] .fork-star')?.textContent === '★'`)
+		u.wantText(".vis-fork-progress", "1 of 2 chosen")
+		u.click("#cancel-btn")
+		u.wantText("#cancel-btn", "Discard 1 item?")
+		p.Press("Escape", 0)
+		u.wantText("#cancel-btn", "Cancel review")
+
+		// Jump to Fork 2 (images) via Next button -> Fork 1 iframe stays alive, Slider appears, HTML controls hide.
+		u.click(".vis-next-fork-btn")
+		p.WaitFor(`document.querySelectorAll('.vis-card:not(.vis-inactive)').length === 2`)
+		var f2State struct {
+			FramePreserved bool
+			SliderHidden   bool
+			WidthHidden    bool
+			PinHidden      bool
+			NextHidden     bool
+		}
+		p.MustEval(`({
+			FramePreserved: window.__f1Frame.isConnected && document.querySelector('.vis-card[data-visual="1-escape-hatch/1b.html"] iframe.vis-frame') === window.__f1Frame,
+			SliderHidden: document.querySelector('.vis-modes button[data-value="slider"]').hidden,
+			WidthHidden: document.querySelector('.vis-widths').hidden,
+			PinHidden: document.querySelector('.pin-mode').hidden,
+			NextHidden: document.querySelector('.vis-next-fork-btn').hidden,
+		})`, &f2State)
+		if !f2State.FramePreserved || f2State.SliderHidden || !f2State.WidthHidden || !f2State.PinHidden || !f2State.NextHidden {
+			t.Fatalf("unexpected Fork 2 state after jump: %+v", f2State)
+		}
+
+		// Activate Slider on image Fork 2, then switch back to HTML Fork 1 -> automatically falls back from Slider.
+		u.click(`.vis-modes button[data-value="slider"]`)
+		p.WaitFor(`document.querySelector('.slider-wrap') !== null`)
+		u.click(`.vis-fork-tabs button[data-group="1-escape-hatch"]`)
+		p.WaitFor(`document.querySelector('.slider-wrap') === null && document.querySelectorAll('.vis-card:not(.vis-inactive)').length === 3`)
+
+		// Flip mode + Space cycles strictly within Fork 1's 3 options and preserves iframe identity.
+		u.click(`.vis-modes button[data-value="toggle"]`)
+		p.WaitFor(`document.querySelectorAll('.vis-card:not(.vis-inactive)').length === 1`)
+		p.Press(" ", 0)
+		p.WaitFor(`document.querySelector('.vis-card:not(.vis-inactive)').dataset.visual === '1-escape-hatch/1b.html'`)
+		u.click(`.vis-modes button[data-value="side-by-side"]`)
+
+		// Switch back to Fork 2, choose 2b.png -> 2 of 2 chosen, Next hidden, layout clean at 1280 and 480.
+		u.click(`.vis-fork-tabs button[data-group="2-feedback-ui"]`)
+		p.WaitFor(`document.querySelectorAll('.vis-card:not(.vis-inactive)').length === 2`)
+		u.click(`.vis-card[data-visual="2-feedback-ui/2b.png"] .pick-btn`)
+		p.WaitFor(`document.querySelector('.vis-fork-tabs button[data-group="2-feedback-ui"] .fork-star')?.textContent === '★'`)
+		u.wantText(".vis-fork-progress", "2 of 2 chosen")
+		u.assertLayout("multi-fork dark 1280")
+		p.Resize(480, 800, false)
+		u.assertLayout("multi-fork dark 480")
+
+		var frameStillAlive bool
+		p.MustEval(`window.__f1Frame.isConnected && document.querySelector('.vis-card[data-visual="1-escape-hatch/1b.html"] iframe.vis-frame') === window.__f1Frame`, &frameStillAlive)
+		if !frameStillAlive {
+			t.Fatal("Fork 1 iframe was recreated during multi-fork navigation")
+		}
+
+		u.click("#send-btn")
+		r := u.result().result
+		if r.Pick != "" {
+			t.Fatalf("expected empty single pick in multi-fork submit, got %q", r.Pick)
+		}
+		if r.Picks["1-escape-hatch"] != "1-escape-hatch/1b.html" || r.Picks["2-feedback-ui"] != "2-feedback-ui/2b.png" {
+			t.Fatalf("unexpected multi-fork picks: %+v", r.Picks)
+		}
+	})
+
+	t.Run("mixed spec and multi-fork visuals keep choices and picks isolated", func(t *testing.T) {
+		dir := t.TempDir()
+		specPath := filepath.Join(dir, "spec.md")
+		md := "# Plan\n\n## Feedback UI {id=\"feedback-ui\"}\n- [inline] Inline\n- [toast] Toast {recommended}\n"
+		if err := os.WriteFile(specPath, []byte(md), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f1 := filepath.Join(dir, "escape-hatch")
+		f2 := filepath.Join(dir, "feedback-ui")
+		if err := os.MkdirAll(f1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(f2, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for p, body := range map[string]string{
+			filepath.Join(f1, "1a.html"): "<!doctype html><html><body>1A</body></html>",
+			filepath.Join(f1, "1b.html"): "<!doctype html><html><body>1B</body></html>",
+			filepath.Join(f2, "2a.html"): "<!doctype html><html><body>2A</body></html>",
+			filepath.Join(f2, "2b.html"): "<!doctype html><html><body>2B</body></html>",
+		} {
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		bundle, err := review.Load(review.Request{
+			Mode:    review.ModeAuto,
+			Targets: []string{specPath, f1, f2},
+			Cwd:     dir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		u := openUI(t, bundle, uiOptions{width: 1280, height: 820, theme: "light"})
+		p := u.p
+		// Choose spec decision {id="feedback-ui"} -> "toast"
+		u.click(`.md-opt-btn[data-decision="feedback-ui"][data-option="toast"]`)
+		// Switch to Visuals tab, pick in both forks (including dir named "feedback-ui")
+		u.click(`#tabs button[data-tab="visuals"]`)
+		p.WaitFor(`document.querySelector('#vis-fork-bar') !== null`)
+		u.click(`.vis-card[data-visual="escape-hatch/1b.html"] .pick-btn`)
+		u.click(`.vis-next-fork-btn`)
+		p.WaitFor(`document.querySelector('.vis-card[data-visual="feedback-ui/2b.html"]:not(.vis-inactive)') !== null`)
+		u.click(`.vis-card[data-visual="feedback-ui/2b.html"] .pick-btn`)
+		u.assertLayout("mixed spec + multi-fork light 1280")
+
+		u.click("#send-btn")
+		r := u.result().result
+		if r.Choices["feedback-ui"] != "toast" {
+			t.Fatalf("spec choice overwritten or missing: %+v", r.Choices)
+		}
+		if r.Picks["escape-hatch"] != "escape-hatch/1b.html" || r.Picks["feedback-ui"] != "feedback-ui/2b.html" {
+			t.Fatalf("visual picks missing or wrong: %+v", r.Picks)
+		}
+	})
+}
