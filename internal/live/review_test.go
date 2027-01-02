@@ -649,3 +649,113 @@ func TestMarkdownAndDiffXSSSanitizationInBrowser(t *testing.T) {
 		t.Fatalf("XSS sanitization failed in live browser DOM: %+v", res)
 	}
 }
+
+func TestBenchWorkbenchNavigationNotesAndSubmitInBrowser(t *testing.T) {
+	u := openUI(t, benchBundle(), uiOptions{})
+	p := u.p
+
+	// 1. Hero SVG bars, dashed target line, winner badge, summary, and directional deltas.
+	p.WaitFor(`document.querySelectorAll('.bench-hero-svg .bench-bar').length === 5`)
+	u.wantText(".bench-winner", "Winner: v4")
+	u.wantText(".bench-summary", "Lower frame time across all runs; v4 hits the 60 fps target.")
+	u.wantText(".bench-target-label", "60 fps, 16.7 ms")
+	u.wantText(".bench-metric-sub", "Scroll the grid, ms")
+	u.wantText(`.bench-metric-row[data-metric="scroll"] .bench-delta.delta-good`, "-42%")
+	u.wantText(`.bench-metric-row[data-metric="pass"] .bench-delta.delta-good`, "+27%")
+	u.wantText(`.bench-metric-row[data-metric="memory"] .bench-delta.delta-bad`, "+18%")
+	u.wantText(`.bench-metric-row[data-metric="score"] .bench-delta.delta-neutral`, "+14%")
+
+	// 2. ArrowDown and clicking a metric row update the hero chart subtitle.
+	p.Press("ArrowDown", 0)
+	u.wantText(".bench-metric-sub", "Pass rate, %")
+	u.click(`.bench-metric-row[data-metric="memory"]`)
+	u.wantText(".bench-metric-sub", "Peak memory, MB")
+
+	// 3. Clicking a bar switches compare run; changing baseline select updates deltas.
+	p.MustEval(`document.querySelector('.bench-bar[data-run-id="v2"]').dispatchEvent(new MouseEvent('click', {bubbles: true}))`, nil)
+	u.wantText(".bench-cmp-name", "v2")
+	u.wantText(`.bench-metric-row[data-metric="scroll"] .bench-delta.delta-good`, "-13%")
+	p.MustEval(`(() => {
+		const sel = document.querySelector('.bench-base-select');
+		sel.value = 'v3';
+		sel.dispatchEvent(new Event('change', {bubbles: true}));
+	})()`, nil)
+	u.wantText(`.bench-metric-row[data-metric="scroll"] .bench-delta.delta-bad`, "+15%")
+
+	// Switch back to v1 vs v4 for cases checks.
+	p.MustEval(`(() => {
+		const sel = document.querySelector('.bench-base-select');
+		sel.value = 'v1';
+		sel.dispatchEvent(new Event('change', {bubbles: true}));
+		document.querySelector('.bench-bar[data-run-id="v4"]').dispatchEvent(new MouseEvent('click', {bubbles: true}));
+	})()`, nil)
+
+	// 4. Cases filter buttons (Flipped default -> Failed -> All).
+	var flippedCount, failedCount, allCount int
+	p.MustEval(`document.querySelectorAll('.bench-case-group').length`, &flippedCount)
+	if flippedCount != 2 {
+		t.Fatalf("flipped case count = %d, want 2", flippedCount)
+	}
+	u.click(`.bench-case-filters button[data-filter="failed"]`)
+	p.MustEval(`document.querySelectorAll('.bench-case-group').length`, &failedCount)
+	if failedCount != 1 {
+		t.Fatalf("failed case count = %d, want 1", failedCount)
+	}
+	u.click(`.bench-case-filters button[data-filter="all"]`)
+	p.MustEval(`document.querySelectorAll('.bench-case-group').length`, &allCount)
+	if allCount != 4 {
+		t.Fatalf("all case count = %d, want 4", allCount)
+	}
+
+	// 5. Add a bench note + Choose v4 + submit produces compact JSON (default fix tag omitted).
+	u.click(`.bench-metric-row[data-metric="scroll"] .bench-note-btn`)
+	p.WaitFor(`document.querySelector('.bench-row-composer textarea') === document.activeElement`)
+	p.Type("Looks great below 16.7ms")
+	u.click(".add-note-btn")
+	p.WaitFor(`document.querySelector('.bench-row-notes .comment-card') !== null`)
+	u.click(".bench-card-foot .pick-btn")
+	u.click("#send-btn")
+
+	out := u.result()
+	if out.cancelled {
+		t.Fatal("unexpected cancel")
+	}
+	r := out.result
+	if r.Verdict != "changes" || r.Pick != "v4" || len(r.Bench) != 1 {
+		t.Fatalf("unexpected result: %+v", r)
+	}
+	if r.Bench[0].Metric != "scroll" || r.Bench[0].Run != "v4" || r.Bench[0].Comment != "Looks great below 16.7ms" || r.Bench[0].Tag != "" {
+		t.Fatalf("unexpected bench comment: %+v", r.Bench[0])
+	}
+
+	// 6. XSS check: hostile strings in bench fields must not execute or inject HTML.
+	xss := `<img src=x onerror=window.__xss=1>`
+	xssBundle := &review.Bundle{
+		Payload: review.Payload{
+			Title: xss,
+			Bench: &review.BenchView{
+				Title:   xss,
+				Summary: xss,
+				Runs:    []review.BenchRun{{ID: "r1", Label: xss}, {ID: "r2", Label: "clean"}},
+				Metrics: []review.BenchMetric{{ID: "m1", Label: xss, Values: map[string]float64{"r1": 10, "r2": 8}}},
+				Cases:   []review.BenchCase{{ID: "c1", Label: xss, Status: map[string]string{"r1": "fail", "r2": "pass"}, Note: map[string]string{"r2": xss}}},
+			},
+		},
+		Frames: map[string]*review.FrameBundle{},
+		Assets: map[string]review.VisualAsset{},
+	}
+	ux := openUI(t, xssBundle, uiOptions{})
+	var xssRes struct {
+		XSS      string
+		ImgCount int
+		HasText  bool
+	}
+	ux.p.MustEval(`(() => ({
+		XSS: String(window.__xss || ''),
+		ImgCount: document.querySelectorAll('.bench-pane img').length,
+		HasText: (document.querySelector('.bench-title')?.textContent || '').includes('<img src=x')
+	}))()`, &xssRes)
+	if xssRes.XSS != "" || xssRes.ImgCount != 0 || !xssRes.HasText {
+		t.Fatalf("XSS probe failed on Benchmarks view: %+v", xssRes)
+	}
+}

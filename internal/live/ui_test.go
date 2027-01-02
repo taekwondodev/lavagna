@@ -128,6 +128,95 @@ func visualBundle(t *testing.T, w, h int) *review.Bundle {
 	return bundle
 }
 
+func benchBundle() *review.Bundle {
+	target16 := 16.7
+	target90 := 90.0
+	return &review.Bundle{
+		Payload: review.Payload{
+			Title:         "Bloom Grid Benchmark",
+			TitleExplicit: true,
+			Bench: &review.BenchView{
+				Title:    "Bloom grid",
+				Summary:  "Lower frame time across all runs; v4 hits the 60 fps target.",
+				Baseline: "v1",
+				Compare:  "v4",
+				Winner:   "v4",
+				Runs: []review.BenchRun{
+					{ID: "v1", Label: "v1"},
+					{ID: "v2", Label: "v2"},
+					{ID: "v3", Label: "v3"},
+					{ID: "v4", Label: "v4"},
+					{ID: "v5", Label: "v5"},
+				},
+				Metrics: []review.BenchMetric{
+					{
+						ID:          "scroll",
+						Label:       "Scroll the grid",
+						Unit:        "ms",
+						Better:      "lower",
+						Target:      &target16,
+						TargetLabel: "60 fps, 16.7 ms",
+						Values:      map[string]float64{"v1": 24.5, "v2": 21.2, "v3": 18.4, "v4": 14.1, "v5": 15.0},
+					},
+					{
+						ID:     "pass",
+						Label:  "Pass rate",
+						Unit:   "%",
+						Better: "higher",
+						Target: &target90,
+						Values: map[string]float64{"v1": 75, "v2": 80, "v3": 85, "v4": 95, "v5": 90},
+					},
+					{
+						ID:     "memory",
+						Label:  "Peak memory",
+						Unit:   "MB",
+						Better: "lower",
+						Values: map[string]float64{"v1": 120, "v2": 126, "v3": 130, "v4": 142, "v5": 138},
+					},
+					{
+						ID:     "score",
+						Label:  "Score",
+						Values: map[string]float64{"v1": 42, "v2": 44, "v3": 45, "v4": 48, "v5": 47},
+					},
+					{
+						ID:     "cold",
+						Label:  "Cold start",
+						Unit:   "ms",
+						Better: "lower",
+						Values: map[string]float64{"v1": 310, "v2": 295, "v3": 280, "v4": 250, "v5": 255},
+					},
+				},
+				Cases: []review.BenchCase{
+					{
+						ID:     "c1",
+						Label:  "Sticky header scroll",
+						Status: map[string]string{"v1": "fail", "v4": "pass", "v5": "pass"},
+						Note:   map[string]string{"v4": "No jitter at 60 fps"},
+					},
+					{
+						ID:     "c2",
+						Label:  "Pinned column resize",
+						Status: map[string]string{"v1": "pass", "v4": "fail", "v5": "pass"},
+						Note:   map[string]string{"v4": "1px border shift on dark theme"},
+					},
+					{
+						ID:     "c3",
+						Label:  "Keyboard row navigation",
+						Status: map[string]string{"v1": "pass", "v4": "pass", "v5": "pass"},
+					},
+					{
+						ID:     "c4",
+						Label:  "Empty state rendering",
+						Status: map[string]string{"v1": "pass", "v4": "pass", "v5": "pass"},
+					},
+				},
+			},
+		},
+		Frames: map[string]*review.FrameBundle{},
+		Assets: map[string]review.VisualAsset{},
+	}
+}
+
 type uiRun struct {
 	t   *testing.T
 	srv *reviewServer
@@ -349,6 +438,7 @@ func TestWorkbenchLayoutAcrossThemesAndWidths(t *testing.T) {
 		{"changes", func(*testing.T) *review.Bundle { return bigDiffBundle() }, `document.querySelectorAll('.diff-card').length === 18`, ".dline.add td.code-cell"},
 		{"document", func(*testing.T) *review.Bundle { return specBundle() }, `document.querySelector('.md-body') !== null`, ""},
 		{"visuals", func(t *testing.T) *review.Bundle { return visualBundle(t, 900, 1400) }, `[...document.querySelectorAll('.vis-card img')].every((i) => i.complete && i.naturalWidth > 0)`, ".vis-card img"},
+		{"bench", func(*testing.T) *review.Bundle { return benchBundle() }, `document.querySelector('.bench-hero-svg') !== null`, ".bench-metric-row .bench-note-btn"},
 	}
 	viewports := [][2]int{{480, 800}, {720, 900}, {1440, 900}}
 	for _, theme := range []string{"light", "dark"} {

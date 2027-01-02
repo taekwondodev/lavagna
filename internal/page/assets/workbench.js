@@ -73,6 +73,7 @@
     docComments: [], // {id, file, startLine, endLine, quote, tag, comment}
     choices: {},
     visualPins: [], // {id, target, x, y, tag, comment, crop}
+    benchComments: [], // {id, metric, case, run, tag, comment}
     pick: "",
     picks: {}, // groupId -> visual.path (used when visuals have 2+ groups)
     findingDecisions: {}, // id -> {decision, note}
@@ -82,6 +83,11 @@
     composer: null, // {path, side, startLine, endLine, tag, text}
     docComposer: null, // {file, startLine, endLine, quote, tag, text}
     pinComposer: null, // {target, visualID, x, y, tag, text, imgSrc}
+    benchComposer: null, // {metric, case, run, tag, text}
+    benchMetricIdx: 0,
+    benchBaseline: "",
+    benchCompare: "",
+    benchCaseFilter: "", // flipped | failed | all
     selPopover: null,
     cancelArmed: false,
     acInitial: {}, // AC statuses that came with the review
@@ -206,6 +212,17 @@
       state.diffFilesByPath = new Map();
       for (const f of state.payload.diff?.files || []) state.diffFilesByPath.set(f.path, f);
       state.checklistFindings = (state.payload.findings || []).filter((f) => !findingAnchored(f));
+      if (state.payload.bench) {
+        const b = state.payload.bench;
+        const runs = b.runs || [];
+        state.benchBaseline = b.baseline || (runs[0]?.id || "");
+        state.benchCompare = b.compare || (runs.length > 1 ? runs[runs.length - 1].id : (runs[0]?.id || ""));
+        const hasFlipped = (b.cases || []).some((c) => {
+          const st = c.status || {};
+          return (st[state.benchBaseline] || "") !== (st[state.benchCompare] || "");
+        });
+        state.benchCaseFilter = hasFlipped ? "flipped" : "all";
+      }
 
       const tabs = availableTabs();
       state.activeTab = tabs[0]?.id || "diff";
@@ -231,6 +248,7 @@
     if (p.diff) out.push({ id: "diff", label: "Changes", count: (p.diff.files || []).length });
     if (p.docs && p.docs.length) out.push({ id: "docs", label: p.docs.length === 1 ? "Document" : "Documents", count: p.docs.length });
     if (p.visuals && p.visuals.length) out.push({ id: "visuals", label: "Visuals", count: p.visuals.length });
+    if (p.bench && (p.bench.metrics || []).length) out.push({ id: "bench", label: "Benchmarks", count: p.bench.metrics.length });
     return out;
   }
 
@@ -509,11 +527,13 @@
   let diffView = null;
   let docsView = null;
   let visualsView = null;
+  let benchView = null;
 
   function activeTabKey() {
     if (state.activeTab === "diff" && state.payload.diff) return "diff";
     if (state.activeTab === "docs" && state.payload.docs && state.payload.docs.length) return "docs";
     if (state.activeTab === "visuals" && state.payload.visuals && state.payload.visuals.length) return "visuals";
+    if (state.activeTab === "bench" && state.payload.bench && (state.payload.bench.metrics || []).length) return "bench";
     return "empty";
   }
 
@@ -543,6 +563,7 @@
       if (key === "diff") renderDiffView(pane);
       else if (key === "docs") renderDocsView(pane);
       else if (key === "visuals") renderVisualsView(pane);
+      else if (key === "bench") renderBenchView(pane);
       else pane.appendChild(emptyState("Nothing to show here", "This review has no content in this view. You can still send or cancel it."));
     } else {
       pane.hidden = false;
@@ -567,6 +588,8 @@
         syncVisualsStageIfNeeded();
         syncVisualsAnnotations();
         focusVisualComposer();
+      } else if (key === "bench" && benchView) {
+        syncBenchView();
       }
     }
     // Any view change (mode, document, sidebar) can change the next step.
@@ -587,6 +610,8 @@
       syncDocAnnotations();
     } else if (kind === "pinComposer" && visualsView) {
       syncVisualsAnnotations();
+    } else if (kind === "benchComposer" && benchView) {
+      syncBenchAnnotations();
     }
   }
 
@@ -616,6 +641,8 @@
       syncVisualsStageIfNeeded();
       syncVisualsAnnotations();
       focusVisualComposer();
+    } else if (state.activeTab === "bench" && benchView) {
+      syncBenchView();
     } else {
       renderWorkspace();
     }
@@ -730,7 +757,7 @@
     ]);
   }
 
-  const LIST_TO_COMPOSER = { diffComments: "composer", docComments: "docComposer", visualPins: "pinComposer" };
+  const LIST_TO_COMPOSER = { diffComments: "composer", docComments: "docComposer", visualPins: "pinComposer", benchComments: "benchComposer" };
 
   // Remove a staged note and offer Undo that restores it at the same position.
   function removeWithUndo(listName, item) {
@@ -750,7 +777,7 @@
     });
   }
 
-  const COMPOSER_TAB = { composer: "diff", docComposer: "docs", pinComposer: "visuals" };
+  const COMPOSER_TAB = { composer: "diff", docComposer: "docs", pinComposer: "visuals", benchComposer: "bench" };
 
   // The open note draft on the current tab, if any.
   function activeComposerKind() {
@@ -3758,7 +3785,7 @@
   }
 
   function stagedCounts() {
-    const notes = state.diffComments.length + state.docComments.length + state.visualPins.length;
+    const notes = state.diffComments.length + state.docComments.length + state.visualPins.length + state.benchComments.length;
     const choices = Object.keys(state.choices).length + (state.pick ? 1 : 0) + Object.keys(state.picks).length;
     const findings = Object.keys(state.findingDecisions).length;
     const initial = state.acInitial || {};
@@ -3808,6 +3835,9 @@
       return isGroupedVisuals()
         ? "Pick an option in each fork with Choose this, or click an image to pin a comment."
         : "Click the image to pin a comment, or approve and send.";
+    }
+    if (state.activeTab === "bench") {
+      return "Inspect the results. Click + on a metric or case to comment, or approve and send.";
     }
     if (state.payload.diff && (state.payload.diff.files || []).length === 0) {
       return "Nothing changed in this range. Approve and send, or cancel the review.";
@@ -3891,6 +3921,13 @@
           comment: p.comment,
           crop: p.crop || "",
         })),
+        bench: state.benchComments.map((c) => ({
+          metric: c.metric || "",
+          case: c.case || "",
+          run: c.run || "",
+          tag: c.tag,
+          comment: c.comment,
+        })),
         pick: state.pick,
         picks: state.picks,
         findings: state.findingDecisions,
@@ -3965,10 +4002,12 @@
     if (docsView && docsView.docCache) {
       docsView.docCache.forEach((rec) => cleanupHScrollIn(rec.body));
     }
+    if (benchView && benchView.ro) benchView.ro.disconnect();
     tabPanes.clear();
     diffView = null;
     docsView = null;
     visualsView = null;
+    benchView = null;
     const ws = $("workspace");
     cleanupHScrollIn(ws);
     ws.innerHTML = "";
@@ -4080,11 +4119,702 @@
           setCardCollapsed(files[state.activeFileIdx].path, false);
         }
         scrollToFile(files[state.activeFileIdx].path, true);
-      } else if (e.key === "1" || e.key === "2" || e.key === "3") {
+      } else if ((e.key === "ArrowUp" || e.key === "k") && state.activeTab === "bench") {
+        if (e.key === "ArrowUp") e.preventDefault();
+        stepBenchMetric(-1);
+      } else if ((e.key === "ArrowDown" || e.key === "j") && state.activeTab === "bench") {
+        if (e.key === "ArrowDown") e.preventDefault();
+        stepBenchMetric(1);
+      } else if (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4") {
         const t = availableTabs()[Number(e.key) - 1];
         if (t) switchTab(t.id);
       }
     });
+  }
+
+  // ---------- Benchmarks ----------
+
+  const SVG_NS = ["http", "www.w3.org/2000/svg"].join("://");
+
+  function svgEl(tag, attrs = {}, children = []) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined || v === false) continue;
+      node.setAttribute(k, String(v));
+    }
+    for (const c of Array.isArray(children) ? children : [children]) {
+      if (c === null || c === undefined || c === false) continue;
+      node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    }
+    return node;
+  }
+
+  function formatBenchVal(v) {
+    if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+    if (Number.isInteger(v)) return String(v);
+    const abs = Math.abs(v);
+    if (abs >= 100) return v.toFixed(1).replace(/\.0$/, "");
+    if (abs >= 10) return v.toFixed(2).replace(/\.?0+$/, "");
+    return v.toFixed(3).replace(/\.?0+$/, "");
+  }
+
+  function benchRunLabel(id) {
+    const runs = state.payload.bench?.runs || [];
+    const hit = runs.find((r) => r.id === id);
+    return hit ? (hit.label || hit.id) : id;
+  }
+
+  function computeBenchDelta(metric, baseId, cmpId) {
+    const base = metric.values ? metric.values[baseId] : undefined;
+    const cmp = metric.values ? metric.values[cmpId] : undefined;
+    if (typeof base !== "number" || typeof cmp !== "number" || !Number.isFinite(base) || !Number.isFinite(cmp) || base === 0) {
+      return { text: "—", cls: "delta-neutral" };
+    }
+    if (cmp === base) return { text: "0%", cls: "delta-neutral" };
+    const pct = ((cmp - base) / Math.abs(base)) * 100;
+    const rounded = Math.round(pct);
+    const text = Math.abs(rounded) >= 1
+      ? (rounded > 0 ? "+" : "") + rounded + "%"
+      : (pct > 0 ? "+" : "") + pct.toFixed(1) + "%";
+    let cls = "delta-neutral";
+    if (metric.better === "lower") cls = pct < 0 ? "delta-good" : "delta-bad";
+    else if (metric.better === "higher") cls = pct > 0 ? "delta-good" : "delta-bad";
+    return { text, cls };
+  }
+
+  function truncateLabel(s, maxChars) {
+    const str = String(s || "");
+    if (str.length <= maxChars) return str;
+    return str.slice(0, Math.max(1, maxChars - 1)) + "…";
+  }
+
+  function roundedTopBarPath(x, y, w, h, r) {
+    if (h <= 0) return "";
+    const rad = Math.min(r, w / 2, h);
+    return (
+      "M" + x + "," + (y + h) +
+      "L" + x + "," + (y + rad) +
+      "Q" + x + "," + y + " " + (x + rad) + "," + y +
+      "L" + (x + w - rad) + "," + y +
+      "Q" + (x + w) + "," + y + " " + (x + w) + "," + (y + rad) +
+      "L" + (x + w) + "," + (y + h) +
+      "Z"
+    );
+  }
+
+  function buildBenchHeroSVG(bench, metric, widthPx) {
+    const runs = bench.runs || [];
+    const hasTarget = typeof metric.target === "number" && Number.isFinite(metric.target);
+    const W = Math.max(300, Math.min(780, Math.round(widthPx || 760)));
+    const H = 184;
+    const padTop = hasTarget ? 34 : 28;
+    const padBottom = 34;
+    const padLeft = 10;
+    const padRight = 10;
+    const plotW = W - padLeft - padRight;
+    const plotH = H - padTop - padBottom;
+    const baselineY = padTop + plotH;
+
+    let maxVal = 0;
+    for (const r of runs) {
+      const v = metric.values ? metric.values[r.id] : undefined;
+      if (typeof v === "number" && Number.isFinite(v) && v > maxVal) maxVal = v;
+    }
+    if (hasTarget && metric.target > maxVal) maxVal = metric.target;
+    const scaleMax = maxVal > 0 ? maxVal * 1.18 : 1;
+
+    const mapY = (val) => {
+      const clamped = Math.max(0, Math.min(scaleMax, val));
+      return baselineY - (clamped / scaleMax) * plotH;
+    };
+
+    const cmpVal = metric.values ? metric.values[state.benchCompare] : undefined;
+    const aria = metric.label + (typeof cmpVal === "number" ? ": " + formatBenchVal(cmpVal) + (metric.unit ? " " + metric.unit : "") + " on " + benchRunLabel(state.benchCompare) : "");
+    const svg = svgEl("svg", {
+      class: "bench-hero-svg",
+      viewBox: "0 0 " + W + " " + H,
+      width: "100%",
+      role: "img",
+      "aria-label": aria,
+    });
+
+    const n = Math.max(1, runs.length);
+    const slotW = plotW / n;
+    const barW = Math.max(18, Math.min(72, slotW * 0.56));
+    const maxChars = Math.max(4, Math.floor((slotW - 6) / 7.2));
+
+    // Layer 1: interactive bars + labels.
+    // Layer 2: dashed target line (above bars).
+    // Layer 3: bar value labels (above dashed line so lines never slice through text).
+    // Layer 4: target label (shifted clear of nearby bar values).
+    const valLayer = svgEl("g", { class: "bench-val-layer", "pointer-events": "none" });
+    const barValPositions = [];
+
+    runs.forEach((run, i) => {
+      const cx = padLeft + slotW * (i + 0.5);
+      const rawV = metric.values ? metric.values[run.id] : undefined;
+      const hasV = typeof rawV === "number" && Number.isFinite(rawV);
+      const val = hasV ? Math.max(0, rawV) : 0;
+      const y = mapY(val);
+      const barH = hasV ? Math.max(2, baselineY - y) : 0;
+      const isCmp = run.id === state.benchCompare;
+      const isBase = run.id === state.benchBaseline && run.id !== state.benchCompare;
+      const valY = Math.max(14, (hasV ? baselineY - barH : baselineY) - 7);
+
+      const g = svgEl("g", {
+        class: "bench-bar" + (isCmp ? " active" : ""),
+        "data-run-id": run.id,
+        role: "button",
+        tabindex: "0",
+        "aria-label": "Compare " + (run.label || run.id) + (hasV ? ": " + formatBenchVal(rawV) + (metric.unit ? " " + metric.unit : "") : ""),
+      });
+      g.appendChild(svgEl("title", {}, (run.label || run.id) + (hasV ? ": " + formatBenchVal(rawV) + (metric.unit ? " " + metric.unit : "") : ": —")));
+      // Transparent hit area covering the full column for effortless clicks.
+      g.appendChild(svgEl("rect", {
+        x: (cx - slotW / 2).toFixed(1),
+        y: padTop - 20,
+        width: slotW.toFixed(1),
+        height: plotH + 52,
+        fill: "transparent",
+      }));
+
+      if (hasV) {
+        g.appendChild(svgEl("path", {
+          class: "bench-bar-rect",
+          d: roundedTopBarPath(cx - barW / 2, baselineY - barH, barW, barH, 6),
+        }));
+      }
+
+      g.appendChild(svgEl("text", {
+        class: "bench-bar-label",
+        x: cx.toFixed(1),
+        y: (baselineY + 18).toFixed(1),
+        "text-anchor": "middle",
+      }, truncateLabel(run.label || run.id, maxChars)));
+
+      if (isBase) {
+        g.appendChild(svgEl("circle", {
+          class: "bench-base-dot",
+          cx: cx.toFixed(1),
+          cy: (baselineY + 27).toFixed(1),
+          r: "2.5",
+        }));
+      }
+
+      const pick = () => {
+        if (state.benchCompare === run.id) return;
+        state.benchCompare = run.id;
+        syncBenchView();
+      };
+      g.addEventListener("click", pick);
+      g.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          pick();
+        }
+      });
+      svg.appendChild(g);
+
+      valLayer.appendChild(svgEl("text", {
+        class: "bench-bar-val" + (isCmp ? " active" : ""),
+        x: cx.toFixed(1),
+        y: valY.toFixed(1),
+        "text-anchor": "middle",
+      }, hasV ? formatBenchVal(rawV) : "—"));
+      barValPositions.push({ cx, valY });
+    });
+
+    let targetLabelEl = null;
+    if (hasTarget) {
+      const ty = mapY(metric.target);
+      svg.appendChild(svgEl("line", {
+        class: "bench-target-line",
+        x1: padLeft,
+        y1: ty.toFixed(1),
+        x2: W - padRight,
+        y2: ty.toFixed(1),
+      }));
+      const tLabel = metric.targetLabel || (formatBenchVal(metric.target) + (metric.unit ? " " + metric.unit : ""));
+      const estW = tLabel.length * 7.2;
+      const tLeft = W - padRight - estW - 14;
+      const tRight = W - padRight;
+      let tLabelY = Math.max(13, ty - 6);
+      for (const pos of barValPositions) {
+        if (pos.cx >= tLeft && pos.cx <= tRight && Math.abs(pos.valY - tLabelY) < 18) {
+          tLabelY = Math.max(13, Math.min(tLabelY, pos.valY - 17));
+        }
+      }
+      targetLabelEl = svgEl("text", {
+        class: "bench-target-label",
+        x: (W - padRight).toFixed(1),
+        y: tLabelY.toFixed(1),
+        "text-anchor": "end",
+      }, tLabel);
+    }
+
+    svg.appendChild(valLayer);
+    if (targetLabelEl) svg.appendChild(targetLabelEl);
+
+    return svg;
+  }
+
+  function buildBenchSparkSVG(bench, metric) {
+    const runs = bench.runs || [];
+    const W = 140;
+    const H = 24;
+    const padX = 6;
+    const padY = 4;
+    const svg = svgEl("svg", {
+      class: "bench-spark",
+      viewBox: "0 0 " + W + " " + H,
+      "aria-hidden": "true",
+    });
+    const pts = [];
+    let min = Infinity;
+    let max = -Infinity;
+    runs.forEach((r, idx) => {
+      const v = metric.values ? metric.values[r.id] : undefined;
+      if (typeof v === "number" && Number.isFinite(v)) {
+        if (v < min) min = v;
+        if (v > max) max = v;
+        pts.push({ idx, id: r.id, val: v });
+      }
+    });
+    if (!pts.length) return svg;
+    const spanX = Math.max(1, runs.length - 1);
+    const spanY = max - min;
+    const mapX = (idx) => runs.length <= 1 ? W / 2 : padX + (idx / spanX) * (W - padX * 2);
+    const mapY = (v) => spanY <= 0 ? H / 2 : H - padY - ((v - min) / spanY) * (H - padY * 2);
+
+    if (pts.length > 1) {
+      svg.appendChild(svgEl("polyline", {
+        class: "bench-spark-line",
+        points: pts.map((p) => mapX(p.idx).toFixed(1) + "," + mapY(p.val).toFixed(1)).join(" "),
+      }));
+    }
+    const cmpPt = pts.find((p) => p.id === state.benchCompare) || pts[pts.length - 1];
+    svg.appendChild(svgEl("circle", {
+      class: "bench-spark-dot",
+      cx: mapX(cmpPt.idx).toFixed(1),
+      cy: mapY(cmpPt.val).toFixed(1),
+      r: "3",
+    }));
+    return svg;
+  }
+
+  function stepBenchMetric(delta) {
+    const metrics = state.payload.bench?.metrics || [];
+    if (!metrics.length) return;
+    state.benchMetricIdx = (state.benchMetricIdx + delta + metrics.length) % metrics.length;
+    syncBenchSelection();
+  }
+
+  function caseStatusClass(st) {
+    const s = String(st || "").toLowerCase();
+    if (s === "pass" || s === "passed" || s === "ok") return "status-pass";
+    if (s === "fail" || s === "failed" || s === "error") return "status-fail";
+    return "status-other";
+  }
+
+  function saveBenchComposer() {
+    const c = state.benchComposer;
+    if (!c) return;
+    const text = (c.text || "").trim();
+    if (!text) {
+      showToast("Write a note before adding it");
+      return;
+    }
+    state.benchComments.push({
+      id: state.nextID++,
+      metric: c.metric || "",
+      case: c.case || "",
+      run: c.run || "",
+      tag: c.tag || "fix",
+      comment: text,
+    });
+    state.benchComposer = null;
+    autoSuggestChanges();
+    syncBenchAnnotations();
+    updateFooter();
+  }
+
+  function renderBenchComposerInto(slot, targetLabel, comp) {
+    slot.innerHTML = "";
+    slot.appendChild(composerBox({
+      title: "Note on " + targetLabel,
+      subtitle: comp.run ? "Run: " + benchRunLabel(comp.run) : "",
+      tag: comp.tag,
+      text: comp.text,
+      placeholder: "What should the agent inspect or change?",
+      onTag: (t) => {
+        comp.tag = t;
+        slot.querySelectorAll(".tag-chip").forEach((b) => {
+          const on = b.dataset.tag === t;
+          b.classList.toggle("on", on);
+          b.setAttribute("aria-pressed", String(on));
+        });
+        focusComposer(slot);
+      },
+      onInput: (val) => { comp.text = val; },
+      onSave: saveBenchComposer,
+      onDiscard: () => discardComposer("benchComposer"),
+    }));
+  }
+
+  function renderBenchView(pane) {
+    const bench = state.payload.bench;
+    if (!bench || !(bench.metrics || []).length) {
+      pane.appendChild(emptyState("No benchmark metrics", "This review has no metrics to display."));
+      return;
+    }
+    const scroller = el("div", { class: "bench-pane" });
+    const container = el("div", { class: "bench-container" });
+    scroller.appendChild(container);
+    pane.appendChild(scroller);
+
+    // Main card
+    const card = el("section", { class: "bench-card", "aria-label": bench.title || "Benchmarks" });
+    const winnerPill = bench.winner
+      ? el("span", { class: "bench-winner", text: "Winner: " + benchRunLabel(bench.winner) })
+      : null;
+    const metricSub = el("div", { class: "bench-metric-sub" });
+    card.appendChild(el("div", { class: "bench-head" }, [
+      el("div", { class: "bench-title-group" }, [
+        el("h2", { class: "bench-title", text: bench.title || "Benchmarks" }),
+        winnerPill,
+      ]),
+      metricSub,
+    ]));
+    if (bench.summary) card.appendChild(el("p", { class: "bench-summary", text: bench.summary }));
+    card.appendChild(el("div", { class: "bench-rule" }));
+
+    const hero = el("div", { class: "bench-hero" });
+    card.appendChild(hero);
+
+    const metricsList = el("div", { class: "bench-metrics", role: "listbox", "aria-label": "Metrics" });
+    const metricRows = new Map();
+    (bench.metrics || []).forEach((m, idx) => {
+      const group = el("div", { class: "bench-metric-group", dataset: { metric: m.id } });
+      const valNum = el("span", { class: "bench-val-num" });
+      const valUnit = el("span", { class: "bench-val-unit", text: m.unit || "" });
+      const sparkCell = el("div", { class: "bench-spark-cell" });
+      const deltaEl = el("span", { class: "bench-delta delta-neutral" });
+      const noteBadge = el("span", { class: "bench-note-count", hidden: true });
+      const addBtn = el("button", {
+        type: "button",
+        class: "bench-note-btn",
+        "aria-label": "Add note on " + m.label,
+        title: "Add note",
+        text: "+",
+        onclick: (ev) => {
+          ev.stopPropagation();
+          state.benchMetricIdx = idx;
+          openComposer("benchComposer", { metric: m.id, case: "", run: state.benchCompare, tag: "fix", text: "" });
+          syncBenchView();
+          const slot = metricRows.get(m.id)?.composerSlot;
+          if (slot) focusComposer(slot);
+          updateFooter();
+        },
+      });
+      const row = el("div", {
+        class: "bench-metric-row",
+        role: "option",
+        "aria-selected": "false",
+        dataset: { metric: m.id },
+        onclick: () => {
+          if (state.benchMetricIdx === idx) return;
+          state.benchMetricIdx = idx;
+          syncBenchSelection();
+        },
+      }, [
+        el("div", { class: "bench-metric-name-col" }, [
+          el("span", { class: "bench-metric-name", text: m.label }),
+          noteBadge,
+        ]),
+        el("div", { class: "bench-metric-val" }, [valNum, valUnit]),
+        sparkCell,
+        deltaEl,
+        addBtn,
+      ]);
+      const notesSlot = el("div", { class: "bench-row-notes", hidden: true });
+      const composerSlot = el("div", { class: "bench-row-composer", hidden: true });
+      group.appendChild(row);
+      group.appendChild(notesSlot);
+      group.appendChild(composerSlot);
+      metricsList.appendChild(group);
+      metricRows.set(m.id, { metric: m, idx, row, valNum, sparkCell, deltaEl, noteBadge, notesSlot, composerSlot });
+    });
+    card.appendChild(metricsList);
+
+    // Footer
+    const pickBtn = el("button", {
+      type: "button",
+      class: "secondary-btn compact pick-btn",
+      onclick: () => {
+        state.pick = state.pick === state.benchCompare ? "" : state.benchCompare;
+        syncBenchFooter();
+        updateFooter();
+      },
+    });
+    const cmpNameEl = el("span", { class: "bench-cmp-name" });
+    const baseSelect = el("select", {
+      class: "bench-base-select",
+      "aria-label": "Baseline run",
+      onchange: (ev) => {
+        state.benchBaseline = ev.target.value;
+        syncBenchView();
+      },
+    });
+    (bench.runs || []).forEach((r) => {
+      baseSelect.appendChild(el("option", { value: r.id, text: r.label || r.id }));
+    });
+    card.appendChild(el("div", { class: "bench-card-foot" }, [
+      el("div", { class: "bench-foot-left" }, [
+        el("span", { class: "bench-foot-hints kbd" }, [
+          kbd("↑"), " previous",
+          kbd("↓"), " next",
+        ]),
+        pickBtn,
+      ]),
+      el("div", { class: "bench-foot-right" }, [
+        cmpNameEl,
+        " against ",
+        baseSelect,
+      ]),
+    ]));
+    container.appendChild(card);
+
+    // Optional cases drill-down card
+    let casesSection = null;
+    if (bench.cases && bench.cases.length) {
+      const casesStats = el("span", { class: "bench-cases-stats" });
+      const filterBar = el("div", { class: "seg bench-case-filters", role: "group", "aria-label": "Filter cases" });
+      [["flipped", "Flipped"], ["failed", "Failed"], ["all", "All"]].forEach(([fid, lbl]) => {
+        filterBar.appendChild(el("button", {
+          type: "button",
+          dataset: { filter: fid },
+          text: lbl,
+          onclick: () => {
+            state.benchCaseFilter = fid;
+            syncBenchCases();
+          },
+        }));
+      });
+      const casesList = el("div", { class: "bench-cases-list" });
+      const casesCard = el("section", { class: "bench-cases-card", "aria-label": "Cases" }, [
+        el("div", { class: "bench-cases-head" }, [
+          el("div", { class: "bench-cases-title-group" }, [
+            el("h3", { class: "bench-cases-title", text: "Cases" }),
+            casesStats,
+          ]),
+          filterBar,
+        ]),
+        casesList,
+      ]);
+      container.appendChild(casesCard);
+      casesSection = { stats: casesStats, filterBar, list: casesList };
+    }
+
+    benchView = {
+      hero,
+      heroWidth: 0,
+      metricSub,
+      metricRows,
+      pickBtn,
+      cmpNameEl,
+      baseSelect,
+      casesSection,
+      ro: null,
+    };
+
+    syncBenchView();
+
+    if (typeof ResizeObserver === "function") {
+      benchView.ro = new ResizeObserver((entries) => {
+        if (!benchView || state.activeTab !== "bench") return;
+        const w = Math.round(entries[0]?.contentRect?.width || 0);
+        if (w > 0 && Math.abs(w - benchView.heroWidth) >= 2) {
+          benchView.heroWidth = w;
+          syncBenchHero();
+        }
+      });
+      benchView.ro.observe(hero);
+    }
+  }
+
+  function syncBenchHero() {
+    if (!benchView) return;
+    const bench = state.payload.bench;
+    const metrics = bench.metrics || [];
+    const metric = metrics[Math.max(0, Math.min(metrics.length - 1, state.benchMetricIdx))];
+    if (!metric) return;
+    benchView.metricSub.textContent = metric.unit ? metric.label + ", " + metric.unit : metric.label;
+    const w = benchView.hero.clientWidth || benchView.heroWidth || 760;
+    benchView.heroWidth = w;
+    benchView.hero.innerHTML = "";
+    benchView.hero.appendChild(buildBenchHeroSVG(bench, metric, w));
+  }
+
+  function syncBenchFooter() {
+    if (!benchView) return;
+    const cmpLabel = benchRunLabel(state.benchCompare);
+    const picked = state.pick === state.benchCompare && Boolean(state.benchCompare);
+    benchView.pickBtn.textContent = picked ? "Chosen: " + cmpLabel : "Choose " + cmpLabel;
+    benchView.pickBtn.classList.toggle("on", picked);
+    benchView.pickBtn.setAttribute("aria-pressed", String(picked));
+    benchView.cmpNameEl.textContent = cmpLabel;
+    if (benchView.baseSelect.value !== state.benchBaseline) {
+      benchView.baseSelect.value = state.benchBaseline;
+    }
+  }
+
+  function syncBenchAnnotations() {
+    if (!benchView) return;
+    const comp = state.benchComposer;
+    benchView.metricRows.forEach((rec, mId) => {
+      const notes = state.benchComments.filter((c) => c.metric === mId);
+      rec.noteBadge.hidden = notes.length === 0;
+      rec.noteBadge.textContent = String(notes.length);
+      rec.notesSlot.innerHTML = "";
+      rec.notesSlot.hidden = notes.length === 0;
+      notes.forEach((n) => {
+        rec.notesSlot.appendChild(noteCard(n, n.run ? benchRunLabel(n.run) : "", () => removeWithUndo("benchComments", n)));
+      });
+      if (comp && comp.metric === mId) {
+        rec.composerSlot.hidden = false;
+        renderBenchComposerInto(rec.composerSlot, rec.metric.label, comp);
+      } else {
+        rec.composerSlot.hidden = true;
+        rec.composerSlot.innerHTML = "";
+      }
+    });
+    syncBenchCases();
+  }
+
+  function syncBenchCases() {
+    if (!benchView || !benchView.casesSection) return;
+    const bench = state.payload.bench;
+    const allCases = bench.cases || [];
+    const { stats, filterBar, list } = benchView.casesSection;
+    const baseId = state.benchBaseline;
+    const cmpId = state.benchCompare;
+
+    let flippedCount = 0;
+    let failedCount = 0;
+    allCases.forEach((c) => {
+      const st = c.status || {};
+      const bs = st[baseId] || "";
+      const cs = st[cmpId] || "";
+      if (bs !== cs) flippedCount++;
+      if (String(cs).toLowerCase() === "fail" || String(cs).toLowerCase() === "failed" || String(cs).toLowerCase() === "error") failedCount++;
+    });
+    stats.textContent = allCases.length + " total · " + flippedCount + " flipped · " + failedCount + " failed";
+
+    const filter = state.benchCaseFilter || "all";
+    filterBar.querySelectorAll("button[data-filter]").forEach((b) => {
+      const on = b.dataset.filter === filter;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+
+    const visible = allCases.filter((c) => {
+      const st = c.status || {};
+      const bs = st[baseId] || "";
+      const cs = st[cmpId] || "";
+      if (filter === "flipped") return bs !== cs;
+      if (filter === "failed") {
+        const s = String(cs).toLowerCase();
+        return s === "fail" || s === "failed" || s === "error";
+      }
+      return true;
+    });
+
+    list.innerHTML = "";
+    if (!visible.length) {
+      list.appendChild(el("div", { class: "bench-cases-empty", text: "No cases match this filter." }));
+      return;
+    }
+
+    const comp = state.benchComposer;
+    visible.forEach((c) => {
+      const st = c.status || {};
+      const bs = st[baseId] || "—";
+      const cs = st[cmpId] || "—";
+      const noteText = (c.note && (c.note[cmpId] || c.note[baseId] || c.note[""])) || "";
+      const group = el("div", { class: "bench-case-group", dataset: { caseId: c.id } });
+      const addBtn = el("button", {
+        type: "button",
+        class: "bench-note-btn",
+        "aria-label": "Add note on " + c.label,
+        title: "Add note",
+        text: "+",
+        onclick: () => {
+          openComposer("benchComposer", { metric: "", case: c.id, run: state.benchCompare, tag: "fix", text: "" });
+          syncBenchAnnotations();
+          const slot = group.querySelector(".bench-row-composer");
+          if (slot) focusComposer(slot);
+          updateFooter();
+        },
+      });
+      group.appendChild(el("div", { class: "bench-case-row" }, [
+        el("div", { class: "bench-case-main" }, [
+          el("span", { class: "bench-case-label", text: c.label }),
+          noteText ? el("span", { class: "bench-case-note", text: noteText }) : null,
+        ]),
+        el("div", { class: "bench-case-right" }, [
+          el("span", { class: "bench-status " + caseStatusClass(bs), text: bs }),
+          el("span", { class: "bench-case-arrow", "aria-hidden": "true", text: "→" }),
+          el("span", { class: "bench-status " + caseStatusClass(cs), text: cs }),
+          addBtn,
+        ]),
+      ]));
+
+      const notes = state.benchComments.filter((n) => n.case === c.id);
+      if (notes.length) {
+        const notesSlot = el("div", { class: "bench-row-notes" });
+        notes.forEach((n) => {
+          notesSlot.appendChild(noteCard(n, n.run ? benchRunLabel(n.run) : "", () => removeWithUndo("benchComments", n)));
+        });
+        group.appendChild(notesSlot);
+      }
+
+      if (comp && comp.case === c.id) {
+        const composerSlot = el("div", { class: "bench-row-composer" });
+        renderBenchComposerInto(composerSlot, c.label, comp);
+        group.appendChild(composerSlot);
+      }
+      list.appendChild(group);
+    });
+  }
+
+  function syncBenchSelection() {
+    if (!benchView) return;
+    syncBenchHero();
+    benchView.metricRows.forEach((rec) => {
+      const on = rec.idx === state.benchMetricIdx;
+      rec.row.classList.toggle("active", on);
+      rec.row.setAttribute("aria-selected", String(on));
+    });
+  }
+
+  function syncBenchView() {
+    if (!benchView) return;
+    const bench = state.payload.bench;
+    syncBenchHero();
+    benchView.metricRows.forEach((rec) => {
+      const on = rec.idx === state.benchMetricIdx;
+      rec.row.classList.toggle("active", on);
+      rec.row.setAttribute("aria-selected", String(on));
+      const v = rec.metric.values ? rec.metric.values[state.benchCompare] : undefined;
+      rec.valNum.textContent = formatBenchVal(v);
+      rec.sparkCell.innerHTML = "";
+      rec.sparkCell.appendChild(buildBenchSparkSVG(bench, rec.metric));
+      const d = computeBenchDelta(rec.metric, state.benchBaseline, state.benchCompare);
+      rec.deltaEl.textContent = d.text;
+      rec.deltaEl.className = "bench-delta " + d.cls;
+    });
+    syncBenchFooter();
+    syncBenchAnnotations();
   }
 
   boot();
