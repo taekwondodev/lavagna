@@ -12,6 +12,7 @@ import (
 var (
 	docExts    = map[string]bool{".md": true, ".markdown": true, ".mdx": true, ".txt": true}
 	visualExts = map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true, ".svg": true, ".html": true, ".htm": true}
+	benchExts  = map[string]bool{".json": true, ".jsonl": true, ".ndjson": true, ".csv": true, ".tsv": true}
 )
 
 // Load inspects the CLI Request, reads local artifacts from disk/git, and prepares a Bundle.
@@ -28,6 +29,7 @@ func Load(req Request) (*Bundle, error) {
 	var (
 		docTargets    []string
 		visualTargets []string
+		benchTargets  []string
 		base          = req.Base
 		wantDiff      = req.ForceDiff
 		gitInfo       GitInfo
@@ -43,7 +45,11 @@ func Load(req Request) (*Bundle, error) {
 
 	for _, t := range req.Targets {
 		if t == "-" {
-			docTargets = append(docTargets, "-")
+			if req.Mode == ModeBench {
+				benchTargets = append(benchTargets, "-")
+			} else {
+				docTargets = append(docTargets, "-")
+			}
 			continue
 		}
 		abs := t
@@ -70,22 +76,32 @@ func Load(req Request) (*Bundle, error) {
 			return nil, fmt.Errorf("target %q: %w", t, err)
 		}
 		if info.IsDir() {
+			if req.Mode == ModeBench {
+				files, err := listBenchDir(abs)
+				if err != nil {
+					return nil, err
+				}
+				benchTargets = append(benchTargets, files...)
+				continue
+			}
 			visualTargets = append(visualTargets, abs)
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(abs))
 		switch {
+		case req.Mode == ModeBench || (req.Mode == ModeAuto && benchExts[ext]):
+			benchTargets = append(benchTargets, abs)
 		case req.Mode == ModeView || visualExts[ext]:
 			visualTargets = append(visualTargets, abs)
 		case req.Mode == ModeSpec || docExts[ext]:
 			docTargets = append(docTargets, abs)
 		default:
-			return nil, fmt.Errorf("unsupported file type %q (supported: .md, images, .svg, .html, or directory)", t)
+			return nil, fmt.Errorf("unsupported file type %q (supported: .md, .json, .jsonl, .csv, .tsv, images, .svg, .html, or directory)", t)
 		}
 	}
 
 	// Apply defaults when no explicit targets were given.
-	if len(docTargets) == 0 && len(visualTargets) == 0 && !wantDiff {
+	if len(docTargets) == 0 && len(visualTargets) == 0 && len(benchTargets) == 0 && !wantDiff {
 		switch req.Mode {
 		case ModeSpec:
 			if req.StdinPiped && req.Stdin != nil {
@@ -95,6 +111,12 @@ func Load(req Request) (*Bundle, error) {
 			}
 		case ModeView:
 			return nil, errors.New("lavagna view requires one or more image, SVG, HTML, or directory paths")
+		case ModeBench:
+			if req.StdinPiped && req.Stdin != nil {
+				benchTargets = append(benchTargets, "-")
+			} else {
+				return nil, errors.New("lavagna bench requires a benchmark file (.json, .jsonl, .csv, .tsv, or go test -bench output) or piped stdin")
+			}
 		default:
 			wantDiff = true
 		}
@@ -144,6 +166,14 @@ func Load(req Request) (*Bundle, error) {
 		bundle.Assets = assets
 	}
 
+	if len(benchTargets) > 0 {
+		bench, err := loadBench(benchTargets, req.Stdin)
+		if err != nil {
+			return nil, err
+		}
+		bundle.Payload.Bench = bench
+	}
+
 	if bundle.Payload.Diff != nil {
 		AnnotateCriticalPaths(git.Root, bundle.Payload.Diff.Files)
 	}
@@ -176,6 +206,13 @@ func buildTitle(explicit string, p Payload) string {
 		parts = append(parts, p.Visuals[0].Name)
 	} else if len(p.Visuals) > 1 {
 		parts = append(parts, fmt.Sprintf("%d visuals", len(p.Visuals)))
+	}
+	if p.Bench != nil {
+		if t := strings.TrimSpace(p.Bench.Title); t != "" {
+			parts = append(parts, t)
+		} else {
+			parts = append(parts, "Benchmarks")
+		}
 	}
 	if len(parts) == 0 {
 		return "Lavagna Review"

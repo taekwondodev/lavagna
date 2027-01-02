@@ -8,15 +8,17 @@ const (
 	MaxUntracked    = 40
 	MaxDocBytes     = 2 << 20
 	MaxFindingsByte = 2 << 20
+	MaxBenchBytes   = 2 << 20
 )
 
 // Mode selects the default behavior when no explicit targets are given.
 type Mode string
 
 const (
-	ModeAuto Mode = "review"
-	ModeSpec Mode = "spec"
-	ModeView Mode = "view"
+	ModeAuto  Mode = "review"
+	ModeSpec  Mode = "spec"
+	ModeView  Mode = "view"
+	ModeBench Mode = "bench"
 )
 
 // Request captures CLI inputs for one review invocation.
@@ -67,6 +69,7 @@ type Payload struct {
 	Diff          *DiffView    `json:"diff,omitempty"`
 	Docs          []DocView    `json:"docs,omitempty"`
 	Visuals       []VisualItem `json:"visuals,omitempty"`
+	Bench         *BenchView   `json:"bench,omitempty"`
 }
 
 // Risk says why a changed file sits on a critical path.
@@ -170,6 +173,42 @@ type VisualItem struct {
 	Group    string `json:"group,omitempty"`
 }
 
+// BenchView represents structured benchmark, eval, or ablation results.
+type BenchView struct {
+	Title    string        `json:"title,omitempty"`
+	Summary  string        `json:"summary,omitempty"`
+	Runs     []BenchRun    `json:"runs"`
+	Baseline string        `json:"baseline,omitempty"`
+	Compare  string        `json:"compare,omitempty"`
+	Winner   string        `json:"winner,omitempty"`
+	Metrics  []BenchMetric `json:"metrics"`
+	Cases    []BenchCase   `json:"cases,omitempty"`
+	Source   string        `json:"source,omitempty"` // "json", "csv", "jsonl", "go-bench"
+}
+
+type BenchRun struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Note  string `json:"note,omitempty"`
+}
+
+type BenchMetric struct {
+	ID          string             `json:"id"`
+	Label       string             `json:"label"`
+	Unit        string             `json:"unit,omitempty"`
+	Better      string             `json:"better,omitempty"` // "higher", "lower", or "" (neutral)
+	Target      *float64           `json:"target,omitempty"`
+	TargetLabel string             `json:"targetLabel,omitempty"`
+	Values      map[string]float64 `json:"values"`
+}
+
+type BenchCase struct {
+	ID     string            `json:"id"`
+	Label  string            `json:"label"`
+	Status map[string]string `json:"status,omitempty"`
+	Note   map[string]string `json:"note,omitempty"`
+}
+
 // Result is the ultra-compact JSON emitted to stdout on submit.
 type Result struct {
 	Lavagna  string                     `json:"lavagna"`
@@ -179,10 +218,19 @@ type Result struct {
 	Doc      []DocComment               `json:"doc,omitempty"`
 	Choices  map[string]string          `json:"choices,omitempty"`
 	Visual   []VisualPin                `json:"visual,omitempty"`
+	Bench    []BenchComment             `json:"bench,omitempty"`
 	Pick     string                     `json:"pick,omitempty"`
 	Picks    map[string]string          `json:"picks,omitempty"`
 	Findings map[string]FindingDecision `json:"findings,omitempty"`
 	ACs      map[string]string          `json:"acs,omitempty"`
+}
+
+type BenchComment struct {
+	Metric  string `json:"metric,omitempty"`
+	Run     string `json:"run,omitempty"`
+	Case    string `json:"case,omitempty"`
+	Tag     string `json:"tag,omitempty"`
+	Comment string `json:"comment"`
 }
 
 type DiffComment struct {

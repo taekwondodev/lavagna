@@ -106,7 +106,7 @@ func TestHelpIsCompactAndZeroCeremony(t *testing.T) {
 		t.Fatalf("--help failed: %v\n%s", err, out)
 	}
 	s := string(out)
-	for _, want := range []string{"lavagna review", "lavagna spec", "lavagna view", "--base", "--ac", "--findings", "--title"} {
+	for _, want := range []string{"lavagna review", "lavagna spec", "lavagna view", "lavagna bench", "--base", "--ac", "--findings", "--title"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("help missing %q:\n%s", want, s)
 		}
@@ -745,5 +745,382 @@ func TestMultiForkVisualCLIAndSymlinkRejection(t *testing.T) {
 	picks, ok := got["picks"].(map[string]any)
 	if !ok || picks["1-escape-hatch"] != "1-escape-hatch/1b.html" || picks["2-feedback-ui"] != "2-feedback-ui/2b.html" {
 		t.Fatalf("unexpected multi-fork picks JSON: %s", stdout.String())
+	}
+}
+
+func startLavagnaData(t *testing.T, dir string, stdin string, args ...string) (string, string, map[string]any, *exec.Cmd, *bytes.Buffer) {
+	t.Helper()
+	cmd := exec.Command(testBinary, args...)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "BROWSER=true"}
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout bytes.Buffer
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stderrR.Close() })
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderrW
+	if err := cmd.Start(); err != nil {
+		_ = stderrW.Close()
+		t.Fatal(err)
+	}
+	_ = stderrW.Close()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	urlCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stderrR)
+		for sc.Scan() {
+			if idx := strings.Index(sc.Text(), "http://127.0.0.1:"); idx >= 0 {
+				urlCh <- strings.TrimSpace(sc.Text()[idx:])
+				return
+			}
+		}
+		urlCh <- ""
+	}()
+
+	var pageURL string
+	select {
+	case pageURL = <-urlCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for lavagna URL")
+	}
+	if pageURL == "" {
+		t.Fatalf("lavagna did not emit a loopback URL for %v", args)
+	}
+	resp, err := http.Get(pageURL + "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var data struct {
+		Token   string         `json:"token"`
+		Payload map[string]any `json:"payload"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		t.Fatal(err)
+	}
+	return pageURL, data.Token, data.Payload, cmd, &stdout
+}
+
+func submitLavagna(t *testing.T, pageURL, token, body string, cmd *exec.Cmd, stdout *bytes.Buffer) map[string]any {
+	t.Helper()
+	origin := strings.Split(pageURL, "/s/")[0]
+	req, err := http.NewRequest("POST", pageURL+"submit", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", origin)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Lavagna-Token", token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("submit status=%d, want 200", resp.StatusCode)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("command failed: %v\nstdout=%s", err, stdout.String())
+	}
+	var got map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &got); err != nil {
+		t.Fatalf("invalid stdout JSON %q: %v", stdout.String(), err)
+	}
+	return got
+}
+
+func TestBenchCanonicalJSONAndSubmit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "eval.json")
+	spec := `{
+		"title": "Renderer Bench",
+		"runs": ["base", "v2"],
+		"winner": "v2",
+		"metrics": [
+			{"id": "scroll_ms", "label": "Scroll", "unit": "ms", "better": "down", "target": 16.7, "target_label": "60 fps", "values": [24.2, 12.1]}
+		],
+		"cases": [
+			{"id": "long-list", "status": ["fail", "pass"], "note": "10k rows"}
+		]
+	}`
+	if err := os.WriteFile(path, []byte(spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pageURL, token, payload, cmd, stdout := startLavagnaData(t, dir, "", "bench", path)
+	bench := payload["bench"].(map[string]any)
+	if bench["source"] != "json" || bench["baseline"] != "base" || bench["compare"] != "v2" {
+		t.Fatalf("unexpected bench header: %+v", bench)
+	}
+	metrics := bench["metrics"].([]any)
+	m0 := metrics[0].(map[string]any)
+	if m0["better"] != "lower" || m0["targetLabel"] != "60 fps" {
+		t.Fatalf("unexpected metric: %+v", m0)
+	}
+	cases := bench["cases"].([]any)
+	c0 := cases[0].(map[string]any)
+	st := c0["status"].(map[string]any)
+	if st["base"] != "fail" || st["v2"] != "pass" {
+		t.Fatalf("unexpected case status: %+v", c0)
+	}
+
+	got := submitLavagna(t, pageURL, token, `{
+		"verdict": "approve",
+		"pick": "v2",
+		"bench": [
+			{"metric": "scroll_ms", "run": "v2", "tag": "fix", "comment": "check jank on Safari"},
+			{"case": "long-list", "tag": "question", "comment": "test 50k rows?"}
+		]
+	}`, cmd, stdout)
+	if got["pick"] != "v2" {
+		t.Fatalf("expected pick=v2, got %+v", got)
+	}
+	comments := got["bench"].([]any)
+	if len(comments) != 2 {
+		t.Fatalf("expected 2 bench comments, got %+v", comments)
+	}
+	first := comments[0].(map[string]any)
+	if _, hasTag := first["tag"]; hasTag {
+		t.Fatalf("expected default fix tag omitted, got %+v", first)
+	}
+	second := comments[1].(map[string]any)
+	if second["tag"] != "question" {
+		t.Fatalf("expected question tag preserved, got %+v", second)
+	}
+}
+
+func TestBenchMapMetricsInlineRunsAndVersionAutoBaseline(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "versions.json")
+	spec := `{
+		"runs": [
+			{"id": "2.10", "scroll_ms": 22.0},
+			{"id": "2.16", "scroll_ms": 17.8},
+			{"id": "2.17", "scroll_ms": 14.1}
+		],
+		"metrics": {
+			"scroll_ms": {"label": "Scroll", "unit": "ms", "better": "lower", "target": 16.7, "target_label": "60 fps, 16.7 ms"}
+		}
+	}`
+	if err := os.WriteFile(path, []byte(spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pageURL, token, payload, cmd, stdout := startLavagnaData(t, dir, "", "bench", path)
+	bench := payload["bench"].(map[string]any)
+	if bench["baseline"] != "2.16" || bench["compare"] != "2.17" {
+		t.Fatalf("expected baseline=2.16 compare=2.17, got %+v", bench)
+	}
+	m0 := bench["metrics"].([]any)[0].(map[string]any)
+	vals := m0["values"].(map[string]any)
+	if vals["2.10"] != 22.0 || vals["2.16"] != 17.8 || vals["2.17"] != 14.1 {
+		t.Fatalf("unexpected inline values: %+v", vals)
+	}
+	submitLavagna(t, pageURL, token, `{"verdict":"approve"}`, cmd, stdout)
+}
+
+func TestBenchGoBenchMultiFileAndStdin(t *testing.T) {
+	dir := t.TempDir()
+	oldTxt := filepath.Join(dir, "old.txt")
+	newTxt := filepath.Join(dir, "new.txt")
+	oldBody := "BenchmarkParse-8 1000 1200 ns/op 512 B/op 4 allocs/op\nBenchmarkParse-8 1000 1000 ns/op 512 B/op 4 allocs/op\n"
+	newBody := "BenchmarkParse-8 1000 800 ns/op 256 B/op 2 allocs/op\n"
+	if err := os.WriteFile(oldTxt, []byte(oldBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newTxt, []byte(newBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pageURL, token, payload, cmd, stdout := startLavagnaData(t, dir, "", "bench", oldTxt, newTxt)
+	bench := payload["bench"].(map[string]any)
+	if bench["source"] != "go-bench" || bench["baseline"] != "old" || bench["compare"] != "new" {
+		t.Fatalf("unexpected go-bench multi-file payload: %+v", bench)
+	}
+	m0 := bench["metrics"].([]any)[0].(map[string]any)
+	vals := m0["values"].(map[string]any)
+	if m0["better"] != "lower" || vals["old"] != float64(1100) || vals["new"] != float64(800) {
+		t.Fatalf("unexpected averaged go-bench metric: %+v", m0)
+	}
+	submitLavagna(t, pageURL, token, `{"verdict":"approve"}`, cmd, stdout)
+
+	// Piped stdin go-bench with sub-benchmarks
+	stdinData := "BenchmarkSort/quick-8 1000 500 ns/op\nBenchmarkSort/radix-8 1000 300 ns/op\n"
+	p2, t2, pay2, c2, o2 := startLavagnaData(t, dir, stdinData, "bench")
+	b2 := pay2["bench"].(map[string]any)
+	if b2["source"] != "go-bench" || len(b2["runs"].([]any)) != 2 {
+		t.Fatalf("unexpected stdin go-bench payload: %+v", b2)
+	}
+	submitLavagna(t, p2, t2, `{"verdict":"approve"}`, c2, o2)
+}
+
+func TestBenchCSVAmbiguousAndJSONLAblation(t *testing.T) {
+	dir := t.TempDir()
+	// Full hyperfine --export-csv gets unit="s" and better="lower".
+	hfPath := filepath.Join(dir, "hyperfine.csv")
+	hfBody := "command,mean,stddev,median,user,system,min,max\nold,1.50,0.10,1.48,1.20,0.10,1.40,1.70\nnew,1.10,0.05,1.09,0.90,0.08,1.05,1.20\n"
+	if err := os.WriteFile(hfPath, []byte(hfBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pageURL, token, payload, cmd, stdout := startLavagnaData(t, dir, "", "bench", hfPath)
+	bench := payload["bench"].(map[string]any)
+	if bench["source"] != "csv" {
+		t.Fatalf("expected source=csv, got %+v", bench)
+	}
+	for _, raw := range bench["metrics"].([]any) {
+		m := raw.(map[string]any)
+		if m["unit"] != "s" || m["better"] != "lower" {
+			t.Fatalf("hyperfine metric %q expected unit=s better=lower, got %+v", m["id"], m)
+		}
+	}
+	submitLavagna(t, pageURL, token, `{"verdict":"approve"}`, cmd, stdout)
+
+	// Generic CSV with mean, score, NaN/Inf, and numeric error column.
+	genPath := filepath.Join(dir, "generic.csv")
+	genBody := "variant,mean,score,error,bad\nold,0.72,42,0.05,NaN\nnew,0.81,44,0.02,Inf\n"
+	if err := os.WriteFile(genPath, []byte(genBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gp, gt, gpay, gc, goBuf := startLavagnaData(t, dir, "", "bench", genPath)
+	gbench := gpay["bench"].(map[string]any)
+	var gotMean, gotScore, gotError bool
+	for _, raw := range gbench["metrics"].([]any) {
+		m := raw.(map[string]any)
+		switch m["id"] {
+		case "mean":
+			gotMean = true
+			if b, ok := m["better"].(string); ok && b != "" {
+				t.Fatalf("generic mean must leave better empty, got %q", b)
+			}
+		case "score":
+			gotScore = true
+			if b, ok := m["better"].(string); ok && b != "" {
+				t.Fatalf("ambiguous score must leave better empty, got %q", b)
+			}
+		case "error":
+			gotError = true
+			if m["better"] != "lower" {
+				t.Fatalf("numeric error column must be kept with better=lower, got %+v", m)
+			}
+		case "bad":
+			t.Fatalf("NaN/Inf-only column must be skipped, got %+v", m)
+		}
+	}
+	if !gotMean || !gotScore || !gotError {
+		t.Fatalf("missing expected generic CSV metrics: %+v", gbench["metrics"])
+	}
+	submitLavagna(t, gp, gt, `{"verdict":"approve"}`, gc, goBuf)
+
+	// JSON case with boolean status array.
+	boolCasePath := filepath.Join(dir, "bool-cases.json")
+	boolCaseBody := `{
+		"runs": ["a", "b"],
+		"metrics": [{"id": "pass_rate", "name": "Pass rate", "unit": "%", "values": [50, 100]}],
+		"cases": [{"id": "c1", "status": [false, true]}]
+	}`
+	if err := os.WriteFile(boolCasePath, []byte(boolCaseBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bp, bt, bpay, bc, boBuf := startLavagnaData(t, dir, "", "bench", boolCasePath)
+	bb := bpay["bench"].(map[string]any)
+	bm0 := bb["metrics"].([]any)[0].(map[string]any)
+	if bm0["label"] != "Pass rate" {
+		t.Fatalf("expected metric label from name='Pass rate', got %+v", bm0)
+	}
+	bst := bb["cases"].([]any)[0].(map[string]any)["status"].(map[string]any)
+	if bst["a"] != "fail" || bst["b"] != "pass" {
+		t.Fatalf("expected boolean status mapped to fail/pass, got %+v", bst)
+	}
+	submitLavagna(t, bp, bt, `{"verdict":"approve"}`, bc, boBuf)
+
+	jlPath := filepath.Join(dir, "ablation.jsonl")
+	jlBody := strings.Join([]string{
+		`{"task":"t1","variant":"base","pass":true,"tokens":100,"note":"ok"}`,
+		`{"task":"t2","variant":"base","pass":false,"tokens":200,"note":"timeout"}`,
+		`{"task":"t1","variant":"fast","pass":true,"tokens":80}`,
+		`{"task":"t2","variant":"fast","pass":true,"tokens":120}`,
+	}, "\n")
+	if err := os.WriteFile(jlPath, []byte(jlBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p2, t2, pay2, c2, o2 := startLavagnaData(t, dir, "", "bench", jlPath)
+	b2 := pay2["bench"].(map[string]any)
+	if b2["source"] != "jsonl" {
+		t.Fatalf("expected source=jsonl, got %+v", b2)
+	}
+	var gotPassRate, gotTokens bool
+	for _, raw := range b2["metrics"].([]any) {
+		m := raw.(map[string]any)
+		vals := m["values"].(map[string]any)
+		if m["id"] == "pass_rate" && m["better"] == "higher" && vals["base"] == float64(50) && vals["fast"] == float64(100) {
+			gotPassRate = true
+		}
+		if m["id"] == "tokens" && m["better"] == "lower" && vals["base"] == float64(150) && vals["fast"] == float64(100) {
+			gotTokens = true
+		}
+	}
+	if !gotPassRate || !gotTokens {
+		t.Fatalf("unexpected jsonl metrics: %+v", b2["metrics"])
+	}
+	cases := b2["cases"].([]any)
+	if len(cases) != 2 {
+		t.Fatalf("expected 2 cases, got %+v", cases)
+	}
+	t2Case := cases[1].(map[string]any)
+	if t2Case["note"].(map[string]any)["base"] != "timeout" {
+		t.Fatalf("expected note timeout on t2 base, got %+v", t2Case)
+	}
+	submitLavagna(t, p2, t2, `{"verdict":"approve"}`, c2, o2)
+}
+
+func TestBenchMixedReviewAndTxtRegression(t *testing.T) {
+	repo := makeTempGitRepo(t)
+	evalPath := filepath.Join(repo, "eval.json")
+	if err := os.WriteFile(evalPath, []byte(`{"runs":["a","b"],"metrics":[{"id":"latency_ms","unit":"ms","values":[10,8]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pageURL, token, payload, cmd, stdout := startLavagnaData(t, repo, "", "review", "--diff", evalPath)
+	if payload["diff"] == nil || payload["bench"] == nil {
+		t.Fatalf("expected both diff and bench in mixed review, got keys=%v", payload)
+	}
+	submitLavagna(t, pageURL, token, `{"verdict":"approve"}`, cmd, stdout)
+
+	// notes.txt must still route to Docs in `lavagna review` mode.
+	notesPath := filepath.Join(repo, "notes.txt")
+	if err := os.WriteFile(notesPath, []byte("plain review note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p2, t2, pay2, c2, o2 := startLavagnaData(t, repo, "", "review", notesPath)
+	if pay2["docs"] == nil || pay2["bench"] != nil {
+		t.Fatalf("expected notes.txt to load as docs (not bench), got docs=%v bench=%v", pay2["docs"], pay2["bench"])
+	}
+	submitLavagna(t, p2, t2, `{"verdict":"approve"}`, c2, o2)
+}
+
+func TestBenchInvalidInputsReturnExit2(t *testing.T) {
+	dir := t.TempDir()
+	broken := filepath.Join(dir, "broken.json")
+	if err := os.WriteFile(broken, []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, args := range map[string][]string{
+		"no args":     {"bench"},
+		"broken json": {"bench", broken},
+	} {
+		cmd := exec.Command(testBinary, args...)
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "BROWSER=true"}
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Errorf("%s: want exit code 2, got err=%v out=%q", name, err, string(out))
+			continue
+		}
+		if !strings.Contains(string(out), `"lavagna":"invalid"`) {
+			t.Errorf("%s: expected invalid JSON response, got %q", name, string(out))
+		}
 	}
 }

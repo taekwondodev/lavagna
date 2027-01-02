@@ -148,10 +148,10 @@ func ValidateBrowser(path string) error {
 	return nil
 }
 
-// NormalizeMode normalizes a workbench mode into review, spec, or view.
+// NormalizeMode normalizes a workbench mode into review, spec, view, or bench.
 func NormalizeMode(mode string) string {
 	switch mode {
-	case "spec", "view":
+	case "spec", "view", "bench":
 		return mode
 	default:
 		return "review"
@@ -167,6 +167,8 @@ func StatusSequence(mode string) string {
 		title, msg = "Spec", "Spec pronta"
 	case "view":
 		title, msg = "Visual", "Visual pronta"
+	case "bench":
+		title, msg = "Bench", "Bench pronto"
 	default:
 		title, msg = "Review", "Review pronta"
 	}

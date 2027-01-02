@@ -12,9 +12,10 @@ import (
 	"github.com/taekwondodev/lavagna/internal/rex"
 )
 
-const helpText = `lavagna review [flags] [target...]   git diff (default), .md spec, visual, or mixed tabs
+const helpText = `lavagna review [flags] [target...]   git diff (default), .md, visual, bench, or mixed tabs
 lavagna spec   [flags] [file.md...]  annotate Markdown spec/ADR/grilling (or stdin)
 lavagna view   [flags] <path...>     visual/UI canvas (images, SVG, HTML, or dir)
+lavagna bench  [flags] [file...]     evals, ablations, benchmarks (.json/.jsonl/.csv/go bench)
 
 Flags: --base REF | --diff | --ac TEXT (repeatable) | --findings FILE | --title TEXT | --within DUR
 Output: one compact JSON line on stdout (verdict + annotated items only).
@@ -32,12 +33,12 @@ func runCommand(args []string) int {
 	case "rex-panel":
 		return runRexPanel(args[1:])
 
-	case "review", "spec", "view":
+	case "review", "spec", "view", "bench":
 		mode := review.Mode(args[0])
 		return runReview(mode, args[1:])
 	}
 
-	return live.Usage(os.Stdout, "unknown command; use: lavagna review | spec | view (or lavagna --help)")
+	return live.Usage(os.Stdout, "unknown command; use: lavagna review | spec | view | bench (or lavagna --help)")
 }
 
 func runRexPanel(args []string) int {
