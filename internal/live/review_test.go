@@ -672,7 +672,7 @@ func TestBenchWorkbenchNavigationNotesAndSubmitInBrowser(t *testing.T) {
 	u.wantText(".bench-metric-sub", "Peak memory, MB")
 
 	// 3. Clicking a bar switches compare run; changing baseline select updates deltas.
-	p.MustEval(`document.querySelector('.bench-bar[data-run-id="v2"]').dispatchEvent(new MouseEvent('click', {bubbles: true}))`, nil)
+	u.click(`.bench-bar[data-run-id="v2"]`)
 	u.wantText(".bench-cmp-name", "v2")
 	u.wantText(`.bench-metric-row[data-metric="scroll"] .bench-delta.delta-good`, "-13%")
 	p.MustEval(`(() => {
@@ -687,8 +687,8 @@ func TestBenchWorkbenchNavigationNotesAndSubmitInBrowser(t *testing.T) {
 		const sel = document.querySelector('.bench-base-select');
 		sel.value = 'v1';
 		sel.dispatchEvent(new Event('change', {bubbles: true}));
-		document.querySelector('.bench-bar[data-run-id="v4"]').dispatchEvent(new MouseEvent('click', {bubbles: true}));
 	})()`, nil)
+	u.click(`.bench-bar[data-run-id="v4"]`)
 
 	// 4. Cases filter buttons (Flipped default -> Failed -> All).
 	var flippedCount, failedCount, allCount int
@@ -706,6 +706,19 @@ func TestBenchWorkbenchNavigationNotesAndSubmitInBrowser(t *testing.T) {
 	if allCount != 4 {
 		t.Fatalf("all case count = %d, want 4", allCount)
 	}
+
+	// 4b. Case + focuses its live composer; adding, removing, and Undo work end-to-end.
+	u.click(`.bench-case-group[data-case-id="c1"] .bench-note-btn`)
+	p.WaitFor(`document.querySelector('.bench-case-group .bench-row-composer textarea') === document.activeElement`)
+	p.Type("Fixed jitter")
+	u.click(".add-note-btn")
+	p.WaitFor(`document.querySelector('.bench-case-group[data-case-id="c1"] .bench-row-notes .comment-card') !== null`)
+	u.click(`.bench-case-group[data-case-id="c1"] .comment-del`)
+	p.WaitFor(`document.querySelector('.bench-case-group[data-case-id="c1"] .bench-row-notes') === null && !document.querySelector('#toast').hidden`)
+	u.click("#toast-action")
+	p.WaitFor(`document.querySelector('.bench-case-group[data-case-id="c1"] .bench-row-notes .comment-card') !== null`)
+	u.click(`.bench-case-group[data-case-id="c1"] .comment-del`)
+	p.WaitFor(`document.querySelector('.bench-case-group[data-case-id="c1"] .bench-row-notes') === null`)
 
 	// 5. Add a bench note + Choose v4 + submit produces compact JSON (default fix tag omitted).
 	u.click(`.bench-metric-row[data-metric="scroll"] .bench-note-btn`)

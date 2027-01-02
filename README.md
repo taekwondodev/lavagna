@@ -1,6 +1,6 @@
 # lavagna
 
-An artifact-native browser workbench for reviewing Git diffs, Markdown specs/ADRs/grilling docs, and visual/UI artifacts, returning one compact JSON decision batch to the invoking shell.
+An artifact-native browser workbench for reviewing Git diffs, Markdown specs/ADRs/grilling docs, visual/UI artifacts, and evals/benchmarks, returning one compact JSON decision batch to the invoking shell.
 
 Zero custom LLM authoring. Zero external Go dependencies. Works in any terminal or agent harness, natively inside Rex (`terminal-browser`) or any browser.
 
@@ -18,6 +18,7 @@ Building requires the Go version in [`go.mod`](go.mod). `make uninstall` removes
 lavagna review [flags] [target...]   # Smart default: Git diff, .md spec, visual, or mixed tabs
 lavagna spec   [flags] [file.md...]  # Annotate Markdown spec / ADR / grilling doc (or stdin)
 lavagna view   [flags] <path...>     # Visual & UI canvas (images, SVG, HTML, bundle dir, or 1 dir/fork)
+lavagna bench  [flags] [file...]     # Evals, ablations & benchmarks (JSON, JSONL, CSV/TSV, go test -bench)
 ```
 
 All commands are **one-shot**: open in Rex/browser, inspect and annotate, press `Ctrl+Enter` to emit one compact JSON line on `stdout`, and exit automatically.

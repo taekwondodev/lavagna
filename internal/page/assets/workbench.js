@@ -590,6 +590,7 @@
         focusVisualComposer();
       } else if (key === "bench" && benchView) {
         syncBenchView();
+        focusBenchComposer();
       }
     }
     // Any view change (mode, document, sidebar) can change the next step.
@@ -643,6 +644,7 @@
       focusVisualComposer();
     } else if (state.activeTab === "bench" && benchView) {
       syncBenchView();
+      focusBenchComposer();
     } else {
       renderWorkspace();
     }
@@ -4083,7 +4085,7 @@
         hideSelectionPopover();
         return;
       }
-      const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.isContentEditable);
+      const typing = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT" || e.target.isContentEditable);
       if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (e.key === "?") {
@@ -4202,12 +4204,28 @@
     );
   }
 
+  function isMixedBenchPick() {
+    return Boolean((state.payload.visuals || []).length > 0);
+  }
+
+  function focusBenchComposer() {
+    if (!benchView || !state.benchComposer) return;
+    const comp = state.benchComposer;
+    if (comp.metric) {
+      const rec = benchView.metricRows.get(comp.metric);
+      if (rec && rec.composerSlot && !rec.composerSlot.hidden) focusComposer(rec.composerSlot);
+    } else if (comp.case && benchView.casesSection) {
+      const slot = benchView.casesSection.list.querySelector(".bench-row-composer");
+      if (slot) focusComposer(slot);
+    }
+  }
+
   function buildBenchHeroSVG(bench, metric, widthPx) {
     const runs = bench.runs || [];
     const hasTarget = typeof metric.target === "number" && Number.isFinite(metric.target);
     const W = Math.max(300, Math.min(780, Math.round(widthPx || 760)));
     const H = 184;
-    const padTop = hasTarget ? 34 : 28;
+    const padTop = hasTarget ? 42 : 28;
     const padBottom = 34;
     const padLeft = 10;
     const padRight = 10;
@@ -4215,18 +4233,26 @@
     const plotH = H - padTop - padBottom;
     const baselineY = padTop + plotH;
 
-    let maxVal = 0;
+    const allVals = [0];
     for (const r of runs) {
       const v = metric.values ? metric.values[r.id] : undefined;
-      if (typeof v === "number" && Number.isFinite(v) && v > maxVal) maxVal = v;
+      if (typeof v === "number" && Number.isFinite(v)) allVals.push(v);
     }
-    if (hasTarget && metric.target > maxVal) maxVal = metric.target;
-    const scaleMax = maxVal > 0 ? maxVal * 1.18 : 1;
+    if (hasTarget) allVals.push(metric.target);
+    const minVal = Math.min(...allVals);
+    const maxVal = Math.max(...allVals);
+    const span = maxVal - minVal;
+    const padLo = minVal < 0 ? Math.max(Math.abs(minVal) * 0.18, span * 0.08) : 0;
+    const padHi = maxVal > 0 ? Math.max(maxVal * 0.18, span * 0.08) : (minVal < 0 ? 0 : 1);
+    const scaleMin = minVal - padLo;
+    const scaleMax = maxVal + padHi;
+    const scaleRange = Math.max(1e-9, scaleMax - scaleMin);
 
     const mapY = (val) => {
-      const clamped = Math.max(0, Math.min(scaleMax, val));
-      return baselineY - (clamped / scaleMax) * plotH;
+      const clamped = Math.max(scaleMin, Math.min(scaleMax, val));
+      return baselineY - ((clamped - scaleMin) / scaleRange) * plotH;
     };
+    const zeroY = mapY(0);
 
     const cmpVal = metric.values ? metric.values[state.benchCompare] : undefined;
     const aria = metric.label + (typeof cmpVal === "number" ? ": " + formatBenchVal(cmpVal) + (metric.unit ? " " + metric.unit : "") + " on " + benchRunLabel(state.benchCompare) : "");
@@ -4240,8 +4266,20 @@
 
     const n = Math.max(1, runs.length);
     const slotW = plotW / n;
-    const barW = Math.max(18, Math.min(72, slotW * 0.56));
+    const barW = Math.min(72, Math.max(2, slotW * 0.6));
     const maxChars = Math.max(4, Math.floor((slotW - 6) / 7.2));
+
+    if (minVal < 0) {
+      svg.appendChild(svgEl("line", {
+        class: "bench-zero-line",
+        x1: padLeft,
+        y1: zeroY.toFixed(1),
+        x2: W - padRight,
+        y2: zeroY.toFixed(1),
+        stroke: "var(--line)",
+        "stroke-width": "1",
+      }));
+    }
 
     // Layer 1: interactive bars + labels.
     // Layer 2: dashed target line (above bars).
@@ -4254,21 +4292,25 @@
       const cx = padLeft + slotW * (i + 0.5);
       const rawV = metric.values ? metric.values[run.id] : undefined;
       const hasV = typeof rawV === "number" && Number.isFinite(rawV);
-      const val = hasV ? Math.max(0, rawV) : 0;
-      const y = mapY(val);
-      const barH = hasV ? Math.max(2, baselineY - y) : 0;
+      const isNeg = hasV && rawV < 0;
+      const y = hasV ? mapY(rawV) : zeroY;
+      const barH = hasV ? Math.max(2, Math.abs(zeroY - y)) : 0;
+      const barTop = isNeg ? zeroY : zeroY - barH;
       const isCmp = run.id === state.benchCompare;
       const isBase = run.id === state.benchBaseline && run.id !== state.benchCompare;
-      const valY = Math.max(14, (hasV ? baselineY - barH : baselineY) - 7);
+      const valText = hasV ? formatBenchVal(rawV) : "—";
+      const valY = isNeg
+        ? Math.min(baselineY - 4, barTop + barH + 13)
+        : Math.max(14, barTop - 7);
 
       const g = svgEl("g", {
         class: "bench-bar" + (isCmp ? " active" : ""),
         "data-run-id": run.id,
         role: "button",
         tabindex: "0",
-        "aria-label": "Compare " + (run.label || run.id) + (hasV ? ": " + formatBenchVal(rawV) + (metric.unit ? " " + metric.unit : "") : ""),
+        "aria-label": "Compare " + (run.label || run.id) + (hasV ? ": " + valText + (metric.unit ? " " + metric.unit : "") : ""),
       });
-      g.appendChild(svgEl("title", {}, (run.label || run.id) + (hasV ? ": " + formatBenchVal(rawV) + (metric.unit ? " " + metric.unit : "") : ": —")));
+      g.appendChild(svgEl("title", {}, (run.label || run.id) + (hasV ? ": " + valText + (metric.unit ? " " + metric.unit : "") : ": —")));
       // Transparent hit area covering the full column for effortless clicks.
       g.appendChild(svgEl("rect", {
         x: (cx - slotW / 2).toFixed(1),
@@ -4279,10 +4321,20 @@
       }));
 
       if (hasV) {
-        g.appendChild(svgEl("path", {
-          class: "bench-bar-rect",
-          d: roundedTopBarPath(cx - barW / 2, baselineY - barH, barW, barH, 6),
-        }));
+        if (isNeg) {
+          g.appendChild(svgEl("rect", {
+            class: "bench-bar-rect",
+            x: (cx - barW / 2).toFixed(1),
+            y: barTop.toFixed(1),
+            width: barW.toFixed(1),
+            height: barH.toFixed(1),
+          }));
+        } else {
+          g.appendChild(svgEl("path", {
+            class: "bench-bar-rect",
+            d: roundedTopBarPath(cx - barW / 2, barTop, barW, barH, 6),
+          }));
+        }
       }
 
       g.appendChild(svgEl("text", {
@@ -4320,8 +4372,9 @@
         x: cx.toFixed(1),
         y: valY.toFixed(1),
         "text-anchor": "middle",
-      }, hasV ? formatBenchVal(rawV) : "—"));
-      barValPositions.push({ cx, valY });
+      }, valText));
+      const valHalfW = Math.max(12, valText.length * 3.8 + 4);
+      barValPositions.push({ left: cx - valHalfW, right: cx + valHalfW, y: valY });
     });
 
     let targetLabelEl = null;
@@ -4339,9 +4392,17 @@
       const tLeft = W - padRight - estW - 14;
       const tRight = W - padRight;
       let tLabelY = Math.max(13, ty - 6);
-      for (const pos of barValPositions) {
-        if (pos.cx >= tLeft && pos.cx <= tRight && Math.abs(pos.valY - tLabelY) < 18) {
-          tLabelY = Math.max(13, Math.min(tLabelY, pos.valY - 17));
+      let changed = true;
+      for (let iter = 0; changed && iter < 8; iter++) {
+        changed = false;
+        for (const pos of barValPositions) {
+          if (tRight > pos.left && tLeft < pos.right && Math.abs(pos.y - tLabelY) < 17) {
+            const nextY = Math.max(13, pos.y - 17);
+            if (nextY < tLabelY) {
+              tLabelY = nextY;
+              changed = true;
+            }
+          }
         }
       }
       targetLabelEl = svgEl("text", {
@@ -4511,8 +4572,7 @@
           state.benchMetricIdx = idx;
           openComposer("benchComposer", { metric: m.id, case: "", run: state.benchCompare, tag: "fix", text: "" });
           syncBenchView();
-          const slot = metricRows.get(m.id)?.composerSlot;
-          if (slot) focusComposer(slot);
+          focusBenchComposer();
           updateFooter();
         },
       });
@@ -4551,7 +4611,12 @@
       type: "button",
       class: "secondary-btn compact pick-btn",
       onclick: () => {
-        state.pick = state.pick === state.benchCompare ? "" : state.benchCompare;
+        if (isMixedBenchPick()) {
+          if (state.picks.bench === state.benchCompare) delete state.picks.bench;
+          else state.picks.bench = state.benchCompare;
+        } else {
+          state.pick = state.pick === state.benchCompare ? "" : state.benchCompare;
+        }
         syncBenchFooter();
         updateFooter();
       },
@@ -4658,7 +4723,8 @@
   function syncBenchFooter() {
     if (!benchView) return;
     const cmpLabel = benchRunLabel(state.benchCompare);
-    const picked = state.pick === state.benchCompare && Boolean(state.benchCompare);
+    const curPick = isMixedBenchPick() ? state.picks.bench : state.pick;
+    const picked = curPick === state.benchCompare && Boolean(state.benchCompare);
     benchView.pickBtn.textContent = picked ? "Chosen: " + cmpLabel : "Choose " + cmpLabel;
     benchView.pickBtn.classList.toggle("on", picked);
     benchView.pickBtn.setAttribute("aria-pressed", String(picked));
@@ -4672,7 +4738,7 @@
     if (!benchView) return;
     const comp = state.benchComposer;
     benchView.metricRows.forEach((rec, mId) => {
-      const notes = state.benchComments.filter((c) => c.metric === mId);
+      const notes = state.benchComments.filter((c) => c.metric && c.metric === mId);
       rec.noteBadge.hidden = notes.length === 0;
       rec.noteBadge.textContent = String(notes.length);
       rec.notesSlot.innerHTML = "";
@@ -4680,7 +4746,7 @@
       notes.forEach((n) => {
         rec.notesSlot.appendChild(noteCard(n, n.run ? benchRunLabel(n.run) : "", () => removeWithUndo("benchComments", n)));
       });
-      if (comp && comp.metric === mId) {
+      if (comp && comp.metric && comp.metric === mId) {
         rec.composerSlot.hidden = false;
         renderBenchComposerInto(rec.composerSlot, rec.metric.label, comp);
       } else {
@@ -4751,8 +4817,7 @@
         onclick: () => {
           openComposer("benchComposer", { metric: "", case: c.id, run: state.benchCompare, tag: "fix", text: "" });
           syncBenchAnnotations();
-          const slot = group.querySelector(".bench-row-composer");
-          if (slot) focusComposer(slot);
+          focusBenchComposer();
           updateFooter();
         },
       });
@@ -4769,7 +4834,7 @@
         ]),
       ]));
 
-      const notes = state.benchComments.filter((n) => n.case === c.id);
+      const notes = state.benchComments.filter((n) => n.case && n.case === c.id);
       if (notes.length) {
         const notesSlot = el("div", { class: "bench-row-notes" });
         notes.forEach((n) => {
@@ -4778,7 +4843,7 @@
         group.appendChild(notesSlot);
       }
 
-      if (comp && comp.case === c.id) {
+      if (comp && comp.case && comp.case === c.id) {
         const composerSlot = el("div", { class: "bench-row-composer" });
         renderBenchComposerInto(composerSlot, c.label, comp);
         group.appendChild(composerSlot);

@@ -6,8 +6,8 @@ Lavagna is a zero-dependency Go CLI that serves an ephemeral, loopback-only revi
 
 | Owner | Responsibility | Reference |
 | --- | --- | --- |
-| [`main.go`](../main.go) | Parse `review`, `spec`, `view`, `--help`, and internal `rex-panel` commands | [Commands](review.md#commands) |
-| [`internal/review`](../internal/review) | Load Git diffs, critical-path classification (optional `docs/agents/review-rules.json` + zero-config heuristics), structured findings/ACs, GFM Markdown with source-line maps and diagrams, and bounded visual/HTML bundles | [Review workbench](review.md) |
+| [`main.go`](../main.go) | Parse `review`, `spec`, `view`, `bench`, `--help`, and internal `rex-panel` commands | [Commands](review.md#commands) |
+| [`internal/review`](../internal/review) | Load Git diffs, critical-path classification (optional `docs/agents/review-rules.json` + zero-config heuristics), structured findings/ACs, GFM Markdown with source-line maps and diagrams, bounded visual/HTML bundles, and eval/ablation/benchmark outputs | [Review workbench](review.md) |
 | [`internal/highlight`](../internal/highlight) | Zero-dependency lexical syntax highlighting for diffs and Markdown code blocks | [`highlight.go`](../internal/highlight/highlight.go) |
 | [`internal/diagram`](../internal/diagram) | Parse standard Mermaid (`flowchart LR`/`TD`, `sequenceDiagram`) and short `flow`/`sequence` blocks, measure labels with the embedded font, and emit static SVG for Markdown specs | [Markdown specs](review.md#markdown-specs-diagrams-and-grilling) |
 | [`internal/live`](../internal/live) | Run the one-shot loopback HTTP server, enforce capability/Origin/token checks, serve sandboxed frames, save pin crops, open/close Rex or open browser, and emit compact JSON | [One-shot flow](#one-shot-flow) |
@@ -19,7 +19,7 @@ Lavagna is a zero-dependency Go CLI that serves an ephemeral, loopback-only revi
 
 1. `review.Load` inspects positional targets, flags, Git state, optional `docs/agents/review-rules.json` (`critical_paths`), and optional `--findings` JSON directly from disk without LLM authoring.
 2. `live.Run` binds `127.0.0.1:0` with a random 64-hex capability path (`/s/<cap>/`) and a random per-run `Lavagna-Token`, prints the URL to `stderr`, and opens the page via `$BROWSER`, Rex (`internal/rex`, emitting OSC 7501 `blocked` status on the split block), or macOS `open`.
-3. The workbench fetches `/s/<cap>/data`, renders Changes, Document, and/or Visuals tabs, optionally uploads pin-crop PNGs to `/s/<cap>/crop` (stored in a `0700` temporary directory), and posts the decision batch to `/s/<cap>/submit` (or `/s/<cap>/cancel`).
+3. The workbench fetches `/s/<cap>/data`, renders Changes, Document, Visuals, and/or Benchmarks tabs, optionally uploads pin-crop PNGs to `/s/<cap>/crop` (stored in a `0700` temporary directory), and posts the decision batch to `/s/<cap>/submit` (or `/s/<cap>/cancel`).
 4. `live.Run` writes exactly one compact JSON line to `stdout`, closes any Rex split block it opened, shuts down the HTTP server, and exits. Cancelled or timed-out runs delete any temporary crop directory before exiting.
 
 ## Isolation boundaries

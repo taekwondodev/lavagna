@@ -374,6 +374,20 @@ const layoutProblems = `(() => {
 		const size = parseFloat(getComputedStyle(tx).fontSize) * svg.getBoundingClientRect().width / vb.width;
 		if (size < 11.99) out.push('diagram text below 12px (' + size.toFixed(1) + 'px): "' + tx.textContent.slice(0, 30) + '"');
 	}
+	const benchTexts = [...document.querySelectorAll('.bench-hero-svg text')].filter(visible).map((el) => ({
+		text: el.textContent.trim(),
+		r: el.getBoundingClientRect(),
+	}));
+	for (let i = 0; i < benchTexts.length; i++) {
+		for (let j = i + 1; j < benchTexts.length; j++) {
+			const a = benchTexts[i].r, b = benchTexts[j].r;
+			const overlapX = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+			const overlapY = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+			if (overlapX > 2 && overlapY > 2) {
+				out.push('bench hero text overlap: "' + benchTexts[i].text + '" and "' + benchTexts[j].text + '"');
+			}
+		}
+	}
 	const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
 	const seen = new Set();
 	while (walker.nextNode()) {

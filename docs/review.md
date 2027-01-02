@@ -13,6 +13,9 @@ cat brief.md | lavagna spec            # Markdown from stdin
 lavagna view before.png after.png      # Visual comparison canvas
 lavagna view ./prototype-dir           # Sandboxed HTML prototype + viewport presets
 lavagna view ./fork-1 ./fork-2         # Multi-fork visual choices in one run
+lavagna bench eval.json                # Evals, ablations & benchmarks (JSON/JSONL/CSV/TSV)
+lavagna bench old.txt new.txt          # Compare go test -bench outputs
+lavagna review --diff ablation.jsonl   # Changes + Benchmarks tabs in one run
 ```
 
 `lavagna` requires no session environment variables and no `close` command. Press `Ctrl/⌘+Enter` (or click the send button: **Approve & send**, **Request changes & send**, or **Send comments**) to send the compact JSON batch and terminate the process cleanly. Click **Cancel review** (or press `Ctrl+C` in the terminal) to emit `{"lavagna":"cancelled"}`; when notes, choices, or decisions are staged, the button first asks **Discard N notes?** (or **Discard N items?** when choices or decisions are included) and needs a second click; Esc or clicking anywhere else keeps your work. Acceptance-criterion statuses loaded with `--findings` do not count as staged work. Pass `--within 10m` when running inside a bounded shell tool timeout to emit `{"lavagna":"timeout"}` cleanly instead of being killed.
@@ -56,11 +59,22 @@ Frequent actions stay within one or two clicks: approve with no notes (1, or `Ct
 - Pass 2+ option directories (`lavagna view ./fork-1 ./fork-2`, or mixed via `lavagna review`) to compare independent forks in one run: a fork bar switches between boards (with `★` on chosen forks and a **Next** jump), each with its own **Choose this** returned under `"picks"`.
 - Click on an image/SVG (or enable **Pin on page** for HTML frames) to drop a numbered spatial pin. Pins on images/SVGs automatically capture a cropped PNG around the clicked point and return its host path in `"crop"`.
 
+## Benchmarks, evals, and ablations
+
+`lavagna bench` loads `.json`, `.jsonl`, `.csv`/`.tsv`, or one or more `go test -bench` `.txt` outputs (or reads `stdin`) into a compact comparison workbench:
+
+- **Hero bar chart** for the active metric with an optional dashed threshold line (`target` / `targetLabel`).
+- **Metric rows** that can be clicked or stepped with `↑` / `↓`, each showing an inline sparkline and directional or neutral `%` delta against the selected baseline.
+- **Baseline switcher** to compare any run against another without reloading.
+- **Optional Cases table** with flip/failure filters to inspect per-case status changes across runs.
+- **1-click decisions:** click **Approve & send** (`Ctrl/⌘+Enter`), click **Choose** on a run to return it as `"pick"`, or click `+` on a metric/case row to attach notes returned under `"bench"`.
+
 ## Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
 | `j` / `k` | Next / previous diff file |
+| `↑` / `↓` | Previous / next benchmark metric |
 | `n` | Next critical file |
 | `s` | Toggle Unified / Side by side diff |
 | `f` | Toggle sidebar (file tree / contents / visual list) |
@@ -68,7 +82,7 @@ Frequent actions stay within one or two clicks: approve with no notes (1, or `Ct
 | `/` | Focus file filter |
 | `Click` / `Shift+Click` | Comment on a diff line or line range |
 | `t` | Toggle Light / Dark theme for this run |
-| `1` / `2` / `3` | Switch Changes / Document / Visuals tab |
+| `1` / `2` / `3` / `4` | Switch Changes / Document / Visuals / Benchmarks tab |
 | `Space` | Flip to the next variant in Flip mode |
 | `Ctrl/⌘+Enter` | Add the open note, or send the review and exit |
 | `Esc` | Close the open note, popover, or sheet |
@@ -94,6 +108,7 @@ With annotations, findings, ACs, grilling choices, or visual pins:
   "visual": [{"target": "after.png", "x": 0.5, "y": 0.4, "comment": "Align button", "crop": "/tmp/lavagna-crops-.../pin-1.png"}],
   "pick": "after.png",
   "picks": {"escape-hatch": "escape-hatch/1b.html", "feedback-ui": "feedback-ui/2d.html"},
+  "bench": [{"metric": "latency_ms", "comment": "Regressed on cold cache"}],
   "findings": {"F-1": {"decision": "waive", "note": "Accepted for v2"}},
   "acs": {"AC-1": "pass"}
 }

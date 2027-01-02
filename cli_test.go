@@ -1106,9 +1106,18 @@ func TestBenchInvalidInputsReturnExit2(t *testing.T) {
 	if err := os.WriteFile(broken, []byte("{not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	realFile := filepath.Join(dir, "real.json")
+	if err := os.WriteFile(realFile, []byte(`{"runs":["a","b"],"metrics":[{"id":"m","values":[1,2]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symFile := filepath.Join(dir, "link.json")
+	if err := os.Symlink(realFile, symFile); err != nil {
+		t.Fatal(err)
+	}
 	for name, args := range map[string][]string{
-		"no args":     {"bench"},
-		"broken json": {"bench", broken},
+		"no args":      {"bench"},
+		"broken json":  {"bench", broken},
+		"symlink file": {"bench", symFile},
 	} {
 		cmd := exec.Command(testBinary, args...)
 		cmd.Dir = dir
@@ -1123,4 +1132,113 @@ func TestBenchInvalidInputsReturnExit2(t *testing.T) {
 			t.Errorf("%s: expected invalid JSON response, got %q", name, string(out))
 		}
 	}
+}
+
+func TestBenchClosingPassEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+
+	// (a) Map-keyed values and status in canonical JSON.
+	mapPath := filepath.Join(dir, "map.json")
+	mapBody := `{
+		"runs": ["base", "v2"],
+		"metrics": [{"id": "lat", "unit": "ms", "values": {"base": 20, "v2": 10}}],
+		"cases": [{"id": "c1", "status": {"base": "fail", "v2": "pass"}}]
+	}`
+	if err := os.WriteFile(mapPath, []byte(mapBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, tok, pay, cmd, out := startLavagnaData(t, dir, "", "bench", mapPath)
+	mb := pay["bench"].(map[string]any)
+	mVals := mb["metrics"].([]any)[0].(map[string]any)["values"].(map[string]any)
+	cStat := mb["cases"].([]any)[0].(map[string]any)["status"].(map[string]any)
+	if mVals["base"] != float64(20) || mVals["v2"] != float64(10) || cStat["base"] != "fail" || cStat["v2"] != "pass" {
+		t.Fatalf("unexpected map-keyed JSON payload: %+v", mb)
+	}
+	submitLavagna(t, p, tok, `{"verdict":"approve"}`, cmd, out)
+
+	// (b) TSV file.
+	tsvPath := filepath.Join(dir, "eval.tsv")
+	tsvBody := "variant\tcost\nold\t$1.50\nnew\t$0.90\n"
+	if err := os.WriteFile(tsvPath, []byte(tsvBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, tok, pay, cmd, out = startLavagnaData(t, dir, "", "bench", tsvPath)
+	tb := pay["bench"].(map[string]any)
+	tm := tb["metrics"].([]any)[0].(map[string]any)
+	if tm["unit"] != "$" || tm["better"] != "lower" {
+		t.Fatalf("expected cell-detected $ unit with better=lower, got %+v", tm)
+	}
+	submitLavagna(t, p, tok, `{"verdict":"approve"}`, cmd, out)
+
+	// (c) Single-file go test -bench.
+	singleGoPath := filepath.Join(dir, "single.txt")
+	singleGoBody := "BenchmarkAlpha-8 1000 400 ns/op 64 B/op\nBenchmarkBeta-8 1000 200 ns/op 32 B/op\n"
+	if err := os.WriteFile(singleGoPath, []byte(singleGoBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, tok, pay, cmd, out = startLavagnaData(t, dir, "", "bench", singleGoPath)
+	sgb := pay["bench"].(map[string]any)
+	if sgb["source"] != "go-bench" || len(sgb["runs"].([]any)) != 2 || len(sgb["metrics"].([]any)) != 2 {
+		t.Fatalf("unexpected single-file go-bench payload: %+v", sgb)
+	}
+	submitLavagna(t, p, tok, `{"verdict":"approve"}`, cmd, out)
+
+	// (e) JSONL with "status": "error" counting in pass_rate denominator (50%, not 100%),
+	//     and numeric "pass" column kept as a metric.
+	errJL := filepath.Join(dir, "err.jsonl")
+	errBody := strings.Join([]string{
+		`{"task":"t1","variant":"v1","status":"pass"}`,
+		`{"task":"t2","variant":"v1","status":"error"}`,
+		`{"task":"t3","variant":"v1","status":"skip"}`,
+	}, "\n")
+	if err := os.WriteFile(errJL, []byte(errBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, tok, pay, cmd, out = startLavagnaData(t, dir, "", "bench", errJL)
+	eb := pay["bench"].(map[string]any)
+	em := eb["metrics"].([]any)[0].(map[string]any)
+	if em["id"] != "pass_rate" || em["values"].(map[string]any)["v1"] != float64(50) {
+		t.Fatalf("expected error counted in pass_rate denominator (50%%) and skip excluded, got %+v", em)
+	}
+	submitLavagna(t, p, tok, `{"verdict":"approve"}`, cmd, out)
+
+	numPassCSV := filepath.Join(dir, "numpass.csv")
+	numPassBody := "variant,pass\nold,0.82\nnew,0.91\n"
+	if err := os.WriteFile(numPassCSV, []byte(numPassBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, tok, pay, cmd, out = startLavagnaData(t, dir, "", "bench", numPassCSV)
+	nb := pay["bench"].(map[string]any)
+	nm := nb["metrics"].([]any)[0].(map[string]any)
+	if nm["id"] != "pass" || nm["values"].(map[string]any)["old"] != 0.82 {
+		t.Fatalf("numeric pass column must stay a metric, got %+v", nm)
+	}
+	submitLavagna(t, p, tok, `{"verdict":"approve"}`, cmd, out)
+
+	// (f) Duplicate CSV header units Memory (MB),Memory (KB) get distinct metric IDs.
+	dupCSV := filepath.Join(dir, "dup.csv")
+	dupBody := "variant,Memory (MB),Memory (KB)\nold,120,2048\nnew,100,1024\n"
+	if err := os.WriteFile(dupCSV, []byte(dupBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, tok, pay, cmd, out = startLavagnaData(t, dir, "", "bench", dupCSV)
+	db := pay["bench"].(map[string]any)
+	dMetrics := db["metrics"].([]any)
+	if len(dMetrics) != 2 {
+		t.Fatalf("expected 2 metrics, got %+v", dMetrics)
+	}
+	id0 := dMetrics[0].(map[string]any)["id"].(string)
+	id1 := dMetrics[1].(map[string]any)["id"].(string)
+	if id0 == id1 || id0 == "" || id1 == "" {
+		t.Fatalf("expected distinct non-empty metric IDs, got %q and %q", id0, id1)
+	}
+	submitLavagna(t, p, tok, `{"verdict":"approve"}`, cmd, out)
+
+	// (g) Single-line JSONL piped via stdin.
+	p, tok, pay, cmd, out = startLavagnaData(t, dir, `{"variant":"v1","latency_ms":12.5}`+"\n", "bench")
+	slb := pay["bench"].(map[string]any)
+	if slb["source"] != "jsonl" || len(slb["runs"].([]any)) != 1 || len(slb["metrics"].([]any)) != 1 {
+		t.Fatalf("unexpected single-line JSONL stdin payload: %+v", slb)
+	}
+	submitLavagna(t, p, tok, `{"verdict":"approve"}`, cmd, out)
 }

@@ -168,7 +168,7 @@ func StatusSequence(mode string) string {
 	case "view":
 		title, msg = "Visual", "Visual pronta"
 	case "bench":
-		title, msg = "Bench", "Bench pronto"
+		title, msg = "Bench", "Bench ready"
 	default:
 		title, msg = "Review", "Review pronta"
 	}

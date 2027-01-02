@@ -120,8 +120,8 @@ var textPairs = [][2]string{
 	{"on-accent", "accent"}, {"on-accent", "accent-hover"},
 	{"warn", "surface"}, {"warn", "surface-2"}, {"warn", "warn-soft"}, {"on-warn", "warn-fill"},
 	{"danger", "surface"}, {"danger", "danger-soft"},
-	{"add-ink", "surface"}, {"add-ink", "surface-2"}, {"add-ink", "add-gutter"},
-	{"del-ink", "surface"}, {"del-ink", "surface-2"}, {"del-ink", "del-gutter"},
+	{"add-ink", "surface"}, {"add-ink", "surface-2"}, {"add-ink", "add-gutter"}, {"add-ink", "add-bg"},
+	{"del-ink", "surface"}, {"del-ink", "surface-2"}, {"del-ink", "del-gutter"}, {"del-ink", "del-bg"},
 	{"hunk-ink", "hunk-bg"},
 	{"ink", "add-bg"}, {"ink", "del-bg"}, {"ink", "select-bg"}, {"ink", "accent-soft"}, {"ink", "warn-soft"},
 	{"toast-ink", "toast-bg"}, {"toast-action", "toast-bg"},
@@ -238,7 +238,7 @@ func TestWorkbenchCopyIsEnglish(t *testing.T) {
 	if !strings.Contains(string(html), `<html lang="en">`) {
 		t.Error(`workbench.html must declare <html lang="en">`)
 	}
-	files := []string{"workbench.html", "assets/workbench.js", "assets/workbench.css", "../review/critical.go", "../review/markdown.go",
+	files := []string{"workbench.html", "assets/workbench.js", "assets/workbench.css", "../review/critical.go", "../review/markdown.go", "../review/bench.go",
 		"../diagram/svg.go", "../diagram/flow.go", "../diagram/sequence.go"}
 	for _, f := range files {
 		b, err := os.ReadFile(f)

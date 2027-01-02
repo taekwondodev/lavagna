@@ -7,8 +7,10 @@ const (
 	MaxFileBytes    = 512 << 10
 	MaxUntracked    = 40
 	MaxDocBytes     = 2 << 20
-	MaxFindingsByte = 2 << 20
-	MaxBenchBytes   = 2 << 20
+	MaxFindingsByte    = 2 << 20
+	MaxBenchBytes      = 2 << 20
+	MaxBenchFiles      = 32
+	MaxBenchTotalBytes = 8 << 20
 )
 
 // Mode selects the default behavior when no explicit targets are given.

@@ -8,6 +8,8 @@
     "internal/review/git.go",
     "internal/review/visual.go",
     "internal/review/markdown.go",
+    "internal/review/bench.go",
+    "internal/review/load.go",
     "internal/rex/**",
     "SECURITY.md",
     "scripts/measure-context.py"

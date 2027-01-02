@@ -80,16 +80,27 @@ func listBenchDir(dir string) ([]string, error) {
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no benchmark files found in %q", dir)
 	}
+	if len(out) > MaxBenchFiles {
+		return nil, fmt.Errorf("benchmark directory %q has %d files (max %d)", dir, len(out), MaxBenchFiles)
+	}
 	return out, nil
 }
 
 func loadBench(targets []string, stdin io.Reader) (*BenchView, error) {
+	if len(targets) > MaxBenchFiles {
+		return nil, fmt.Errorf("too many benchmark files (%d, max %d)", len(targets), MaxBenchFiles)
+	}
 	files := make([]benchFile, 0, len(targets))
+	totalBytes := 0
 	for _, t := range targets {
 		if t == "-" {
 			b, err := readBenchStdin(stdin)
 			if err != nil {
 				return nil, err
+			}
+			totalBytes += len(b)
+			if totalBytes > MaxBenchTotalBytes {
+				return nil, fmt.Errorf("benchmark inputs exceed %d total bytes", MaxBenchTotalBytes)
 			}
 			files = append(files, benchFile{name: "stdin", stem: "stdin", data: b})
 			continue
@@ -115,6 +126,10 @@ func loadBench(targets []string, stdin io.Reader) (*BenchView, error) {
 		}
 		if len(b) > MaxBenchBytes {
 			return nil, fmt.Errorf("bench file %q exceeds %d bytes", t, MaxBenchBytes)
+		}
+		totalBytes += len(b)
+		if totalBytes > MaxBenchTotalBytes {
+			return nil, fmt.Errorf("benchmark inputs exceed %d total bytes", MaxBenchTotalBytes)
 		}
 		base := filepath.Base(t)
 		files = append(files, benchFile{
@@ -158,8 +173,8 @@ func loadBench(targets []string, stdin io.Reader) (*BenchView, error) {
 				bv, err = parseGoBench(files)
 			case len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '['):
 				bv, err = parseBenchJSON(trimmed)
-				if err != nil && trimmed[0] == '{' {
-					if jlv, jlerr := parseBenchJSONL(trimmed); jlerr == nil {
+				if (err != nil || bv == nil || len(bv.Runs) == 0 || len(bv.Metrics) == 0) && trimmed[0] == '{' {
+					if jlv, jlerr := parseBenchJSONL(trimmed); jlerr == nil && jlv != nil && len(jlv.Runs) > 0 && len(jlv.Metrics) > 0 {
 						bv, err = jlv, nil
 					}
 				}
@@ -249,7 +264,62 @@ func finalizeBench(b *BenchView) (*BenchView, error) {
 			}
 		}
 	}
+	usedMetrics := make(map[string]bool, len(b.Metrics))
+	for i := range b.Metrics {
+		m := &b.Metrics[i]
+		base := strings.TrimSpace(m.ID)
+		if base == "" {
+			base = strings.TrimSpace(m.Label)
+		}
+		if base == "" {
+			base = fmt.Sprintf("metric-%d", i+1)
+		}
+		id := base
+		if usedMetrics[id] {
+			if su := slugBenchUnit(m.Unit); su != "" && !usedMetrics[base+"_"+su] {
+				id = base + "_" + su
+			} else {
+				for n := 2; usedMetrics[id]; n++ {
+					id = fmt.Sprintf("%s_%d", base, n)
+				}
+			}
+		}
+		usedMetrics[id] = true
+		m.ID = id
+		if m.Label == "" {
+			m.Label = id
+		}
+	}
+	usedCases := make(map[string]bool, len(b.Cases))
+	for i := range b.Cases {
+		c := &b.Cases[i]
+		base := strings.TrimSpace(c.ID)
+		if base == "" {
+			base = fmt.Sprintf("case-%d", i+1)
+		}
+		id := base
+		for n := 2; usedCases[id]; n++ {
+			id = fmt.Sprintf("%s_%d", base, n)
+		}
+		usedCases[id] = true
+		c.ID = id
+		if c.Label == "" {
+			c.Label = id
+		}
+	}
 	return b, nil
+}
+
+func slugBenchUnit(u string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(u)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else if b.Len() > 0 && b.String()[b.Len()-1] != '_' {
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "_")
 }
 
 func normalizeBetter(s string) string {
@@ -377,10 +447,18 @@ func parseBenchJSON(data []byte) (*BenchView, error) {
 		if err := json.Unmarshal(rawRuns, &items); err != nil {
 			return nil, fmt.Errorf("bench json runs: %w", err)
 		}
+		seenRunIDs := make(map[string]bool, len(items))
 		for _, item := range items {
 			it := bytes.TrimSpace(item)
 			if len(it) > 0 && it[0] == '"' {
 				s := rawString(it)
+				if s == "" {
+					return nil, errors.New("bench json run id must not be empty")
+				}
+				if seenRunIDs[s] {
+					return nil, fmt.Errorf("duplicate bench json run id %q", s)
+				}
+				seenRunIDs[s] = true
 				bv.Runs = append(bv.Runs, BenchRun{ID: s, Label: s})
 				continue
 			}
@@ -392,6 +470,10 @@ func parseBenchJSON(data []byte) (*BenchView, error) {
 			if id == "" {
 				return nil, errors.New("bench json run object missing id or label")
 			}
+			if seenRunIDs[id] {
+				return nil, fmt.Errorf("duplicate bench json run id %q", id)
+			}
+			seenRunIDs[id] = true
 			bv.Runs = append(bv.Runs, BenchRun{ID: id, Label: firstString(obj, "label", "id", "name"), Note: firstString(obj, "note")})
 			for k, v := range obj {
 				if k == "id" || k == "label" || k == "name" || k == "note" {
@@ -444,7 +526,11 @@ func parseBenchJSON(data []byte) (*BenchView, error) {
 		for _, cobj := range list {
 			id := firstRawString(cobj, "id", "name", "label")
 			bc := BenchCase{ID: id, Label: firstRawString(cobj, "label", "name", "id")}
-			if rs := bytes.TrimSpace(cobj["status"]); len(rs) > 0 {
+			rs := bytes.TrimSpace(cobj["status"])
+			if len(rs) == 0 {
+				rs = bytes.TrimSpace(cobj["results"])
+			}
+			if len(rs) > 0 {
 				if rs[0] == '[' {
 					var arr []json.RawMessage
 					if json.Unmarshal(rs, &arr) == nil {
@@ -487,9 +573,12 @@ func parseJSONMetric(key string, raw json.RawMessage, runs []BenchRun, inlineVal
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return BenchMetric{}, fmt.Errorf("bench json metric %q: %w", key, err)
 	}
-	id := firstRawString(obj, "id", "name")
+	id := firstRawString(obj, "id", "name", "label")
 	if id == "" {
 		id = key
+	}
+	if id == "" {
+		return BenchMetric{}, errors.New("bench json metric missing id, name, or label")
 	}
 	label := firstRawString(obj, "label", "name")
 	if label == "" {
@@ -500,6 +589,8 @@ func parseJSONMetric(key string, raw json.RawMessage, runs []BenchRun, inlineVal
 	if b, has := obj["better"]; has {
 		better = normalizeBetter(rawString(b))
 	} else if d, has := obj["dir"]; has {
+		better = normalizeBetter(rawString(d))
+	} else if d, has := obj["direction"]; has {
 		better = normalizeBetter(rawString(d))
 	} else {
 		better = inferBetter(id+" "+label, unit)
@@ -661,7 +752,28 @@ func buildBenchFromCols(cols []string, rows []map[string]any, source string) (*B
 		runKey = cols[0]
 	}
 	caseKey := findCol(runKey, "task", "case", "case_id", "task_id", "benchmark", "eval", "test", "id")
-	passKey := findCol(runKey, "pass", "passed", "ok", "success", "status")
+	passKey := ""
+	if cand := findCol(runKey, "pass", "passed", "ok", "success", "status"); cand != "" {
+		sawStatus, sawNonStatus := false, false
+		for _, row := range rows {
+			v := row[cand]
+			if v == nil {
+				continue
+			}
+			if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+				continue
+			}
+			if _, _, _, isStatus := parseCaseStatus(v); isStatus {
+				sawStatus = true
+			} else if _, _, isNum := parseAnyNumber(v); isNum {
+				sawNonStatus = true
+				break
+			}
+		}
+		if sawStatus && !sawNonStatus {
+			passKey = cand
+		}
+	}
 	noteKey := findCol(runKey, "note", "notes", "failure_note", "reason", "comment")
 	hyperfine := source == "csv" && isHyperfineCSV(cols)
 
@@ -704,19 +816,28 @@ func buildBenchFromCols(cols []string, rows []map[string]any, source string) (*B
 			}
 		}
 		if passKey != "" {
-			if passed, ok := asBool(row[passKey]); ok {
-				if passAcc[runID] == nil {
-					passAcc[runID] = &acc{}
-				}
-				passAcc[runID].count++
-				if passed {
-					passAcc[runID].sum++
+			if status, passed, counted, ok := parseCaseStatus(row[passKey]); ok {
+				if counted {
+					if passAcc[runID] == nil {
+						passAcc[runID] = &acc{}
+					}
+					passAcc[runID].count++
+					if passed {
+						passAcc[runID].sum++
+					}
 				}
 				if bc != nil {
 					if bc.Status == nil {
 						bc.Status = map[string]string{}
 					}
-					bc.Status[runID] = map[bool]string{true: "pass", false: "fail"}[passed]
+					bc.Status[runID] = status
+				}
+			} else if s, ok := row[passKey].(string); ok && bc != nil {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					if bc.Status == nil {
+						bc.Status = map[string]string{}
+					}
+					bc.Status[runID] = trimmed
 				}
 			}
 		}
@@ -757,15 +878,20 @@ func buildBenchFromCols(cols []string, rows []map[string]any, source string) (*B
 			continue
 		}
 		id, label, unit := parseMetricHeader(c)
+		if unit == "" {
+			for _, r := range bv.Runs {
+				if a := rm[r.ID]; a != nil && a.unit != "" {
+					unit = a.unit
+					break
+				}
+			}
+		}
 		better := inferBetter(id+" "+label, unit)
 		if hyperfine && hyperfineCols[strings.ToLower(c)] {
 			unit, better = "s", "lower"
 		}
 		vals := make(map[string]float64, len(rm))
 		for r, a := range rm {
-			if unit == "" && a.unit != "" {
-				unit = a.unit
-			}
 			vals[r] = a.sum / float64(a.count)
 		}
 		bv.Metrics = append(bv.Metrics, BenchMetric{ID: id, Label: label, Unit: unit, Better: better, Values: vals})
@@ -810,23 +936,29 @@ func parseGoBench(files []benchFile) (*BenchView, error) {
 		count int
 	}
 	type parsedFile struct {
-		runID  string
-		names  []string
-		units  []string
-		values map[string]map[string]*sample
+		runID     string
+		names     []string
+		units     []string
+		nameUnits map[string][]string
+		values    map[string]map[string]*sample
 	}
 	parsed := make([]parsedFile, 0, len(files))
-	seenRun := map[string]int{}
+	usedRuns := map[string]bool{}
 	for _, f := range files {
-		runID := f.stem
-		if runID == "" {
-			runID = f.name
+		base := f.stem
+		if base == "" {
+			base = f.name
 		}
-		if n := seenRun[runID]; n > 0 {
-			runID = fmt.Sprintf("%s-%d", runID, n+1)
+		runID := base
+		for n := 2; usedRuns[runID]; n++ {
+			runID = fmt.Sprintf("%s-%d", base, n)
 		}
-		seenRun[f.stem]++
-		pf := parsedFile{runID: runID, values: map[string]map[string]*sample{}}
+		usedRuns[runID] = true
+		pf := parsedFile{
+			runID:     runID,
+			nameUnits: map[string][]string{},
+			values:    map[string]map[string]*sample{},
+		}
 		nameSeen, unitSeen := map[string]bool{}, map[string]bool{}
 		for _, raw := range strings.Split(strings.ReplaceAll(string(f.data), "\r\n", "\n"), "\n") {
 			m := goBenchLineRE.FindStringSubmatch(strings.TrimSpace(raw))
@@ -854,6 +986,7 @@ func parseGoBench(files []benchFile) (*BenchView, error) {
 				if s == nil {
 					s = &sample{}
 					pf.values[name][p.unit] = s
+					pf.nameUnits[name] = append(pf.nameUnits[name], p.unit)
 				}
 				s.sum += p.val
 				s.count++
@@ -871,7 +1004,7 @@ func parseGoBench(files []benchFile) (*BenchView, error) {
 		for _, pf := range parsed {
 			bv.Runs = append(bv.Runs, BenchRun{ID: pf.runID, Label: pf.runID})
 			for _, name := range pf.names {
-				for _, unit := range pf.units {
+				for _, unit := range pf.nameUnits[name] {
 					s := pf.values[name][unit]
 					if s == nil {
 						continue
@@ -891,14 +1024,11 @@ func parseGoBench(files []benchFile) (*BenchView, error) {
 	}
 
 	pf := parsed[0]
-	var prefixes, subs []string
-	prefixSeen, subSeen := map[string]bool{}, map[string]bool{}
+	var subs []string
+	subSeen := map[string]bool{}
+	metricIdx := map[string]int{}
 	for _, name := range pf.names {
-		if pre, sub, ok := strings.Cut(name, "/"); ok && sub != "" {
-			if !prefixSeen[pre] {
-				prefixSeen[pre] = true
-				prefixes = append(prefixes, pre)
-			}
+		if _, sub, ok := strings.Cut(name, "/"); ok && sub != "" {
 			if !subSeen[sub] {
 				subSeen[sub] = true
 				subs = append(subs, sub)
@@ -909,33 +1039,42 @@ func parseGoBench(files []benchFile) (*BenchView, error) {
 		for _, sub := range subs {
 			bv.Runs = append(bv.Runs, BenchRun{ID: sub, Label: sub})
 		}
-		for _, pre := range prefixes {
-			for _, unit := range pf.units {
-				vals := map[string]float64{}
-				for _, sub := range subs {
-					if s := pf.values[pre+"/"+sub][unit]; s != nil {
-						vals[sub] = s.sum / float64(s.count)
-					}
+		for _, name := range pf.names {
+			pre, sub, ok := strings.Cut(name, "/")
+			if !ok || sub == "" {
+				continue
+			}
+			for _, unit := range pf.nameUnits[name] {
+				s := pf.values[name][unit]
+				if s == nil {
+					continue
 				}
-				if len(vals) > 0 {
-					bv.Metrics = append(bv.Metrics, BenchMetric{ID: pre + " " + unit, Label: pre, Unit: unit, Better: inferBetter(pre, unit), Values: vals})
+				key := pre + " " + unit
+				idx, exists := metricIdx[key]
+				if !exists {
+					idx = len(bv.Metrics)
+					metricIdx[key] = idx
+					bv.Metrics = append(bv.Metrics, BenchMetric{ID: key, Label: pre, Unit: unit, Better: inferBetter(pre, unit), Values: map[string]float64{}})
 				}
+				bv.Metrics[idx].Values[sub] = s.sum / float64(s.count)
 			}
 		}
 		return bv, nil
 	}
 	for _, name := range pf.names {
 		bv.Runs = append(bv.Runs, BenchRun{ID: name, Label: name})
-	}
-	for _, unit := range pf.units {
-		vals := map[string]float64{}
-		for _, name := range pf.names {
-			if s := pf.values[name][unit]; s != nil {
-				vals[name] = s.sum / float64(s.count)
+		for _, unit := range pf.nameUnits[name] {
+			s := pf.values[name][unit]
+			if s == nil {
+				continue
 			}
-		}
-		if len(vals) > 0 {
-			bv.Metrics = append(bv.Metrics, BenchMetric{ID: unit, Label: unit, Unit: unit, Better: inferBetter("", unit), Values: vals})
+			idx, exists := metricIdx[unit]
+			if !exists {
+				idx = len(bv.Metrics)
+				metricIdx[unit] = idx
+				bv.Metrics = append(bv.Metrics, BenchMetric{ID: unit, Label: unit, Unit: unit, Better: inferBetter("", unit), Values: map[string]float64{}})
+			}
+			bv.Metrics[idx].Values[name] = s.sum / float64(s.count)
 		}
 	}
 	return bv, nil
@@ -996,24 +1135,32 @@ func parseAnyNumber(v any) (float64, string, bool) {
 	return 0, "", false
 }
 
-func asBool(v any) (bool, bool) {
+func parseCaseStatus(v any) (status string, passed, counted, ok bool) {
 	switch b := v.(type) {
 	case bool:
-		return b, true
+		if b {
+			return "pass", true, true, true
+		}
+		return "fail", false, true, true
 	case float64:
 		if b == 1 {
-			return true, true
+			return "pass", true, true, true
 		}
 		if b == 0 {
-			return false, true
+			return "fail", false, true, true
 		}
 	case string:
-		switch strings.ToLower(strings.TrimSpace(b)) {
+		low := strings.ToLower(strings.TrimSpace(b))
+		switch low {
 		case "true", "pass", "passed", "ok", "yes", "1":
-			return true, true
+			return "pass", true, true, true
 		case "false", "fail", "failed", "no", "0":
-			return false, true
+			return "fail", false, true, true
+		case "error", "err", "timeout", "timed_out":
+			return low, false, true, true
+		case "skip", "skipped", "na", "n/a":
+			return low, false, false, true
 		}
 	}
-	return false, false
+	return "", false, false, false
 }

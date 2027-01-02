@@ -25,6 +25,7 @@ LIMITS = {
     "diff_approve": 90,
     "diff_with_comments": 140,
     "spec_with_quote_and_choice": 130,
+    "bench_approve": 95,
 }
 
 
@@ -96,6 +97,12 @@ def main():
         subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=git_env, check=True, stdout=subprocess.DEVNULL)
         (repo / "main.go").write_text("package main\nfunc main() { println(\"hi\") }\n")
         (repo / "spec.md").write_text("# Spec\n\nKeep it stateless.\n\n## Model {id=\"model\"}\n- [one] One-shot {recommended}\n- [two] Multi-round\n")
+        (repo / "eval.json").write_text(json.dumps({
+            "title": "Eval",
+            "runs": ["base", "new"],
+            "baseline": "base",
+            "metrics": [{"id": "score", "label": "Score", "better": "higher", "values": [0.8, 0.9]}],
+        }))
 
         help_res = subprocess.run([str(binary), "--help"], capture_output=True, text=True, check=True)
         help_text = "lavagna --help\n" + help_res.stdout + help_res.stderr
@@ -127,11 +134,15 @@ def main():
         )
         assert r_spec["choices"] == {"model": "one"}, r_spec
 
+        t_bench, r_bench = run_review(binary, repo, ["bench", "eval.json"], {"verdict": "approve"})
+        assert r_bench == {"lavagna": "review", "verdict": "approve"}, r_bench
+
         measured = {
             "help": count(help_text),
             "diff_approve": count(t_approve),
             "diff_with_comments": count(t_diff),
             "spec_with_quote_and_choice": count(t_spec),
+            "bench_approve": count(t_bench),
         }
 
     checks = {

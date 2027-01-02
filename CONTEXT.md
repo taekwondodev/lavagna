@@ -4,8 +4,8 @@ Lavagna is an opt-in, one-shot browser workbench that loads real repository arti
 
 | Term | Meaning |
 | --- | --- |
-| **Workbench** | The single-page browser UI (Light/Dark) presenting Changes (Git diff), Document (Markdown spec), and Visuals tabs for one invocation. |
-| **One-shot run** | One `lavagna review`, `lavagna spec`, or `lavagna view` invocation: serves artifacts on loopback, waits for submit, cancel, or `--within` timeout, writes one JSON line to `stdout`, and exits cleanly. |
+| **Workbench** | The single-page browser UI (Light/Dark) presenting Changes (Git diff), Document (Markdown spec), Visuals, and Benchmarks tabs for one invocation. |
+| **One-shot run** | One `lavagna review`, `lavagna spec`, `lavagna view`, or `lavagna bench` invocation: serves artifacts on loopback, waits for submit, cancel, or `--within` timeout, writes one JSON line to `stdout`, and exits cleanly. |
 | **Critical path** | Deterministic risk classification on touched diff files combining built-in path heuristics with optional `critical_paths` globs from `docs/agents/review-rules.json`. |
 | **Checklist** | The topbar drawer (`c`) holding what the reader must check outside diff hunks: acceptance criteria (`--ac`, `--findings`) and unanchored findings. |
 | **Finding** | A structured review issue loaded from `--findings` JSON (`{acs, findings, consider, smell, rule_proposals}` or a JSON findings array) and anchored inline to its file and line. |
